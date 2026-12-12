@@ -153,11 +153,11 @@ class Store:
                     )
                     self.db.execute("DELETE FROM main.presets WHERE id=?", (old["preset_id"],))
                 if old:
+                    keep = ("models", "mode", "permissions")
+                    if shared:
+                        keep += ("effort",)
                     profile = Profile.model_validate(
-                        {
-                            **profile.model_dump(),
-                            **{k: old[k] for k in ("models", "mode", "permissions")},
-                        }
+                        {**profile.model_dump(), **{k: old[k] for k in keep}}
                     )
                 synced.append(
                     self.save(

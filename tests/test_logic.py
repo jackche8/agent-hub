@@ -59,6 +59,7 @@ def test_global_role_store(paths):
             name="coder",
             mode="replace",
             models={"codex": "chosen"},
+            effort="max",
             permissions=Permissions(builtins={"agy": ["search_web"]}),
         )
         pid = a.save(local, imported=True)["preset_id"]
@@ -68,6 +69,7 @@ def test_global_role_store(paths):
         coder = b.preset(pid)
         assert coder["scope"] == "global" and coder["label"] == "编码员"
         assert coder["mode"] == local.mode and coder["models"] == local.models
+        assert coder["effort"] == "max"
         assert coder["permissions"] == local.permissions.model_dump()
         assert coder["system_prompt"] == "shared"
         assert not b.import_all(roles)["presets"]
@@ -77,6 +79,7 @@ def test_global_role_store(paths):
             b.delete(pid)
         a.import_all(roles, operator=True)
         assert len(a.presets()) == 3
+        assert b.preset(pid)["effort"] == "max"
         reviewer = next(p for p in b.presets() if p["name"] == "reviewer")
         rid = reviewer["preset_id"]
         # Resetting to inheritance must not re-enable file editing.

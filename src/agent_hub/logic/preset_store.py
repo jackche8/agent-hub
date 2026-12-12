@@ -1,18 +1,24 @@
 """Project presets and operator-managed roles shared by one Hub data directory."""
 
+import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from .claude_presets import GLOBAL_ROLES
+from .claude_presets import GLOBAL_ROLES, installed_roles, role_defaults
 from .common import HubError, Paths
 from .tool_policy import REVIEW_LIMIT, Permissions, Profile, Settings, narrow
 
 
 def ident(prefix):
     return f"{prefix}-{uuid4().hex}"
+
+
+def prompt_digest(profile: Profile) -> str:
+    pair = (profile.description, profile.system_prompt)
+    return hashlib.sha256(json.dumps(pair).encode()).hexdigest()
 
 
 class Store:
@@ -152,6 +158,8 @@ class Store:
                         (old["preset_id"],),
                     )
                     self.db.execute("DELETE FROM main.presets WHERE id=?", (old["preset_id"],))
+                if shared and not old:
+                    profile = role_defaults(profile)
                 if old:
                     keep = ("models", "mode", "permissions")
                     if shared:
@@ -169,6 +177,60 @@ class Store:
                     )
                 )
         return {"presets": synced, "skipped": skipped}
+
+    def sync_roles(self, *, check=False, accept_existing=False):
+        """Local operator only. Synchronize text atomically, preserving raw policy and IDs."""
+        roles = installed_roles()
+        changes, conflicts = [], []
+        with self.write():
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS global_settings.prompt_sync("
+                "name TEXT PRIMARY KEY, digest TEXT NOT NULL)"
+            )
+            previous = dict(self.db.execute("SELECT name, digest FROM global_settings.prompt_sync"))
+            for name, (source, deny) in roles.items():
+                row = self.db.execute(
+                    "SELECT * FROM global_settings.presets WHERE name=?", (name,)
+                ).fetchone()
+                old = Profile.model_validate_json(row["profile"]) if row else None
+                digest = prompt_digest(source)
+                if old and prompt_digest(old) == digest and previous.get(name) == digest:
+                    continue
+                if (old and prompt_digest(old) not in {digest, previous.get(name)}) or (
+                    not old and name in previous
+                ):
+                    conflicts.append(name)
+                profile = role_defaults(source)
+                if old:
+                    profile = old.model_copy(
+                        update={
+                            "description": source.description,
+                            "system_prompt": source.system_prompt,
+                        }
+                    )
+                    # Only migrate the unconfigured legacy reviewer on explicit adoption.
+                    if (
+                        name == "reviewer"
+                        and accept_existing
+                        and not old.models
+                        and name not in previous
+                    ):
+                        profile = role_defaults(profile)
+                changes.append((profile, row, deny, digest))
+            if not check and (not conflicts or accept_existing):
+                for profile, row, deny, digest in changes:
+                    self.save(
+                        profile,
+                        row["id"] if row else None,
+                        shared=True,
+                        imported=True,
+                        deny=deny or bool(row and row["deny_write"]),
+                    )
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO global_settings.prompt_sync VALUES(?,?)",
+                        (profile.name, digest),
+                    )
+        return [profile.name for profile, *_ in changes], conflicts
 
     def delete(self, pid, *, shared=False):
         db = "global_settings" if shared else "main"

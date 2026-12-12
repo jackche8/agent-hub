@@ -47,6 +47,48 @@ def test_preset_sync(paths):
     store.close()
 
 
+def test_managed_roles(paths):
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
+    folder.mkdir(parents=True)
+    for name in ("coder", "frontend", "reviewer"):
+        (folder / f"{name}.md").write_text(f"---\nname: {name}\n---\nOriginal")
+    (folder / "extra.md").write_text("private")
+    with closing(Store(paths)) as store:
+        names = list(claude_presets.GLOBAL_ROLES)
+        local = store.save(Profile(name="coder", system_prompt="local"))
+        assert store.sync_roles(check=True) == (names, [])
+        assert len(store.presets()) == 1
+        assert store.sync_roles() == (names, [])
+        assert store.sync_roles() == ([], [])
+        shared = {p["name"]: p for p in store.presets() if p["scope"] == "global"}
+        assert list(shared) == names
+        assert shared["reviewer"]["models"]["codex"] == "gpt-6.3-astra"
+        assert shared["reviewer"]["effort"] == "max" and shared["reviewer"]["deny_write"]
+        assert shared["coder"]["models"]["agy"] == "gemini-4-neon-xhigh"
+        pid = shared["coder"]["preset_id"]
+        custom = Profile(
+            name="coder",
+            system_prompt="Manual",
+            mode="replace",
+            models={"agy": "chosen"},
+            permissions=Permissions(mcp_servers=[]),
+        )
+        store.save(custom, pid, shared=True)
+        (folder / "frontend.md").write_text("New")
+        assert store.sync_roles()[1] == ["coder"]
+        assert store.preset(shared["frontend"]["preset_id"])["system_prompt"] == "Original"
+        store.sync_roles(accept_existing=True)
+        assert store.preset(local["preset_id"]) == local
+        assert store.preset(pid)["models"] == custom.models
+        assert store.preset(pid)["mode"] == "replace"
+        assert store.preset(pid)["permissions"] == custom.permissions.model_dump()
+        (folder / "coder.md").write_text("New source")
+        assert store.sync_roles() == (["coder"], [])
+        assert store.preset(pid)["system_prompt"] == "New source"
+        store.delete(shared["frontend"]["preset_id"], shared=True)
+        assert store.sync_roles()[1] == ["frontend"]
+
+
 def test_global_role_store(paths):
     other = Paths(paths.project.parent, paths.data)
     roles = [

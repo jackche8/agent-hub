@@ -5,23 +5,39 @@ from pathlib import Path
 
 from .biz.service import Service
 from .biz.transport import http_app, mcp_server
-from .logic.common import Paths
+from .logic.common import HubError, Paths
 from .logic.sessions import Sessions
 
 
 def main():
     parser = argparse.ArgumentParser(prog="agent-hub")
-    parser.add_argument("mode", choices=("mcp", "serve"))
+    parser.add_argument("mode", choices=("mcp", "serve", "sync-roles"))
+    parser.add_argument("--check", action="store_true", help="预览全局角色差异")
+    parser.add_argument("--accept-existing", action="store_true", help="核对后采用安装的角色正文")
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, default=Path.home() / ".local/state/agent-hub")
     parser.add_argument("--port", type=int, default=4320)
     args = parser.parse_args()
     if os.getenv("AGENT_HUB_CHILD"):
         parser.error("禁止以 Agent 工具递归启动 agent-hub")
+    if (args.check or args.accept_existing) and args.mode != "sync-roles":
+        parser.error("角色同步选项只能用于 sync-roles")
     if args.port == 4319:
         parser.error("4319 已保留给旧服务")
     os.umask(0o077)
     with closing(Sessions(Paths(args.project, args.data_dir))) as store:
+        if args.mode == "sync-roles":
+            try:
+                changed, conflicts = store.sync_roles(
+                    check=args.check, accept_existing=args.accept_existing
+                )
+            except HubError as exc:
+                parser.error(str(exc))
+            if conflicts and not args.accept_existing:
+                parser.error("保留手动修改，整批未同步。请核对全局角色 " + "、".join(conflicts))
+            if changed:
+                print(("待同步 " if args.check else "已同步 ") + "、".join(changed))
+            return
         service = Service(store)
         if args.mode == "mcp":
             mcp_server(service).run(transport="stdio")

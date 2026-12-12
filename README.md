@@ -38,6 +38,10 @@ MYAI、ppwiki 和 Claude Code 角色文件需要自行配置。首次体验可�
 
 点击角色的「编辑 → 保存全局预设」后，各项目新建的 Agent 使用更新后的配置，已建 Agent 保留自己的副本。修改只保存在 Hub。重新导入会用 Claude Code 的描述和提示词覆盖 Hub 内对应内容。角色规则来自本机 Claude 文件，审查员工具限制另由 Hub 执行。角色只共用服务和工具名称，连接参数始终取自当前项目。
 
+也可由本机用户运行 `agent-hub sync-roles --project "$PWD" --check` 预览三个全局角色的差异。去掉 `--check` 后同步本机安装的三个同名 Markdown 文件。新导入的全局编码员和前端默认使用 AGY 的 `gemini-4-neon-xhigh`，全局审查员默认使用 Codex 的 `gpt-6.3-astra` 和 `max`。派发前通过 `hub models` 确认当前登录环境可用。
+
+同步会保留已有的角色 ID、模型选择、模式、权限与所有项目自建预设。手动更改过的正文或已移除的托管角色会阻止整批写入。核对后可显式加 `--accept-existing` 采用本机正文，首次接管未选模型的审查员时会应用上述审查默认值。该命令仅供本机操作，项目 MCP 无权更新全局角色。
+
 ### 通过 MCP 调用
 
 在调用端的 MCP 设置加入以下服务。把 `/path/to/agent-hub` 换成仓库绝对路径，`/path/to/project` 换成要管理的项目绝对路径。MCP 可以单独使用。若有改数据目录，两个命令须带同一个 `--data-dir`。
@@ -60,7 +64,7 @@ MYAI、ppwiki 和 Claude Code 角色文件需要自行配置。首次体验可�
 3. 若文件和命令都要走 MYAI，开启「只用 MCP 工具」。默认只选项目的 myai_tools 与 ppwiki，也可明确选择其他服务。没有可用的 myai_tools 文件工具时会拒绝创建和运行。仅开启你需要的服务，第三方工具遵循各自的权限规则。
 4. 「预设」可添加、编辑、删除和导入 Claude Code 角色。「使用预设」可选后端、模型、提示及工具。权限取全局、预设和创建时选项的交集。省略列表表示继承，空数组表示全关。已创建的 Agent 保留当时的角色副本，仍受当前全局上限约束。「Agent 详情」可继续缩小权限。
 5. 追加模式保留后端原生提示。AGY 使用 GEMINI.md，需白名单时改用保留默认组件的自定义角色。Codex 使用 developerInstructions。替换模式用 AGY 自定义角色或 Codex baseInstructions，提示留空时沿用后端默认。上限为 AGY 24,000 UTF-8 字节、Codex 64,000 字符。创建时依所选后端检查。
-6. 导入读取 `$CLAUDE_CONFIG_DIR/agents/*.md`，默认为 `~/.claude/agents`。新导入采用后端默认模型。effort 仅交给 Codex。Edit、Write 或 NotebookEdit 禁令会排除 MYAI 的 fs_write、file_edit、fs_mkdir 和 fs_delete。AGY 原生只有通用 MCP 调用，Hub 使用私有 stdio 转接器同时过滤枚举与调用。全局审查员额外限制为项目的 myai_tools 读取、搜索与终端工具，以及 ppwiki。要达到只读仍须限制终端和其他有写入能力的服务。
+6. 导入读取 `$CLAUDE_CONFIG_DIR/agents/*.md`，默认为 `~/.claude/agents`。未指定模型的后端沿用其默认值。effort 仅交给 Codex。Edit、Write 或 NotebookEdit 禁令会排除 MYAI 的 fs_write、file_edit、fs_mkdir 和 fs_delete。AGY 原生只有通用 MCP 调用，Hub 使用私有 stdio 转接器同时过滤枚举与调用。全局审查员额外限制为项目的 myai_tools 读取、搜索与终端工具，以及 ppwiki。要达到只读仍须限制终端和其他有写入能力的服务。
 
 限制模式下，AGY 内置白名单最多包含 ask_question、search_web、update_steps 和 read_url_content。缩小 AGY 工具范围时会一并移除原生派遣工具。Codex 关闭 shell 和 view_image、要求只读沙盒及 never 审批，保留 live 网页搜索。apply_patch 名称仍可能存在，写入由沙盒拒绝。原生 spawn_agent 可能存在，子代理继承限制。这些内置选项无法把整个操作系统变成只读。MCP 端点本身仍须落实授权。
 

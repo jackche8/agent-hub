@@ -11,6 +11,28 @@ from .tool_policy import Profile, validate_prompt
 GLOBAL_ROLES = {"coder": "编码员", "frontend": "前端", "reviewer": "审查员"}
 
 
+def role_defaults(profile: Profile) -> Profile:
+    """Initial Hub defaults only. Claude front matter describes a different runtime."""
+    if profile.name == "reviewer":
+        return profile.model_copy(update={"models": {"codex": "gpt-6.3-astra"}, "effort": "max"})
+    return profile.model_copy(update={"models": {"agy": "gemini-4-neon-xhigh"}})
+
+
+def installed_roles() -> dict[str, tuple[Profile, bool]]:
+    """Read only the three well-known files. Never import surrounding private agents."""
+    root = Path(os.getenv("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "agents"
+    result = {}
+    for role in GLOBAL_ROLES:
+        path = root / f"{role}.md"
+        if not path.is_file():
+            raise HubError("CLAUDE_DIRECTORY", f"缺少全局角色文件 {role}.md")
+        profile, deny = parse(path.read_text(encoding="utf-8"), role)
+        if profile.name != role:
+            raise HubError("CLAUDE_FORMAT", f"{role}.md 的角色名与文件名不一致")
+        result[role] = profile, deny
+    return result
+
+
 def parse(text: str, fallback_name: str) -> tuple[Profile, bool]:
     lines = text.lstrip("\ufeff").splitlines()
     metadata = {}

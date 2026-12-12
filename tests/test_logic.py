@@ -77,6 +77,9 @@ def test_managed_roles(paths):
         (folder / "frontend.md").write_text("New")
         assert store.sync_roles()[1] == ["coder"]
         assert store.preset(shared["frontend"]["preset_id"])["system_prompt"] == "Original"
+        assert store.sync_roles(keep_custom=True) == (["frontend"], ["coder"])
+        assert store.preset(pid)["system_prompt"] == "Manual"
+        assert store.preset(shared["frontend"]["preset_id"])["system_prompt"] == "New"
         store.sync_roles(accept_existing=True)
         assert store.preset(local["preset_id"]) == local
         assert store.preset(pid)["models"] == custom.models
@@ -87,6 +90,8 @@ def test_managed_roles(paths):
         assert store.preset(pid)["system_prompt"] == "New source"
         store.delete(shared["frontend"]["preset_id"], shared=True)
         assert store.sync_roles()[1] == ["frontend"]
+        assert store.sync_roles(keep_custom=True) == ([], ["frontend"])
+        assert not any(p["name"] == "frontend" for p in store.presets())
 
 
 def test_global_role_store(paths):

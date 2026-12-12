@@ -178,7 +178,7 @@ class Store:
                 )
         return {"presets": synced, "skipped": skipped}
 
-    def sync_roles(self, *, check=False, accept_existing=False):
+    def sync_roles(self, *, check=False, accept_existing=False, keep_custom=False):
         """Local operator only. Synchronize text atomically, preserving raw policy and IDs."""
         roles = installed_roles()
         changes, conflicts = [], []
@@ -200,6 +200,8 @@ class Store:
                     not old and name in previous
                 ):
                     conflicts.append(name)
+                    if keep_custom:
+                        continue
                 profile = role_defaults(source)
                 if old:
                     profile = old.model_copy(
@@ -217,7 +219,7 @@ class Store:
                     ):
                         profile = role_defaults(profile)
                 changes.append((profile, row, deny, digest))
-            if not check and (not conflicts or accept_existing):
+            if not check and (not conflicts or accept_existing or keep_custom):
                 for profile, row, deny, digest in changes:
                     self.save(
                         profile,

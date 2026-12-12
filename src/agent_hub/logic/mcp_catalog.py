@@ -1,0 +1,144 @@
+"""Read only project MCP declarations. No endpoint or environment comes from a client."""
+
+import asyncio
+import json
+import os
+import re
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
+
+import httpx
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamable_http_client
+
+from .common import HubError, Object
+
+FILES = (".mcp.json", ".agents/mcp_config.json")
+MANAGERS = {"agent-hub", "agy-hub", "agy-mcp", "antigravity-mcp", "codex-hub", "codex-mcp"}
+NAME = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
+
+
+def recursive(name: str, command: str, args: list[str]) -> bool:
+    for i, part in enumerate([name, command, *args]):
+        if i >= 3 and args[i - 3] in ("--project", "--as"):
+            continue
+        for token in part.split():
+            stem = Path(token).name.lower().replace("_", "-").removesuffix(".exe")
+            if stem.split(".")[0] in MANAGERS:
+                return True
+    return False
+
+
+def read_catalog(project: Path) -> tuple[Object, set[str]]:
+    """AGY workspace entries take precedence, including disabled declarations."""
+    catalog: Object = {}
+    shadow = set()
+    for file in FILES:
+        path = project / file
+        if not path.exists():
+            continue
+        if not path.resolve().is_relative_to(project):
+            raise HubError("PROJECT_SCOPE", f"{file} 指向專案外")
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            entries = doc.get("mcpServers") if isinstance(doc, dict) else None
+        except (OSError, ValueError) as exc:
+            raise HubError("CATALOG", f"無法解析 {file}，請檢查 JSON") from exc
+        if not isinstance(entries, dict):
+            raise HubError("CATALOG", f"{file} 需要 mcpServers 物件")
+        for name, raw in entries.items():
+            if not NAME.fullmatch(name) or not isinstance(raw, dict):
+                raise HubError(
+                    "CATALOG", f"{file} 的服務名稱或內容無效，預期字母、數字、_ 或 - 和物件"
+                )
+            shadow.add(name)
+            catalog.pop(name, None)
+            if raw.get("disabled") or raw.get("enabled") is False:
+                continue
+            command, url = raw.get("command", ""), raw.get("url", "")
+            args = raw.get("args", [])
+            if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+                raise HubError("CATALOG", f"{name}.args 需要字串陣列")
+            if not isinstance(command, str) or not isinstance(url, str):
+                raise HubError("CATALOG", f"{name} 的 command 或 url 必須是字串")
+            if recursive(name, command, args):
+                continue
+            if bool(command) == bool(url):
+                raise HubError("CATALOG", f"{name} 需要 command 或 url，限一種")
+            if command:
+                cwd = (project / raw.get("cwd", ".")).resolve()
+                for i, arg in enumerate(args):
+                    if arg == "--project" or arg.startswith("--project="):
+                        dest = (
+                            (args[i + 1 : i + 2] or [""])[0]
+                            if arg == "--project"
+                            else arg.split("=", 1)[1]
+                        )
+                        if not dest or (cwd / dest).resolve() != project:
+                            raise HubError("PROJECT_SCOPE", f"{name} 的 --project 與目前專案不符")
+                spec = {
+                    "command": command,
+                    "args": args,
+                    "env": raw.get("env", {}),
+                    "cwd": str(cwd),
+                }
+            else:
+                spec = {"url": url, "http_headers": raw.get("headers", raw.get("http_headers", {}))}
+            mapping = spec.get("env", spec.get("http_headers"))
+            if not isinstance(mapping, dict) or not all(
+                isinstance(v, str) for v in mapping.values()
+            ):
+                raise HubError("CATALOG", f"{name} 的環境變數或標頭需要字串值")
+            for key in ("enabled_tools", "disabled_tools"):
+                if key in raw:
+                    if not isinstance(raw[key], list) or not all(
+                        isinstance(x, str) and x for x in raw[key]
+                    ):
+                        raise HubError("CATALOG", f"{name}.{key} 需要工具名稱陣列")
+                    spec[key] = raw[key]
+            catalog[name] = spec
+    return catalog, shadow
+
+
+def allowed(spec: Object, tool: str) -> bool:
+    return tool not in spec.get("disabled_tools", []) and (
+        "enabled_tools" not in spec or tool in spec["enabled_tools"]
+    )
+
+
+@asynccontextmanager
+async def connect(spec: Object):
+    async with AsyncExitStack() as stack:
+        if "command" in spec:
+            options = StdioServerParameters(**spec)
+            errors = stack.enter_context(open(os.devnull, "w"))
+            read, write = await stack.enter_async_context(stdio_client(options, errlog=errors))
+        else:
+            http = await stack.enter_async_context(httpx.AsyncClient(headers=spec["http_headers"]))
+            read, write, _ = await stack.enter_async_context(
+                streamable_http_client(spec["url"], http_client=http)
+            )
+        session = await stack.enter_async_context(ClientSession(read, write))
+        await session.initialize()
+        yield session
+
+
+async def list_tools(session: ClientSession, spec: Object):
+    result, cursor = [], None
+    while True:
+        page = await session.list_tools(cursor=cursor)
+        result.extend(t for t in page.tools if allowed(spec, t.name))
+        cursor = page.nextCursor
+        if not cursor:
+            return result
+
+
+async def discover(name: str, spec: Object) -> list[str]:
+    try:
+        async with asyncio.timeout(20), connect(spec) as client:
+            return sorted(t.name for t in await list_tools(client, spec))
+    except Exception as exc:
+        raise HubError(
+            "MCP_CONNECT", f"{name} 無法取得工具，請檢查專案 MCP 設定和服務狀態"
+        ) from exc

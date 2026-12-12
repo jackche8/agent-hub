@@ -2,3 +2,7 @@
 .pp/gate/
 __pycache__/
 .venv/
+.codex/
+.pytest_cache/
+.ruff_cache/
+dist/

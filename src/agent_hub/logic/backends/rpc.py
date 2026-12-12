@@ -1,0 +1,172 @@
+"""Bidirectional JSON lines for a single local Codex app-server process."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+from contextlib import suppress
+from typing import Self
+
+from ..common import HubError, Object
+
+
+class Rpc:
+    def __init__(
+        self, argv: list[str], cwd: str, env: dict[str, str], *, acp: bool = False
+    ) -> None:
+        self.argv, self.cwd, self.env, self.acp = argv, cwd, env, acp
+        self._seq = 0
+        self._pending: dict[int, asyncio.Future[Object]] = {}
+        self._events: asyncio.Queue[Object | HubError] = asyncio.Queue()
+        self._fatal: HubError | None = None
+
+    async def __aenter__(self) -> Self:
+        try:
+            self.proc = await asyncio.create_subprocess_exec(
+                *self.argv,
+                cwd=self.cwd,
+                env=self.env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                # Never mix CLI diagnostics with the MCP client's stdout or tool results.
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+                limit=32 * 1024 * 1024,
+            )
+        except OSError as exc:
+            raise HubError("CLI_START_FAILED", f"Could not start CLI. {exc}") from exc
+        self._reader = asyncio.create_task(self._read())
+        try:
+            params: Object = {"clientInfo": {"name": "agent-hub", "version": "0.1.0"}}
+            if self.acp:
+                params.update(protocolVersion=1, clientCapabilities={})
+            else:
+                params["capabilities"] = {"experimentalApi": True}
+            self.hello = await self.request("initialize", params)
+            if not self.acp:
+                await self._send({"method": "initialized", "params": {}})
+        except BaseException:
+            await self.close()
+            raise
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        if self.proc.stdin:
+            self.proc.stdin.close()
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                await asyncio.wait_for(self.proc.wait(), 1.5)
+                break
+            except TimeoutError:
+                with suppress(ProcessLookupError):
+                    os.killpg(self.proc.pid, sig)
+        await self.proc.wait()
+        self._reader.cancel()
+        with suppress(asyncio.CancelledError):
+            await self._reader
+
+    async def _send(self, payload: Object) -> None:
+        if self.acp:
+            payload["jsonrpc"] = "2.0"
+        stream = self.proc.stdin
+        if not stream or stream.is_closing():
+            raise HubError("CLI_EXITED", "The CLI input stream is closed.")
+        try:
+            stream.write(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
+            await stream.drain()
+        except OSError as exc:
+            raise HubError("CLI_EXITED", "The CLI input stream closed.") from exc
+
+    async def request(self, method: str, params: Object, timeout: float = 30) -> Object:
+        if self._fatal:
+            raise self._fatal
+        self._seq += 1
+        key = self._seq
+        fut: asyncio.Future[Object] = asyncio.get_running_loop().create_future()
+        self._pending[key] = fut
+        try:
+            async with asyncio.timeout(timeout):
+                await self._send({"id": key, "method": method, "params": params})
+                return await fut
+        except TimeoutError as exc:
+            raise HubError("RPC_TIMEOUT", f"CLI did not respond to {method} in time.") from exc
+        finally:
+            self._pending.pop(key, None)
+
+    async def notify(self, method: str, params: Object):
+        await self._send({"method": method, "params": params})
+
+    def drain_updates(self):
+        while not self._events.empty():
+            event = self._events.get_nowait()
+            if isinstance(event, HubError):
+                raise event
+            yield event["params"]
+
+    async def event(self) -> Object:
+        event = await self._events.get()
+        if isinstance(event, HubError):
+            raise event
+        return event
+
+    async def _read(self) -> None:
+        stream = self.proc.stdout
+        assert stream is not None
+        failure = HubError("CLI_EXITED", "後端已結束，請檢查 CLI 安裝和登入狀態。")
+        try:
+            while line := await stream.readline():
+                msg = json.loads(line)
+                if not isinstance(msg, dict):
+                    raise ValueError("Invalid response")
+                if "method" in msg:
+                    if "id" in msg:
+                        await self._respond(msg)
+                    elif msg["method"] in {
+                        "session/update",
+                        "turn/started",
+                        "turn/completed",
+                        "item/agentMessage/delta",
+                        "item/completed",
+                        "thread/tokenUsage/updated",
+                        "error",
+                    }:
+                        self._events.put_nowait(msg)
+                    continue
+                waiter = self._pending.get(msg.get("id", -1))
+                if waiter is None or waiter.done():
+                    continue
+                if err := msg.get("error"):
+                    detail = err.get("message") if isinstance(err, dict) else str(err)
+                    waiter.set_exception(HubError("CLI_RPC_ERROR", str(detail)[:1500]))
+                else:
+                    result = msg.get("result")
+                    waiter.set_result(result if isinstance(result, dict) else {})
+        except (ValueError, OSError, HubError, TypeError):
+            failure = HubError("PROTOCOL_ERROR", "Invalid or oversized CLI JSON-RPC message.")
+        finally:
+            self._fatal = failure
+            for waiter in self._pending.values():
+                if not waiter.done():
+                    waiter.set_exception(failure)
+            self._events.put_nowait(failure)
+
+    async def _respond(self, request: Object) -> None:
+        # Unattended runs never grant additional permissions or answer user questions.
+        method = request["method"]
+        response: Object = {"id": request["id"]}
+        if method == "session/request_permission":
+            response["result"] = {"outcome": {"outcome": "cancelled"}}
+        elif method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
+            response["result"] = {"decision": "decline"}
+        elif method == "item/permissions/requestApproval":
+            response["result"] = {"permissions": {}, "scope": "turn"}
+        elif method == "mcpServer/elicitation/request":
+            response["result"] = {"action": "decline", "content": None, "_meta": None}
+        else:
+            response["error"] = {"code": -32601, "message": "No interactive user available"}
+        await self._send(response)

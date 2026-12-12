@@ -1,0 +1,193 @@
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from agent_hub.logic import claude_presets
+from agent_hub.logic.backends.agy import Agy
+from agent_hub.logic.backends.codex import Codex
+from agent_hub.logic.common import HubError, Paths
+from agent_hub.logic.mcp_catalog import connect, discover, read_catalog
+from agent_hub.logic.preset_store import Store
+from agent_hub.logic.tool_policy import (
+    AGY_SAFE,
+    BUILTINS,
+    Permissions,
+    Profile,
+    Settings,
+    compile_plan,
+    narrow,
+    validate_prompt,
+)
+
+
+def test_preset_sync(paths):
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
+    folder.mkdir(parents=True)
+    path = folder / "name.md"
+    path.write_text(
+        "---\nname: reviewer\ndescription: >-\n  Test\n  import\nmodel: sonnet\neffort: xhigh\ndisallowedTools: [Write, Edit]\n---\nFirst"
+    )
+    store = Store(paths)
+    store.save(Profile(name="coder"))
+    (folder / "coder.md").write_text("User conflict")
+    synced = store.import_all(claude_presets.discover())
+    assert synced["skipped"] == ["coder"]
+    (row,) = synced["presets"]
+    assert row["description"] == "Test import" and row["effort"] == "xhigh"
+    assert row["deny_write"] and not row["models"] and row["note"]
+    path.write_text(path.read_text().replace("First", "Second"))
+    store.import_all(claude_presets.discover())
+    assert store.preset(row["preset_id"])["system_prompt"] == "Second"
+    assert len(store.presets()) == 2
+    store.delete(row["preset_id"])
+    assert len(store.presets()) == 1
+    store.close()
+
+
+def test_limits_and_policy(paths):
+    for backend, limit, character in (("agy", 8000, "測"), ("codex", 64000, "字")):
+        validate_prompt(backend, character * limit)
+        with pytest.raises(HubError, match="上限"):
+            validate_prompt(backend, character * (limit + 1))
+        with pytest.raises(HubError, match="myai_tools"):
+            compile_plan(backend, Settings(mcp_only=True), Profile(name="a"), {})
+        assert set(compile_plan(backend, Settings(), Profile(name="a"), {}).native) == set(
+            BUILTINS[backend]
+        )
+    user = Permissions(
+        builtins={"agy": ["search_web", "read_file"]},
+        mcp_servers=["myai_tools"],
+        mcp_tools={"myai_tools": ["fs_read", "fs_list"]},
+    )
+    role = Permissions(
+        builtins={"agy": ["search_web", "run_command"]},
+        mcp_tools={"myai_tools": ["fs_read", "fs_write"]},
+    )
+    agent = Permissions(
+        mcp_servers=["myai_tools", "ppwiki"], mcp_tools={"myai_tools": ["fs_read", "fs_write"]}
+    )
+    p = narrow(user, role, agent)
+    assert p.mcp_servers == ["myai_tools"] and p.builtins == {"agy": ["search_web"]}
+    assert p.mcp_tools == {"myai_tools": ["fs_read"]}
+    assert narrow(p, Permissions(mcp_servers=[])).mcp_servers == []
+    store = Store(paths)
+    store.configure(Settings(permissions=user))
+    second = Store(Paths(paths.project.parent, paths.data))
+    assert second.settings().permissions == user
+    second.close()
+    store.close()
+
+
+def test_catalog_scope(paths):
+    f = paths.project / ".mcp.json"
+    f.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "alias": {"command": "python", "args": ["-m", "agent_hub"]},
+                    "agent-hub": {"command": "uv"},
+                    "tools": {"command": "example"},
+                    "unused": {"command": "x", "disabled": True},
+                }
+            }
+        )
+    )
+    second = paths.project / ".agents/mcp_config.json"
+    second.parent.mkdir()
+    second.write_text(json.dumps({"mcpServers": {"tools": {"command": "prefer"}}}))
+    catalog, shadow = read_catalog(paths.project)
+    assert list(catalog) == ["tools"] and catalog["tools"]["command"] == "prefer"
+    assert "alias" in shadow
+    f.write_text(
+        json.dumps({"mcpServers": {"ppwiki": {"command": "x", "args": ["--project", "../B"]}}})
+    )
+    with pytest.raises(HubError, match="--project"):
+        read_catalog(paths.project)
+
+
+async def test_acyclic_native_sessions(paths):
+    agy = Agy(paths, "agent-test")
+    default = compile_plan("agy", Settings(), Profile(name="new", system_prompt="append"), {})
+    assert "--agent" not in agy.connect(default).argv
+    assert (agy.home / ".gemini/GEMINI.md").read_text() == "append"
+    limited = compile_plan(
+        "agy",
+        Settings(mode="replace"),
+        Profile(
+            name="t", system_prompt="Hello", permissions=Permissions(builtins={"agy": AGY_SAFE})
+        ),
+        {},
+    )
+    async with agy.connect(limited) as cli:
+        first = await agy.session(cli, limited, None)
+        fork = await agy.session(cli, limited, first)
+        assert first != fork
+        assert "run_command" not in (agy.home / ".gemini/config/agents/agent-test.md").read_text()
+    assert await agy.rewind(limited, first, None) == first
+
+
+async def test_myai_real_cli_and_proxy(managed):
+    catalog, _ = read_catalog(managed.project)
+    assert "fs_read" in await discover("myai_tools", catalog["myai_tools"])
+    profile = Profile(name="r", system_prompt="only MCP")
+    settings = Settings(mcp_only=True)
+    codex = Codex(managed, "agent-c")
+    plan = compile_plan("codex", settings, profile, catalog, deny_write=True)
+    assert plan.codex_params()["config"]["features"]["shell_tool"] is False
+    assert plan.codex_params()["developerInstructions"] == "only MCP"
+    async with codex.connect() as rpc:
+        tid = await codex.thread(rpc, plan, ephemeral=True)
+        names = await codex.tool_names(rpc, tid, list(catalog))
+        assert "fs_read" in names["myai_tools"] and "fs_write" not in names["myai_tools"]
+        assert "task" in names["ppwiki"]
+        with pytest.raises(HubError):
+            await rpc.request(
+                "mcpServer/tool/call",
+                {
+                    "threadId": tid,
+                    "server": "myai_tools",
+                    "tool": "fs_write",
+                    "arguments": {"path": "blocked", "content": "bad"},
+                },
+            )
+    agy = Agy(managed, "agent-a")
+    policy = compile_plan("agy", settings, profile, catalog, deny_write=True)
+    config = agy.prepare(policy) / "config"
+    front = (config / "agents/agent-a.md").read_text()
+    assert (
+        "inheritMcp: true" in front
+        and "run_command" not in front
+        and "invoke_subagent" not in front
+    )
+    spec = json.loads((config / "mcp_config.json").read_text())["mcpServers"]["myai_tools"]
+    names = await discover("myai_tools", spec)
+    assert "fs_read" in names and "fs_write" not in names
+    async with connect(spec) as client:
+        assert (await client.call_tool("fs_write", {"path": "blocked", "content": "bad"})).isError
+        assert not (await client.call_tool("fs_list", {"path": "."})).isError
+    assert not (managed.project / "blocked").exists()
+
+
+def test_history_checkpoint(paths):
+    from agent_hub.logic.sessions import Sessions
+
+    store = Sessions(paths)
+    aid = store.create("A", {"backend": "agy"})["agent_id"]
+    for i in range(3):
+        with store.write():
+            key = store.reserve(aid, str(i), "send")
+        store.bind(key, f"s{i}", None)
+        store.finish(key, "completed")
+        if i == 1:
+            target = key
+    row = store.checkpoint(aid, target)
+    assert row["previous"] == "s0"
+    with pytest.raises(HubError, match="active turn"):
+        store.activate(aid)
+    store.restore(row, row["previous"])
+    store.release(aid)
+    items = store.messages(aid, None, None, 10, True)["items"]
+    assert [m["prompt"] for m in items] == ["0"]
+    store.close()

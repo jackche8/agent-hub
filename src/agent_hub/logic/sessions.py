@@ -1,0 +1,314 @@
+"""SQLite session ownership, checkpoints and durable jobs, adapted from codex-mcp."""
+
+import json
+import os
+import sqlite3
+from datetime import UTC, datetime
+
+from .common import HubError, Paths
+from .common import Object as Record
+from .preset_store import Store, ident
+
+_SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS agents(
+    agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL,
+    active_session_id TEXT NOT NULL, rewind_pid INTEGER, closed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions(
+    session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+    title TEXT NOT NULL, thread_id TEXT UNIQUE, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_owner ON sessions(agent_id,created_at);
+CREATE TABLE IF NOT EXISTS turns(
+    turn_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE, action TEXT NOT NULL,
+    prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
+    previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
+    created_at TEXT NOT NULL, finished_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_turn ON turns(agent_id) WHERE status='running';
+CREATE INDEX IF NOT EXISTS history ON turns(session_id,created_at);
+"""
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _turn(row: sqlite3.Row, include_trace: bool = True) -> Record:
+    result = dict(row)
+    result.pop("pid")
+    result.pop("previous")
+    result.pop("native_turn")
+    result.pop("cancel_requested")
+    if not include_trace:
+        result.pop("trace")
+    for name in ("trace", "error", "usage"):
+        if result.get(name):
+            result[name] = json.loads(result[name])
+    return result
+
+
+class Sessions(Store):
+    def __init__(self, paths: Paths):
+        super().__init__(paths)
+        self.db.executescript(_SCHEMA)
+
+    def recover(self):
+        for row in self.db.execute(
+            "SELECT agent_id,rewind_pid FROM agents WHERE rewind_pid IS NOT NULL"
+        ).fetchall():
+            if not _exists(row["rewind_pid"]):
+                self.release(row["agent_id"])
+        # A killed worker must never strand an agent. Leave other clients' live jobs alone.
+        for row in self.db.execute(
+            "SELECT turn_id,pid FROM turns WHERE status='running'"
+        ).fetchall():
+            if row["pid"] and not _exists(row["pid"]):
+                self.finish(
+                    row["turn_id"],
+                    "error",
+                    error={
+                        "code": "WORKER_EXITED",
+                        "message": "The agent worker exited unexpectedly.",
+                    },
+                )
+
+    def agent(self, agent_id: str, *, idle: bool = False) -> Record:
+        row = self.db.execute(
+            """SELECT a.*,t.turn_id AS active_turn_id FROM agents a
+               LEFT JOIN turns t ON a.agent_id=t.agent_id AND t.status='running'
+               WHERE a.agent_id=?""",
+            (agent_id,),
+        ).fetchone()
+        if row is None:
+            raise HubError("AGENT_NOT_FOUND", "No such agent in this project.")
+        result = dict(row)
+        result.update(json.loads(result.pop("config")))
+        busy = result.pop("rewind_pid")
+        if idle and (row["active_turn_id"] or busy):
+            raise HubError("AGENT_BUSY", "Wait for the active turn or cancel it first.")
+        result["status"] = (
+            "closed"
+            if result.pop("closed")
+            else "rewinding"
+            if busy
+            else "running"
+            if row["active_turn_id"]
+            else "idle"
+        )
+        return result
+
+    def agents(self, include_closed: bool) -> list[Record]:
+        result = []
+        for row in self.db.execute(
+            "SELECT agent_id FROM agents WHERE closed=0 OR ? ORDER BY created_at DESC",
+            (include_closed,),
+        ):
+            agent = self.agent(row["agent_id"])
+            agent.pop("system_prompt", None)
+            result.append(agent)
+        return result
+
+    def create(self, name: str, config: Record) -> Record:
+        agent_id, sid = ident("agt"), ident("ses")
+        with self.write():
+            self.db.execute(
+                "INSERT INTO agents VALUES(?,?,?,?,NULL,0,?)",
+                (agent_id, name, json.dumps(config), sid, now()),
+            )
+            self.db.execute(
+                "INSERT INTO sessions VALUES(?,?,?,NULL,?)", (sid, agent_id, "New session", now())
+            )
+        return self.agent(agent_id)
+
+    def lifecycle(self, agent_id: str, op: str) -> Record:
+        with self.write():
+            self.agent(agent_id, idle=True)
+            if op == "delete":
+                self.db.execute("DELETE FROM agents WHERE agent_id=?", (agent_id,))
+                return {"agent_id": agent_id, "deleted": True}
+            self.db.execute(
+                "UPDATE agents SET closed=? WHERE agent_id=?", (op == "close", agent_id)
+            )
+        return self.agent(agent_id)
+
+    def session(self, agent_id: str, sid: str) -> Record:
+        row = self.db.execute(
+            "SELECT * FROM sessions WHERE agent_id=? AND session_id=?", (agent_id, sid)
+        ).fetchone()
+        if row is None:
+            raise HubError("SESSION_NOT_FOUND", "No such session for this agent.")
+        return dict(row)
+
+    def sessions(self, agent_id: str, q: str = "") -> Record:
+        agent = self.agent(agent_id)
+        rows = self.db.execute(
+            """SELECT * FROM sessions WHERE agent_id=? AND instr(lower(title), lower(?))>0
+               ORDER BY created_at DESC""",
+            (agent_id, q),
+        )
+        return {"active_session_id": agent["active_session_id"], "items": [dict(r) for r in rows]}
+
+    def activate(self, agent_id: str, sid: str | None = None, title: str = "") -> Record:
+        with self.write():
+            self.agent(agent_id, idle=True)
+            if sid is None:
+                sid = ident("ses")
+                self.db.execute(
+                    "INSERT INTO sessions VALUES(?,?,?,NULL,?)",
+                    (sid, agent_id, title or "New session", now()),
+                )
+            result = self.session(agent_id, sid)
+            self.db.execute(
+                "UPDATE agents SET active_session_id=? WHERE agent_id=?", (sid, agent_id)
+            )
+        return result
+
+    def bind(self, key: str, tid: str, native: str | None):
+        with self.write():
+            row = self.db.execute(
+                "SELECT session_id,prompt FROM turns WHERE turn_id=?", (key,)
+            ).fetchone()
+            self.db.execute("UPDATE turns SET native_turn=? WHERE turn_id=?", (native, key))
+            self.db.execute(
+                """UPDATE sessions SET thread_id=?, title=CASE WHEN title='New session' THEN ?
+                             ELSE title END WHERE session_id=?""",
+                (tid, " ".join(row["prompt"].split())[:72] or "New session", row["session_id"]),
+            )
+
+    def checkpoint(self, aid, key):
+        with self.write():
+            agent = self.agent(aid, idle=True)
+            sid = agent["active_session_id"]
+            row = self.db.execute(
+                "SELECT rowid,* FROM turns WHERE turn_id=? AND agent_id=? AND session_id=? AND action='send'",
+                (key, aid, sid),
+            ).fetchone()
+            if not row:
+                raise HubError("TURN_NOT_FOUND", "找不到目前會話的使用者訊息")
+            self.db.execute("UPDATE agents SET rewind_pid=? WHERE agent_id=?", (os.getpid(), aid))
+            return row
+
+    def restore(self, row, branch):
+        with self.write():
+            self.db.execute(
+                "DELETE FROM turns WHERE session_id=? AND rowid>=?",
+                (row["session_id"], row["rowid"]),
+            )
+            self.db.execute(
+                "UPDATE sessions SET thread_id=?, title=CASE WHEN ? IS NULL THEN 'New session' ELSE title END WHERE session_id=?",
+                (branch, branch, row["session_id"]),
+            )
+
+    def release(self, aid):
+        self.db.execute("UPDATE agents SET rewind_pid=NULL WHERE agent_id=?", (aid,))
+
+    def reserve(self, agent_id: str, prompt: str, action: str) -> str:
+        """Called in the same transaction as worker launch and pid assignment."""
+        agent = self.agent(agent_id, idle=True)
+        if agent["status"] == "closed":
+            raise HubError("AGENT_CLOSED", "Reopen this agent before sending a prompt.")
+        sid = agent["active_session_id"]
+        if action == "compact" and not self.session(agent_id, sid)["thread_id"]:
+            raise HubError("EMPTY_SESSION", "Send a prompt before compacting this session.")
+        turn_id = ident("turn")
+        self.db.execute(
+            """INSERT INTO turns(turn_id,agent_id,session_id,action,prompt,status,created_at,previous)
+               VALUES (?,?,?,?,?,'running',?,?)""",
+            (
+                turn_id,
+                agent_id,
+                sid,
+                action,
+                prompt,
+                now(),
+                self.session(agent_id, sid)["thread_id"],
+            ),
+        )
+        return turn_id
+
+    def turn(self, agent_id: str, turn_id: str) -> Record:
+        row = self.db.execute(
+            "SELECT * FROM turns WHERE agent_id=? AND turn_id=?", (agent_id, turn_id)
+        ).fetchone()
+        if row is None:
+            raise HubError("TURN_NOT_FOUND", "No such turn for this agent.")
+        return _turn(row)
+
+    def messages(
+        self,
+        agent_id: str,
+        session_id: str | None,
+        turn_id: str | None,
+        limit: int,
+        include_trace: bool,
+    ) -> Record:
+        agent = self.agent(agent_id)
+        if turn_id:
+            turn = self.turn(agent_id, turn_id)
+            if not include_trace:
+                turn.pop("trace")
+            if session_id and turn["session_id"] != session_id:
+                raise HubError("TURN_NOT_FOUND", "No such turn in this session.")
+            return {"items": [turn]}
+        sid = session_id or agent["active_session_id"]
+        self.session(agent_id, sid)
+        rows = self.db.execute(
+            """SELECT * FROM turns WHERE agent_id=? AND session_id=?
+               ORDER BY created_at DESC LIMIT ?""",
+            (agent_id, sid, limit),
+        ).fetchall()
+        return {"session_id": sid, "items": [_turn(row, include_trace) for row in reversed(rows)]}
+
+    def cancel(self, agent_id: str, turn_id: str | None) -> str | None:
+        with self.write():
+            active: str | None = self.agent(agent_id)["active_turn_id"]
+            if turn_id and active != turn_id:
+                raise HubError("TURN_NOT_RUNNING", "That turn is no longer active.")
+            if active:
+                self.db.execute("UPDATE turns SET cancel_requested=1 WHERE turn_id=?", (active,))
+        return active
+
+    def cancelled(self, turn_id: str) -> bool:
+        row = self.db.execute(
+            "SELECT cancel_requested FROM turns WHERE turn_id=? AND status='running'", (turn_id,)
+        ).fetchone()
+        # A completed turn may still be shutting down the CLI. Do not cancel cleanup.
+        return row is not None and bool(row[0])
+
+    def finish(
+        self,
+        turn_id: str,
+        status: str,
+        *,
+        answer: str = "",
+        usage: Record | None = None,
+        trace: list[Record] | None = None,
+        error: Record | None = None,
+    ) -> None:
+        self.db.execute(
+            """UPDATE turns SET status=?, answer=?, usage=?, trace=?, error=?, finished_at=?
+               WHERE turn_id=? AND status='running'""",
+            (
+                status,
+                answer,
+                json.dumps(usage),
+                json.dumps(trace or []),
+                json.dumps(error),
+                now(),
+                turn_id,
+            ),
+        )

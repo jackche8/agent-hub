@@ -1,8 +1,17 @@
-.pp/tmp/
-.pp/gate/
+# Local project metadata, MCP connections and secrets
+.pp/
+.mcp.json
+.agents/mcp_config.json
+.env
+.env.*
+!.env.example
+
+# Local development and runtime state
 __pycache__/
-.venv/
+.venv*
 .codex/
 .pytest_cache/
 .ruff_cache/
 dist/
+hub.db*
+operator.db*

@@ -2,18 +2,21 @@
 
 在同一个项目中直接和 AGY、Codex 对话，或通过四个 stdio MCP 工具把工作交给它们。网页与 MCP 使用同一组服务、权限计算和会话数据。每个 MCP 进程和每个后端服务实例只绑定一个项目。
 
+Agent Hub is a local web console and MCP server for AGY and Codex. Manage projects, share role presets, restrict tools and rewind conversations. Released under the [MIT License](LICENSE).
+
 ## 本机启动
 
-需要 Python 3.12 以上、uv、已登录的 agy 和 codex。从这个仓库运行以下命令。请把 `PROJECT` 换成要管理的可信项目。
+需要 Python 3.12 以上、uv 和已安装、已登录的 `agy` 与 `codex` 命令行工具。克隆仓库后，在仓库根目录运行以下命令。示例用当前目录演示，也可以把 `PROJECT` 换成其他可信项目的绝对路径。
 
 ```bash
-cd /data/projects/agent-hub
 uv sync --frozen
-PROJECT=/data/projects/agent-hub
+PROJECT="$PWD"
 .venv/bin/agent-hub serve --project "$PROJECT" --port 4320
 ```
 
 打开 [本机控制台](http://localhost:4320/)。只监听本机，请勿转发到公共网络。旧 AGY Hub 的 4319 端口已保留。
+
+MYAI、ppwiki 和 Claude Code 角色文件需要自行配置。首次体验可直接创建 Agent。项目的 `.mcp.json`、`.agents/mcp_config.json` 和 `.pp/` 含本机配置或工作记录，默认由 Git 忽略。
 
 ### 添加项目和子代理
 
@@ -35,14 +38,16 @@ PROJECT=/data/projects/agent-hub
 
 点击角色的「编辑 → 保存全局预设」后，各项目新建的 Agent 使用更新后的配置，已建 Agent 保留自己的副本。修改只保存在 Hub。重新导入会用 Claude Code 的描述和提示词覆盖 Hub 内对应内容。角色规则来自本机 Claude 文件，审查员工具限制另由 Hub 执行。角色只共用服务和工具名称，连接参数始终取自当前项目。
 
-在调用端的 MCP 设置加入以下服务，将项目路径替换成上述同一个绝对路径。MCP 可以单独使用。若有改数据目录，两个命令须带同一个 `--data-dir`。
+### 通过 MCP 调用
+
+在调用端的 MCP 设置加入以下服务。把 `/path/to/agent-hub` 换成仓库绝对路径，`/path/to/project` 换成要管理的项目绝对路径。MCP 可以单独使用。若有改数据目录，两个命令须带同一个 `--data-dir`。
 
 ```json
 {
   "mcpServers": {
     "agent-hub": {
-      "command": "/data/projects/agent-hub/.venv/bin/agent-hub",
-      "args": ["mcp", "--project", "/data/projects/agent-hub"]
+      "command": "/path/to/agent-hub/.venv/bin/agent-hub",
+      "args": ["mcp", "--project", "/path/to/project"]
     }
   }
 }

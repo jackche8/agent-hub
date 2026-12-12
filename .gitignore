@@ -1,0 +1,4 @@
+.pp/tmp/
+.pp/gate/
+__pycache__/
+.venv/

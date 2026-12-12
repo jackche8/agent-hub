@@ -8,6 +8,8 @@ import yaml
 from .common import HubError
 from .tool_policy import Profile, validate_prompt
 
+GLOBAL_ROLES = {"coder": "编码员", "frontend": "前端", "reviewer": "审查员"}
+
 
 def parse(text: str, fallback_name: str) -> tuple[Profile, bool]:
     lines = text.lstrip("\ufeff").splitlines()

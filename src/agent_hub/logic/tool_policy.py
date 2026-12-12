@@ -57,6 +57,27 @@ class Settings(Strict):
     permissions: Permissions = Field(default_factory=Permissions)
 
 
+# Reviewers can run tests. Direct edits are excluded, including via MYAI's generic MCP.
+REVIEW_LIMIT = Permissions(
+    builtins={
+        "agy": [*AGY_SAFE, "read_file", "run_command"],
+        "codex": ["shell", "web_search", "view_image"],
+    },
+    mcp_servers=["myai_tools", "ppwiki"],
+    mcp_tools={
+        "myai_tools": [
+            "fs_info",
+            "fs_list",
+            "fs_read",
+            "glob",
+            "grep",
+            "terminal_exec",
+            "terminal_session",
+        ]
+    },
+)
+
+
 class Profile(Strict):
     name: Label
     description: str = ""

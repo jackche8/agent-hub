@@ -10,6 +10,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    "test_global_role_store": (
+        "logic/tool_policy.py",
+        '"agy": [*AGY_SAFE, "read_file", "run_command"]',
+        '"agy": [*AGY_SAFE, "read_file", "run_command", "edit_file"]',
+    ),
     "test_create_from_project_plus": (
         "web/drawers.js",
         "if (project && project !== state.key)",

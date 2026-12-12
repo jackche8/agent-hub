@@ -1,4 +1,4 @@
-"""Project-scoped SQLite presets and shared operator settings."""
+"""Project presets and operator-managed roles shared by one Hub data directory."""
 
 import json
 import sqlite3
@@ -6,8 +6,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from .claude_presets import GLOBAL_ROLES
 from .common import HubError, Paths
-from .tool_policy import Profile, Settings
+from .tool_policy import REVIEW_LIMIT, Permissions, Profile, Settings, narrow
 
 
 def ident(prefix):
@@ -19,15 +20,17 @@ class Store:
         self.paths = paths
         self.db = sqlite3.connect(paths.directory / "hub.db", isolation_level=None, timeout=5)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript("""
-            PRAGMA foreign_keys=ON;
-            PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS presets(
-                id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, profile TEXT NOT NULL,
-                source TEXT NOT NULL, deny_write INTEGER NOT NULL
-            );
-        """)
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("ATTACH DATABASE ? AS global_settings", (str(paths.data / "operator.db"),))
+        for db in ("main", "global_settings"):
+            self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.presets(
+                    id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, profile TEXT NOT NULL,
+                    source TEXT NOT NULL, deny_write INTEGER NOT NULL
+                )""")
+        self.db.execute("""CREATE TEMP VIEW visible_presets AS
+            SELECT *, 'global' AS scope FROM global_settings.presets
+            UNION ALL SELECT *, 'project' AS scope FROM main.presets""")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS global_settings.settings(id INTEGER PRIMARY KEY, body TEXT NOT NULL)"
         )
@@ -74,34 +77,53 @@ class Store:
 
     @staticmethod
     def _preset(row):
+        profile = json.loads(row["profile"])
+        role = row["name"] if row["scope"] == "global" else None
+        limit = REVIEW_LIMIT if role == "reviewer" else None
+        if limit:
+            profile["permissions"] = narrow(
+                Permissions.model_validate(profile["permissions"]), limit
+            ).model_dump()
+        deny = bool(row["deny_write"] or limit)
         return {
-            **json.loads(row["profile"]),
+            **profile,
             "preset_id": row["id"],
+            "scope": row["scope"],
+            "label": GLOBAL_ROLES.get(role, row["name"]),
+            "permission_limit": limit.model_dump() if limit else None,
             "source": row["source"],
-            "deny_write": bool(row["deny_write"]),
-            "note": "已禁止 MYAI 写入工具。AGY 原生无法逐项限制，由 Hub 的 MCP 转接层运行。"
-            if row["deny_write"]
+            "deny_write": deny,
+            "note": "已禁用文件编辑工具。终端可用于测试，仍有写入能力。"
+            if limit
+            else "已禁止 MYAI 写入工具。AGY 原生无法逐项限制，由 Hub 的 MCP 转接层运行。"
+            if deny
             else "",
         }
 
     def preset(self, pid):
-        row = self.db.execute("SELECT * FROM presets WHERE id=?", (pid,)).fetchone()
+        row = self.db.execute("SELECT * FROM visible_presets WHERE id=?", (pid,)).fetchone()
         if not row:
             raise HubError("PRESET_NOT_FOUND", "找不到本项目预设")
         return self._preset(row)
 
     def presets(self):
-        return [self._preset(row) for row in self.db.execute("SELECT * FROM presets ORDER BY name")]
+        rows = self.db.execute("SELECT * FROM visible_presets ORDER BY scope, name")
+        return [self._preset(row) for row in rows]
 
-    def save(self, profile: Profile, pid=None, *, imported=False, deny=False):
+    def save(self, profile: Profile, pid=None, *, imported=False, deny=False, shared=False):
         old = self.preset(pid) if pid else None
+        if old and (old["scope"] == "global") != shared:
+            raise HubError("PRESET_SCOPE", "全局预设只能在控制台的全局预设操作中管理")
+        if shared and (profile.name not in GLOBAL_ROLES or (old and old["name"] != profile.name)):
+            raise HubError("ROLE_NAME", "全局角色标识固定为 coder、frontend 或 reviewer")
         if not imported and old:
             deny = old["deny_write"]
         source = "claude" if imported else old["source"] if old else "user"
         pid = pid or ident("p")
+        db = "global_settings" if shared else "main"
         try:
             self.db.execute(
-                """INSERT INTO presets VALUES(?,?,?,?,?)
+                f"""INSERT INTO {db}.presets VALUES(?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET name=excluded.name,profile=excluded.profile,
                 deny_write=excluded.deny_write""",
                 (pid, profile.name, profile.model_dump_json(), source, int(deny)),
@@ -110,15 +132,26 @@ class Store:
             raise HubError("DUPLICATE", f"名称 {profile.name} 已被使用") from exc
         return self.preset(pid)
 
-    def import_all(self, entries):
+    def import_all(self, entries, *, operator=False):
         synced, skipped = [], []
         with self.write():
-            existing = {p["name"]: p for p in self.presets()}
+            existing = {(p["scope"], p["name"]): p for p in self.presets()}
             for profile, deny in entries:
-                old = existing.get(profile.name)
-                if old and old["source"] != "claude":
+                shared = operator and profile.name in GLOBAL_ROLES
+                common = existing.get(("global", profile.name))
+                local = existing.get(("project", profile.name))
+                if not shared and (common or (local and local["source"] != "claude")):
                     skipped.append(profile.name)
                     continue
+                old = common if shared else local
+                if shared and not common and local and local["source"] == "claude":
+                    # Promote this project's original import once, retaining its ID and choices.
+                    old = local
+                    self.db.execute(
+                        "INSERT INTO global_settings.presets SELECT * FROM main.presets WHERE id=?",
+                        (old["preset_id"],),
+                    )
+                    self.db.execute("DELETE FROM main.presets WHERE id=?", (old["preset_id"],))
                 if old:
                     profile = Profile.model_validate(
                         {
@@ -127,11 +160,18 @@ class Store:
                         }
                     )
                 synced.append(
-                    self.save(profile, old["preset_id"] if old else None, imported=True, deny=deny)
+                    self.save(
+                        profile,
+                        old["preset_id"] if old else None,
+                        imported=True,
+                        deny=deny,
+                        shared=shared,
+                    )
                 )
         return {"presets": synced, "skipped": skipped}
 
-    def delete(self, pid):
-        if not self.db.execute("DELETE FROM presets WHERE id=?", (pid,)).rowcount:
+    def delete(self, pid, *, shared=False):
+        db = "global_settings" if shared else "main"
+        if not self.db.execute(f"DELETE FROM {db}.presets WHERE id=?", (pid,)).rowcount:
             raise HubError("PRESET_NOT_FOUND", "找不到本项目预设")
         return {"deleted": pid}

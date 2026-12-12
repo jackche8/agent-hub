@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,65 @@ def test_preset_sync(paths):
     store.delete(row["preset_id"])
     assert len(store.presets()) == 1
     store.close()
+
+
+def test_global_role_store(paths):
+    other = Paths(paths.project.parent, paths.data)
+    roles = [
+        (Profile(name=name, system_prompt="shared"), name == "reviewer")
+        for name in ("coder", "frontend", "reviewer")
+    ]
+    with closing(Store(paths)) as a, closing(Store(other)) as b:
+        private = b.save(Profile(name="coder", system_prompt="private"))
+        local = Profile(
+            name="coder",
+            mode="replace",
+            models={"codex": "chosen"},
+            permissions=Permissions(builtins={"agy": ["search_web"]}),
+        )
+        pid = a.save(local, imported=True)["preset_id"]
+        a.import_all(roles, operator=True)
+        assert len(a.presets()) == 3 and len(b.presets()) == 4
+        assert b.preset(private["preset_id"]) == private
+        coder = b.preset(pid)
+        assert coder["scope"] == "global" and coder["label"] == "编码员"
+        assert coder["mode"] == local.mode and coder["models"] == local.models
+        assert coder["permissions"] == local.permissions.model_dump()
+        assert coder["system_prompt"] == "shared"
+        assert not b.import_all(roles)["presets"]
+        with pytest.raises(HubError, match="全局预设"):
+            b.save(Profile(name="coder"), pid)
+        with pytest.raises(HubError):
+            b.delete(pid)
+        a.import_all(roles, operator=True)
+        assert len(a.presets()) == 3
+        reviewer = next(p for p in b.presets() if p["name"] == "reviewer")
+        rid = reviewer["preset_id"]
+        # Resetting to inheritance must not re-enable file editing.
+        b.save(Profile(name="reviewer"), rid, shared=True)
+        saved = a.preset(rid)
+        assert saved["deny_write"]
+        permissions = Permissions.model_validate(saved["permissions"])
+        for engine, terminal, forbidden in (
+            ("agy", "run_command", {"edit_file", "write_file", "invoke_subagent"}),
+            ("codex", "shell", {"apply_patch"}),
+        ):
+            plan = compile_plan(
+                engine,
+                Settings(),
+                Profile(name="reviewer", permissions=permissions),
+                {"myai_tools": {"command": "local"}, "other": {"command": "unknown"}},
+                deny_write=saved["deny_write"],
+            )
+            assert terminal in plan.native and forbidden.isdisjoint(plan.native)
+            assert set(plan.servers) == {"myai_tools"}
+            allowed = plan.servers["myai_tools"]["enabled_tools"]
+            assert {"terminal_exec", "fs_read"} <= set(allowed)
+            assert not {"file_edit", "fs_delete", "fs_mkdir", "fs_write"}.intersection(allowed)
+            if engine == "codex":
+                assert plan.codex_params()["sandbox"] == "read-only"
+        b.delete(rid, shared=True)
+        assert rid not in {p["preset_id"] for p in a.presets()}
 
 
 def test_limits_and_policy(paths):

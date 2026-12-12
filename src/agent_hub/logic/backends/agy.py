@@ -33,7 +33,7 @@ def parse_usage(raw: str) -> Object:
                 }
             )
     if not groups:
-        raise HubError("USAGE", "AGY 未回傳可解析的額度，請確認登入")
+        raise HubError("USAGE", "AGY 未返回可解析的额度，请确认登录")
     return {"buckets": [{"name": g, "windows": w} for g, w in groups.items()]}
 
 
@@ -74,7 +74,7 @@ def project_events(updates: list[Object], stop: str) -> Result:
             if u.get("rawOutput") is not None or u.get("content"):
                 item["output"] = describe(u.get("rawOutput") or text_chunk(u))
     if stop not in ("end_turn", "cancelled"):
-        raise HubError("TURN_FAILED", f"AGY 回合停止，收到 {stop}，預期 end_turn")
+        raise HubError("TURN_FAILED", f"AGY 回合停止，收到 {stop}，预期 end_turn")
     return Result(
         "completed" if stop == "end_turn" else "cancelled",
         "".join(chunks),
@@ -136,7 +136,7 @@ class Agy(Backend):
                 await proc.wait()
         if proc.returncode:
             raise HubError(
-                "AGY_CLI", f"agy {args[0]} 失敗（{proc.returncode}），請確認 CLI 登入狀態"
+                "AGY_CLI", f"agy {args[0]} 失败（{proc.returncode}），请确认 CLI 登录状态"
             )
         return stdout.decode(errors="replace")
 
@@ -151,7 +151,7 @@ class Agy(Backend):
                     {"id": m[1], "label": m[2], "is_default": m[1] == "gemini-4-neon-xhigh"}
                 )
         if not models:
-            raise HubError("MODELS", "agy models 未回傳可用模型")
+            raise HubError("MODELS", "agy models 未返回可用模型")
         return {"models": models, "total": len(models)}
 
     def prepare(self, plan: Plan):
@@ -209,12 +209,12 @@ class Agy(Backend):
             method = "session/fork" if fork else "session/resume"
             if fork and "fork" not in cli.hello["agentCapabilities"].get("sessionCapabilities", {}):
                 raise HubError(
-                    "ROLLBACK_UNAVAILABLE", "目前 AGY 不支援 session/fork，無法保留回退點"
+                    "ROLLBACK_UNAVAILABLE", "当前 AGY 不支持 session/fork，无法保留回退点"
                 )
         result = await cli.request(method, params)
         sid = result.get("sessionId") or (previous if not fork else None)
         if not sid or (previous and (sid == previous) == fork):
-            raise HubError("SESSION_MISMATCH", "AGY 未回傳預期的原生分支")
+            raise HubError("SESSION_MISMATCH", "AGY 未返回预期的原生分支")
         if plan.model:
             await cli.request("session/set_model", {"sessionId": sid, "modelId": plan.model})
         return sid
@@ -248,4 +248,4 @@ class Agy(Backend):
                 ]
                 return project_events(events, reply.get("stopReason", "end_turn"))
         await self.command("conversations", "compact", "--yes", sid)
-        return Result("completed", "已執行 AGY 原生會話壓縮", [], None)
+        return Result("completed", "已运行 AGY 原生会话压缩", [], None)

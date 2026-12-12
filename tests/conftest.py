@@ -20,6 +20,7 @@ def isolated(tmp_path, monkeypatch, request):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MYAI_APP_ROOT", str(tmp_path / "projects/MYAI"))
     monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
@@ -201,3 +202,24 @@ def console(paths):
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+@pytest.fixture
+async def page():
+    import shutil
+
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(
+            executable_path=shutil.which("google-chrome") or shutil.which("chromium")
+        )
+        page = await browser.new_page(viewport={"width": 1280, "height": 820})
+        page.set_default_timeout(12000)
+        errors = []
+        page.on("pageerror", lambda e: errors.append(e.name))
+        try:
+            yield page
+        finally:
+            await browser.close()
+        assert not errors

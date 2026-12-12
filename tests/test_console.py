@@ -1,0 +1,205 @@
+import os
+from pathlib import Path
+
+from conftest import ask, bridge
+from playwright.async_api import expect
+
+
+async def shot(page, name):
+    if folder := os.getenv("HUB_SCREEN_TEST"):
+        await page.screenshot(path=Path(folder) / (name + ".png"))
+
+
+async def test_drawers_and_mobile(page, managed, console):
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
+    folder.mkdir(parents=True)
+    (folder / "coder.md").write_text("---\nname: coder\ndescription: Test\n---\nSay hello")
+    await page.goto(console)
+    await expect(page.locator("#empty")).to_be_visible()
+    await shot(page, "start")
+    await page.locator('nav [data-action="settings"]').click()
+    await page.locator("#only").check()
+    await page.locator("#native summary").first.click()
+    await expect(page.locator('[data-key="run_command"]')).to_be_disabled(timeout=23000)
+    await shot(page, "permission")
+    await page.locator("#servers button").first.click()
+    await page.locator('.tools-area [data-key="fs_delete"]').uncheck()
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#drawer")).not_to_be_visible()
+    await page.locator('nav [data-action="presets"]').click()
+    await page.locator('[data-action="import"]').click()
+    await expect(page.locator(".preset h3")).to_contain_text("coder")
+    await page.locator('#panel [data-action="edit"]').first.click()
+    await page.fill("#name", "Researcher")
+    await page.fill("#prompt", "Custom instructions")
+    await page.locator("#actions .primary").click()
+    row = page.locator(".preset").filter(has_text="Researcher")
+    await row.locator('[data-action="edit"]').click()
+    await page.fill("#description", "Updated")
+    await page.locator("#actions .primary").click()
+    await expect(row).to_contain_text("Updated")
+    page.once("dialog", lambda d: d.accept())
+    await row.locator('[data-action="remove"]').click()
+    await expect(row).to_have_count(0)
+    for i, backend in enumerate(("agy", "codex")):
+        if i:
+            await page.locator('nav [data-action="presets"]').click()
+        await page.locator('.preset [data-action="create"]').click()
+        await page.select_option("#backend", backend)
+        await expect(page.locator("#prompt")).to_have_value("Say hello")
+        await page.locator("#servers button").first.click()
+        await expect(page.locator('[data-key="fs_delete"]')).to_be_disabled(timeout=23000)
+        await page.fill("#name", backend + " coder")
+        await page.locator("#actions .primary").click()
+        await expect(page.locator("#chatbar")).to_contain_text(backend + " coder")
+    await expect(page.locator(".agent")).to_have_count(2)
+    await shot(page, "conversation")
+    await page.set_viewport_size({"width": 375, "height": 740})
+    await page.locator("#menu").click()
+    await expect(page.locator(".agent").first).to_be_visible()
+    await page.locator(".agent").first.click()
+    await expect(page.locator("#draft")).to_be_visible()
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    await shot(page, "phone")
+
+
+async def test_rollback_in_console(page, paths, console):
+    original = "  review the current folder  "
+    async with bridge(paths) as client:
+        for backend in ("agy", "codex"):
+            job = await ask(client, "agent", "run", backend, prompt=original, wait=False)
+            args = {"agent_id": job["agent_id"], "turn_id": job["turn_id"]}
+            await ask(client, "agent", "cancel", backend, **args)
+            await ask(client, "agent", "wait", backend, **args)
+    await page.goto(console)
+    for i in range(2):
+        await page.locator(".agent").nth(i).click()
+        await expect(page.locator(".user")).to_have_count(1)
+        if not i:
+            await page.locator('nav [data-action="settings"]').click()
+            await page.locator("#only").check()
+            await page.locator("#actions .primary").click()
+            await page.locator('[data-action="rollback"]').click()
+            await expect(page.locator("#toast")).to_contain_text("无法回退")
+            await expect(page.locator(".user")).to_have_count(1)
+            await page.locator('nav [data-action="settings"]').click()
+            await page.locator("#only").uncheck()
+            await page.locator("#actions .primary").click()
+        await page.locator('[data-action="rollback"]').click()
+        await expect(page.locator("#draft")).to_have_value(original)
+        await expect(page.locator(".user")).to_have_count(0)
+    await page.locator('nav [data-action="settings"]').click()
+    await page.locator("#only").check()
+    await expect(page.locator("#warning")).to_be_visible()
+    await page.locator("#actions .primary").click()
+    await page.locator("#send").click()
+    await expect(page.locator("#toast")).to_contain_text("myai_tools")
+    await expect(page.locator("#draft")).to_have_value(original)
+
+
+async def test_usage_refresh(page, console):
+    await page.clock.install()
+    urls = []
+    page.on(
+        "request", lambda req: urls.append(req.url) if req.url.endswith("/api/hub/usage") else None
+    )
+    await page.goto(console)
+    await expect(page.locator("#usage")).to_contain_text("更新失败", timeout=42000)
+    assert len(urls) == 2
+    # The clean Codex home is signed out. No previous numbers may remain on failure.
+    await expect(page.locator("#usage .window").filter(has_text="Codex")).not_to_contain_text("%")
+    await expect(page.locator("#usage")).not_to_contain_text("更新中", timeout=42000)
+    await page.locator('[data-action="refresh"]').click()
+    await expect(page.locator("#usage")).not_to_contain_text("更新中", timeout=42000)
+    assert len(urls) == 4
+    async with page.expect_request("**/api/hub/usage"):
+        await page.clock.fast_forward(30 * 60 * 1000)
+    await page.wait_for_timeout(150)
+    assert len(urls) == 6
+
+
+async def test_project_navigation(page, managed, console):
+    import httpx
+
+    async with bridge(managed) as client:
+        agent = await ask(client, "agent", "create", "agy", name="A only")
+        await ask(client, "agent", "create", "codex", name="A Codex")
+    await page.goto(console)
+    await expect(page.locator("#folderName")).to_have_text("A")
+    await expect(page.locator("#agents .agent")).to_have_count(2)
+    await page.fill("#draft", "A private draft")
+    await shot(page, "tree")
+    await expect(page.locator("a.project-row")).to_have_count(0)
+    path = managed.project.parent / "B"
+    await page.locator("#rail").drop({"data": {"text/uri-list": path.as_uri()}})
+
+    await expect(page.locator("#folderName")).to_have_text("B")
+    await expect(page.locator("#empty")).to_be_visible()
+    assert not await page.locator(".agent").count()
+    key = page.url.split("?project=")[-1]
+    async with httpx.AsyncClient(base_url=console, trust_env=False) as http:
+        result = await http.post(
+            "/api/agent/get",
+            headers={"X-Agent-Project": key},
+            json={"backend": "agy", "params": {"agent_id": agent["agent_id"]}},
+        )
+        assert result.json()["error"]["code"] == "AGENT_NOT_FOUND"
+        denied = await http.post(
+            "/api/agent/list", headers={"X-Agent-Project": "other"}, json={"backend": "agy"}
+        )
+        assert denied.json()["error"]["code"] == "PROJECT_SCOPE"
+        catalog = await http.post(
+            "/api/mcp/catalog", headers={"X-Agent-Project": key}, json={"backend": "agy"}
+        )
+        assert not catalog.json()["servers"]
+    await page.locator(".create-child").click()
+    await page.select_option("#backend", "codex")
+    await page.fill("#name", "B only")
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#draft")).to_have_value("")
+    await page.locator("a.project-row").filter(has_text="A").click()
+    await expect(page.locator("#draft")).to_have_value("A private draft")
+    await expect(page.locator("#agents")).not_to_contain_text("B only")
+    await shot(page, "tree-added")
+    await page.locator(".sidebar-title [data-action=addProject]").click()
+    await page.fill("#projectPath", str(path / "README.md"))
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#problem")).to_contain_text("目录")
+    await page.fill("#projectPath", str(path))
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#agents")).to_contain_text("B only")
+    await expect(page.locator("#projectCount")).to_have_text("2")
+    assert (path / "README.md").read_text() == "untouched"
+
+
+async def test_native_directory_drop(page, paths, console):
+    folder = paths.project.parent / "示例 项目"
+    folder.mkdir()
+    await page.goto(console)
+    await expect(page.locator("#folderName")).to_have_text("A")
+    cdp = await page.context.new_cdp_session(page)
+
+    async def drop(path):
+        for event in ("dragEnter", "dragOver", "drop"):
+            await cdp.send(
+                "Input.dispatchDragEvent",
+                {
+                    "type": event,
+                    "x": 90,
+                    "y": 196,
+                    "data": {"items": [], "files": [str(path)], "dragOperationsMask": 1},
+                },
+            )
+
+    await drop(folder)
+    await expect(page.locator("#folderName")).to_have_text(folder.name)
+    await expect(page.locator("#agents .group")).to_have_count(2)
+    assert not list(folder.iterdir())
+    other = paths.project.parent.parent / "other" / folder.name
+    other.mkdir(parents=True)
+    os.utime(other, (1640000000, 1640000000))
+    await drop(other)
+    await expect(page.locator("#projectPath")).to_be_visible()
+    await page.fill("#projectPath", str(other))
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#projectCount")).to_have_text("3")

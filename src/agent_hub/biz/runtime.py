@@ -27,4 +27,4 @@ async def require_files(plan: Plan):
     if plan.mcp_only:
         names = await discover("myai_tools", plan.servers["myai_tools"])
         if not any(n.startswith("fs_") or n in ("glob", "grep", "file_edit") for n in names):
-            raise HubError("MYAI_REQUIRED", "myai_tools 未提供檔案工具，請確認專案登記和工具權限")
+            raise HubError("MYAI_REQUIRED", "myai_tools 未提供文件工具，请确认项目登记和工具权限")

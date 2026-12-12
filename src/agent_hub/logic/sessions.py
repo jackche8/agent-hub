@@ -198,7 +198,7 @@ class Sessions(Store):
                 (key, aid, sid),
             ).fetchone()
             if not row:
-                raise HubError("TURN_NOT_FOUND", "找不到目前會話的使用者訊息")
+                raise HubError("TURN_NOT_FOUND", "找不到当前会话的用户消息")
             self.db.execute("UPDATE agents SET rewind_pid=? WHERE agent_id=?", (os.getpid(), aid))
             return row
 

@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Agent Hub</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script src="/app.js" type="module"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <button
+        id="menu"
+        class="icon mobile"
+        aria-label="项目与 Agent"
+        data-action="menu"
+        data-icon="menu"
+      ></button>
+      <div class="brand">
+        <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+          <rect width="28" height="28" rx="8" fill="#106c5a" />
+          <path
+            d="M6 19 14 6l8 13M10 19h8"
+            stroke="white"
+            stroke-width="2.4"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+            fill="none"
+          />
+          <circle cx="14" cy="15" r="1.6" fill="#98e4c0" /></svg
+        >Agent Hub
+      </div>
+      <div class="path" id="project"></div>
+      <nav>
+        <button data-action="presets" data-icon="layers">预设</button>
+        <button data-action="settings" data-icon="sliders">
+          <span class="desktop">全局</span>设置
+        </button>
+      </nav>
+    </header>
+    <div class="layout">
+      <div id="shade" data-action="menu"></div>
+      <aside id="rail">
+        <div class="sidebar-title">
+          <h2>项目 <small id="projectCount"></small></h2>
+          <button class="primary small" data-icon="plus" data-action="addProject">添加项目</button>
+        </div>
+        <label class="filter" data-icon="search"
+          ><input
+            type="search"
+            aria-label="搜索项目或 Agent"
+            id="filter"
+            placeholder="搜索项目或 Agent"
+        /></label>
+        <div id="tree" class="scroll">
+          <button class="drop-hint" data-action="addProject" data-icon="folder">
+            拖入文件夹添加项目
+          </button>
+          <details open id="activeProject">
+            <summary class="project-row"><span id="folderName">正在获取项目…</span></summary>
+            <div class="project-body">
+              <button class="small text create-child" data-action="create" data-icon="plus">
+                新建子代理
+              </button>
+              <div id="agents"></div>
+            </div>
+          </details>
+          <div id="projects"></div>
+        </div>
+        <section class="quota">
+          <div class="inline between">
+            <h3 data-icon="barChart">额度与用量</h3>
+            <button
+              class="icon"
+              aria-label="刷新额度"
+              title="每 30 分钟自动更新"
+              data-icon="refresh"
+              data-action="refresh"
+            ></button>
+          </div>
+          <div id="usage"></div>
+        </section>
+      </aside>
+      <main>
+        <section id="empty" hidden>
+          <div class="empty-card">
+            <div class="diagram" aria-hidden="true">
+              <svg viewBox="0 0 208 96">
+                <path
+                  d="M46 47H80 M128 47H162"
+                  fill="none"
+                  stroke="#9dbdb0"
+                  stroke-width="1.5"
+                  stroke-dasharray="3 4"
+                />
+                <rect x="82" y="25" width="44" height="44" rx="13" fill="#106c5a" />
+                <path
+                  d="M92 55 104 36l12 19M99 55h10"
+                  stroke="white"
+                  stroke-width="3"
+                  stroke-linejoin="round"
+                  stroke-linecap="round"
+                  fill="none"
+                />
+                <circle cx="104" cy="49" r="2" fill="#98e4c0" />
+                <path d="M20 43 29 29l9 14 7 14H13Z" fill="#efe7fe" />
+                <path d="M18 54 29 35l11 19-11-6Z" fill="#835fc6" />
+                <rect x="164" y="32" width="31" height="30" rx="8" fill="#dfedff" />
+                <path
+                  d="m172 41 6 6-6 6m8 0h8"
+                  stroke="#3164a9"
+                  stroke-width="2.3"
+                  fill="none"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </div>
+            <h1>开始第一段对话</h1>
+            <p>选择后端，或应用已有的角色预设。</p>
+            <div class="choices">
+              <button data-action="create" data-engine="agy">
+                <strong class="logo agy">A</strong>AGY<span data-icon="chevronRight"></span>
+              </button>
+              <button data-action="create" data-engine="codex">
+                <strong class="logo codex">&gt;_</strong>Codex<span data-icon="chevronRight"></span>
+              </button>
+            </div>
+            <button data-action="presets" class="text" data-icon="layers">从预设创建</button>
+          </div>
+        </section>
+        <section id="chat" hidden>
+          <div id="chatbar"></div>
+          <div id="thread" class="scroll" tabindex="0" aria-label="对话内容"></div>
+          <div class="bottom">
+            <div class="composer">
+              <textarea
+                id="draft"
+                rows="2"
+                aria-label="输入消息"
+                placeholder="输入消息…"
+                maxlength="500000"
+              ></textarea>
+              <div class="inline between">
+                <div id="policy"></div>
+                <div class="inline">
+                  <small class="desktop">Shift + Enter 换行</small
+                  ><button
+                    id="send"
+                    class="primary icon"
+                    data-action="send"
+                    aria-label="发送消息"
+                    data-icon="arrowUp"
+                  ></button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section id="loading"><p>正在连接…</p></section>
+      </main>
+    </div>
+    <dialog id="drawer" aria-labelledby="heading">
+      <header class="drawer-header">
+        <h2 id="heading"></h2>
+        <button class="icon" data-action="dismiss" aria-label="关闭" data-icon="close"></button>
+      </header>
+      <div class="scroll" id="panel"></div>
+      <div role="alert" id="problem" hidden></div>
+      <footer id="actions"></footer>
+    </dialog>
+    <div id="toast" role="alert" hidden></div>
+  </body>
+</html>

@@ -44,7 +44,7 @@ class Paths:
         for name in ("project", "data"):
             object.__setattr__(self, name, getattr(self, name).expanduser().resolve())
         if not self.project.is_dir():
-            raise HubError("PROJECT", f"找不到專案目錄 {self.project}")
+            raise HubError("PROJECT", f"找不到项目目录 {self.project}")
         self.data.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     @property

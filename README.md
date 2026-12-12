@@ -1,0 +1,112 @@
+# Agent Hub
+
+在同一个项目中直接和 AGY、Codex 对话，或通过四个 stdio MCP 工具把工作交给它们。网页与 MCP 使用同一组服务、权限计算和会话数据。每个 MCP 进程和每个后端服务实例只绑定一个项目。
+
+## 本机启动
+
+需要 Python 3.12 以上、uv、已登录的 agy 和 codex。从这个仓库运行以下命令。请把 `PROJECT` 换成要管理的可信项目。
+
+```bash
+cd /data/projects/agent-hub
+uv sync --frozen
+PROJECT=/data/projects/agent-hub
+.venv/bin/agent-hub serve --project "$PROJECT" --port 4320
+```
+
+打开 [本机控制台](http://localhost:4320/)。只监听本机，请勿转发到公共网络。旧 AGY Hub 的 4319 端口已保留。
+
+### 添加项目和子代理
+
+把本机文件夹拖到左侧「项目」栏即可添加并打开。浏览器提供绝对路径或本机 file URI 时直接添加。浏览器隐藏路径时，Hub 会在已知项目的同级目录中比对目录名、大小和修改时间。只有唯一匹配才自动打开。无法确定时请核对候选路径，或点击「选择本机文件夹」使用 Linux 桌面目录选择器（zenity）。也可点击「添加项目」直接填写绝对路径。Hub 不上传文件夹内容，不修改原目录。同一目录只登记一次。
+
+左侧只列出通过 Hub 启动或主动添加的项目。点击项目后，选择「新建子代理」或从 AGY、Codex 分组创建。每个项目独立加载自己的服务和对话。添加到 Hub 不会自动在 MYAI 登记。需要托管文件操作时，请按下文完成 MYAI 配置。
+
+默认数据目录是 `~/.local/state/agent-hub`。相同 `--data-dir` 共用全局权限和提示模式。Agent、预设、会话、工作记录及 CLI 数据按项目实际路径的哈希值分开。请保护这个目录，内有提示、对话、本机登录副本和运行工具所需的私人设置。
+
+在调用端的 MCP 设置加入以下服务，将项目路径替换成上述同一个绝对路径。MCP 可以单独使用。若有改数据目录，两个命令须带同一个 `--data-dir`。
+
+```json
+{
+  "mcpServers": {
+    "agent-hub": {
+      "command": "/data/projects/agent-hub/.venv/bin/agent-hub",
+      "args": ["mcp", "--project", "/data/projects/agent-hub"]
+    }
+  }
+}
+```
+
+## 权限与提示
+
+1. 在 MYAI 登记项目，让启动器在该项目写入 `myai_tools` 与 `ppwiki`。Hub 只读取项目的 `.mcp.json` 和 `.agents/mcp_config.json` 的 `mcpServers`。后者的同名声明优先，会排除已禁用的服务和管理器自身。请只使用你信任的项目与服务，加载工具列表会运行其中的命令。
+2. 进入「全局设置」，展开后端选内置工具，勾选 MCP 服务，再按「选择工具」调整各项权限。全局只记录服务名和工具名。这个项目的服务不会拿去启动另一个项目。设置保存后，下一回合重新计算。已开始的回合可按停止。
+3. 若文件和命令都要走 MYAI，开启「只用 MCP 工具」。默认只选项目的 myai_tools 与 ppwiki，也可明确选择其他服务。没有可用的 myai_tools 文件工具时会拒绝创建和运行。仅开启你需要的服务，第三方工具遵循各自的权限规则。
+4. 「预设」可添加、编辑、删除和导入 Claude Code 角色。「使用预设」可选后端、模型、提示及工具。权限取全局、预设和创建时选项的交集。省略列表表示继承，空数组表示全关。已创建的 Agent 保留当时的角色副本，仍受当前全局上限约束。「Agent 详情」可继续缩小权限。
+5. 追加模式保留后端原生提示。AGY 使用 GEMINI.md，需白名单时改用保留默认组件的自定义角色。Codex 使用 developerInstructions。替换模式用 AGY 自定义角色或 Codex baseInstructions，提示留空时沿用后端默认。上限为 AGY 24,000 UTF-8 字节、Codex 64,000 字符。创建时依所选后端检查。
+6. 导入读取 `$CLAUDE_CONFIG_DIR/agents/*.md`，默认为 `~/.claude/agents`。按名称更新已导入的角色，跳过同名自定义预设，保留既有模型和工具选择。新导入采用后端默认模型。effort 仅交给 Codex。Edit、Write 或 NotebookEdit 禁令会排除 MYAI 的 fs_write、file_edit、fs_mkdir 和 fs_delete。AGY 原生只有通用 MCP 调用，Hub 使用私有 stdio 转接器同时过滤枚举与调用。此对照只涵盖四个写入工具，另需限制终端和其他有写入能力的服务才能达到只读。
+
+限制模式下，AGY 内置白名单最多包含 ask_question、search_web、update_steps 和 read_url_content。缩小 AGY 工具范围时会一并移除原生派遣工具。Codex 关闭 shell 和 view_image、要求只读沙盒及 never 审批，保留 live 网页搜索。apply_patch 名称仍可能存在，写入由沙盒拒绝。原生 spawn_agent 可能存在，子代理继承限制。这些内置选项无法把整个操作系统变成只读。MCP 端点本身仍须落实授权。
+
+## MCP 操作与统一默认值
+
+四个工具都接受 `op`、`backend` 和可选的 `params`。用 `op: "help"` 查看精确结构，或传 `params: {"op":"send"}` 查看单一动作。HTTP 对应 `POST /api/{工具}/{动作}`，JSON 主体为 `{"backend":"agy","params":{}}`。全局权限写入只提供给本机控制台。
+
+| 工具 | 动作 |
+| --- | --- |
+| agent | list、get、create、run、send、wait、messages、cancel、close、reopen、delete |
+| session | list、create、switch、compact、rollback |
+| mcp | catalog、tools、status、restrict |
+| hub | status、models、usage、settings、preset_list、preset_create、preset_update、preset_delete、preset_import |
+
+| 选项 | AGY 和 Codex 的统一默认值 |
+| --- | --- |
+| backend | 必填，agy 或 codex |
+| model、effort | 后端默认。AGY 忽略 effort |
+| mode、mcp_only | append、false |
+| permissions | 继承。未设置上限时允许内置工具与项目激活的 MCP |
+| wait、timeout_sec | true、120。等待超时会返回 running，工作最长 1800 秒 |
+| send.interrupt | false，有工作时拒绝插队 |
+| messages.include_trace、limit | true、200，按对话顺序返回最近的回合 |
+| cancel.turn_id | 省略时取消该 Agent 当前的回合 |
+| list.include_closed | false |
+
+用 `agent` 的 `run` 直接创建子代理并发送任务。下例只在上层允许的范围内使用指定服务和工具。
+
+```json
+{
+  "op": "run",
+  "backend": "codex",
+  "params": {
+    "name": "查阅",
+    "prompt": "读取本项目的 README，整理启动步骤。",
+    "permissions": {
+      "builtins": {"agy": ["search_web"], "codex": ["web_search"]},
+      "mcp_servers": ["myai_tools", "ppwiki"],
+      "mcp_tools": {"myai_tools": ["fs_read", "fs_list", "grep"]}
+    },
+    "wait": false
+  }
+}
+```
+
+可先用 `hub.preset_list` 找到 `preset_id` 放入 params。用 `agent.wait` 传回 agent_id、turn_id 查结果，之后用 `agent.send` 传 agent_id 和 prompt 续聊。使用 `session.rollback` 传 agent_id 与指定用户消息的 turn_id，返回原文 draft。运行中请先停止。回退只改会话上下文，已完成的文件改动不会复原。
+
+AGY 每次续聊先从前一个原生会话分叉，回退时验证旧会话可恢复。Codex 使用 thread/fork 的 beforeTurnId。首轮回退重设为空白会话。后端不支持时显示错误，保留原历史。网页打开时查询额度，每 30 分钟和按下刷新时重新查询。失败时该后端只显示错误。展开额度可查看各周期用量。
+
+## 验证与分层
+
+```bash
+.venv/bin/python scripts/gate.py
+.venv/bin/python scripts/gate.py --mutations --live
+```
+
+单一入口限制 300 秒。需要本机两个 CLI、Chrome 或 Playwright Chromium，以及可读取的 MYAI 源代码与其虚拟环境。测试默认使用 `/data/projects/MYAI`，可用 MYAI_APP_ROOT 指定。测试在系统临时目录创建独立登记库、项目、回收站和 CLI 设置。--live 会使用已登录的模型与 Claude 的 coder 预设，每个后端一个主场景。--mutations 在临时副本故意改坏规则，检查相对应的测试确实失败。
+
+```text
+web/  控制台  ── HTTP ──┐
+MCP 客户端 ──── stdio ──┴─→ biz/transport → biz/service → biz/jobs、worker
+                                      ↓
+                           logic/ 权限、目录、预设、SQLite
+                                      ↓
+                           logic/backends/ AGY ACP、Codex App Server
+```

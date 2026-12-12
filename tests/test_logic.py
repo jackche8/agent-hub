@@ -47,7 +47,7 @@ def test_preset_sync(paths):
 
 
 def test_limits_and_policy(paths):
-    for backend, limit, character in (("agy", 8000, "測"), ("codex", 64000, "字")):
+    for backend, limit, character in (("agy", 8000, "测"), ("codex", 64000, "字")):
         validate_prompt(backend, character * limit)
         with pytest.raises(HubError, match="上限"):
             validate_prompt(backend, character * (limit + 1))
@@ -111,6 +111,8 @@ async def test_acyclic_native_sessions(paths):
     agy = Agy(paths, "agent-test")
     default = compile_plan("agy", Settings(), Profile(name="new", system_prompt="append"), {})
     assert "--agent" not in agy.connect(default).argv
+    async with agy.connect(default) as cli:
+        assert await agy.session(cli, default, None)
     assert (agy.home / ".gemini/GEMINI.md").read_text() == "append"
     limited = compile_plan(
         "agy",

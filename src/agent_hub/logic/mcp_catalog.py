@@ -39,18 +39,18 @@ def read_catalog(project: Path) -> tuple[Object, set[str]]:
         if not path.exists():
             continue
         if not path.resolve().is_relative_to(project):
-            raise HubError("PROJECT_SCOPE", f"{file} 指向專案外")
+            raise HubError("PROJECT_SCOPE", f"{file} 指向项目外")
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
             entries = doc.get("mcpServers") if isinstance(doc, dict) else None
         except (OSError, ValueError) as exc:
-            raise HubError("CATALOG", f"無法解析 {file}，請檢查 JSON") from exc
+            raise HubError("CATALOG", f"无法解析 {file}，请检查 JSON") from exc
         if not isinstance(entries, dict):
-            raise HubError("CATALOG", f"{file} 需要 mcpServers 物件")
+            raise HubError("CATALOG", f"{file} 需要 mcpServers 对象")
         for name, raw in entries.items():
             if not NAME.fullmatch(name) or not isinstance(raw, dict):
                 raise HubError(
-                    "CATALOG", f"{file} 的服務名稱或內容無效，預期字母、數字、_ 或 - 和物件"
+                    "CATALOG", f"{file} 的服务名称或内容无效，预期字母、数字、_ 或 - 和对象"
                 )
             shadow.add(name)
             catalog.pop(name, None)
@@ -59,14 +59,16 @@ def read_catalog(project: Path) -> tuple[Object, set[str]]:
             command, url = raw.get("command", ""), raw.get("url", "")
             args = raw.get("args", [])
             if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
-                raise HubError("CATALOG", f"{name}.args 需要字串陣列")
+                raise HubError("CATALOG", f"{name}.args 需要字符串数组")
             if not isinstance(command, str) or not isinstance(url, str):
-                raise HubError("CATALOG", f"{name} 的 command 或 url 必須是字串")
+                raise HubError("CATALOG", f"{name} 的 command 或 url 必须是字符串")
             if recursive(name, command, args):
                 continue
             if bool(command) == bool(url):
-                raise HubError("CATALOG", f"{name} 需要 command 或 url，限一種")
+                raise HubError("CATALOG", f"{name} 需要 command 或 url，限一种")
             if command:
+                if not isinstance(raw.get("cwd", "."), str):
+                    raise HubError("CATALOG", f"{name}.cwd 需要目录字符串")
                 cwd = (project / raw.get("cwd", ".")).resolve()
                 for i, arg in enumerate(args):
                     if arg == "--project" or arg.startswith("--project="):
@@ -76,7 +78,7 @@ def read_catalog(project: Path) -> tuple[Object, set[str]]:
                             else arg.split("=", 1)[1]
                         )
                         if not dest or (cwd / dest).resolve() != project:
-                            raise HubError("PROJECT_SCOPE", f"{name} 的 --project 與目前專案不符")
+                            raise HubError("PROJECT_SCOPE", f"{name} 的 --project 与当前项目不符")
                 spec = {
                     "command": command,
                     "args": args,
@@ -89,13 +91,13 @@ def read_catalog(project: Path) -> tuple[Object, set[str]]:
             if not isinstance(mapping, dict) or not all(
                 isinstance(v, str) for v in mapping.values()
             ):
-                raise HubError("CATALOG", f"{name} 的環境變數或標頭需要字串值")
+                raise HubError("CATALOG", f"{name} 的环境变量或标头需要字符串值")
             for key in ("enabled_tools", "disabled_tools"):
                 if key in raw:
                     if not isinstance(raw[key], list) or not all(
                         isinstance(x, str) and x for x in raw[key]
                     ):
-                        raise HubError("CATALOG", f"{name}.{key} 需要工具名稱陣列")
+                        raise HubError("CATALOG", f"{name}.{key} 需要工具名称数组")
                     spec[key] = raw[key]
             catalog[name] = spec
     return catalog, shadow
@@ -140,5 +142,5 @@ async def discover(name: str, spec: Object) -> list[str]:
             return sorted(t.name for t in await list_tools(client, spec))
     except Exception as exc:
         raise HubError(
-            "MCP_CONNECT", f"{name} 無法取得工具，請檢查專案 MCP 設定和服務狀態"
+            "MCP_CONNECT", f"{name} 无法获取工具，请检查项目 MCP 设置和服务状态"
         ) from exc

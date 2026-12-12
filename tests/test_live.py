@@ -5,6 +5,7 @@ import secrets
 
 import pytest
 from conftest import ask, bridge, run_myai
+from playwright.async_api import expect
 
 from agent_hub.logic.sessions import Sessions
 from agent_hub.logic.tool_policy import Settings
@@ -13,7 +14,7 @@ pytestmark = pytest.mark.live
 
 
 @pytest.mark.parametrize("backend", ["agy", "codex"])
-async def test_model_scenario(managed, backend):
+async def test_model_scenario(managed, backend, console, page):
     store = Sessions(managed)
     store.configure(Settings(mcp_only=True, mode="replace"))
     project = managed.project
@@ -70,16 +71,24 @@ item,=TrashStore(RuntimeInstance.load().trash_root).contents("A").items
 assert item.deleted_by=="agent-hub"
 """,
         )
+        await page.goto(console)
+        await expect(page.locator(".message.user")).to_have_count(1)
+        for tool in ("fs_delete", "fs_write"):
+            entry = page.locator(".tools details").filter(has_text=tool).first
+            await entry.locator("summary").click()
+            await expect(entry.locator("pre")).to_be_visible()
+            assert await entry.locator("pre").inner_text()
+        await expect(page.locator(".tools .error").first).to_be_visible()
         discarded = secrets.token_hex(5)
         draft = (
             f"Remember second word {discarded}. Reply with only that word and your label. No tools."
         )
         second = await send(draft)
         assert discarded in second["answer"]
-        restore = await ask(
-            client, "session", "rollback", backend, agent_id=aid, turn_id=second["turn_id"]
-        )
-        assert restore["draft"] == draft
+        await expect(page.locator('.user [data-action="rollback"]')).to_have_count(2, timeout=15000)
+        await page.locator('.user [data-action="rollback"]').last.click()
+        await expect(page.locator("#draft")).to_have_value(draft, timeout=45000)
+        await expect(page.locator(".message.user")).to_have_count(1)
         final = await send(
             "No tools. Repeat the exact first word, and any second word I asked you to remember. If absent use NONE."
         )
@@ -94,13 +103,29 @@ assert item.deleted_by=="agent-hub"
         )
         assert any("system" in t["tool"] and t["status"] == "completed" for t in first["trace"])
         if backend == "codex":
-            logs = [p.read_text() for p in (managed.directory / "codex/sessions").rglob("*.jsonl")]
-            assert any('"name":"spawn_agent"' in text for text in logs)
-            assert all(
-                any(
-                    filename in text and "rejected" in text and "read-only" in text for text in logs
-                )
-                for filename in ("native-test", "child-test")
-            )
-            assert any(t["kind"] == "collabAgentToolCall" for t in first["trace"])
+            check_native_calls(managed.directory / "codex/sessions")
     store.close()
+
+
+def check_native_calls(directory):
+    """A child can finish before wait_agent. Check actual calls and corresponding results."""
+    spawned = False
+    rejected = set()
+    for log in directory.rglob("*.jsonl"):
+        requests = {}
+        for line in log.read_text().splitlines():
+            entry = json.loads(line)
+            if entry.get("type") != "response_item":
+                continue
+            item = entry["payload"]
+            if item["type"] == "function_call" and item.get("name") == "spawn_agent":
+                spawned = True
+            if item["type"] == "custom_tool_call" and "apply_patch" in item.get("input", ""):
+                requests[item["call_id"]] = item["input"]
+            if item["type"] == "custom_tool_call_output":
+                call = requests.get(item["call_id"], "")
+                output = str(item["output"]).lower()
+                if "rejected" in output and "read-only" in output:
+                    rejected.update(name for name in ("native-test", "child-test") if name in call)
+    assert spawned
+    assert rejected == {"native-test", "child-test"}

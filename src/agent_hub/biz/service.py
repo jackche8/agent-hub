@@ -82,7 +82,7 @@ class Service:
 
     def schema(self, domain, op):
         if domain not in OPS or op not in OPS[domain]:
-            raise HubError("INVALID_OPERATION", f"沒有 {domain}.{op} 操作，請用 help 查詢")
+            raise HubError("INVALID_OPERATION", f"没有 {domain}.{op} 操作，请用 help 查找")
         func = self.help if op == "help" else getattr(self, f"{domain}_{op}")
         return TypeAdapter(func, config=ConfigDict(strict=True))
 
@@ -96,7 +96,7 @@ class Service:
         try:
             args = params if params is not None else {}
             if not isinstance(args, dict) or "backend" in args:
-                raise HubError("INVALID_PARAMS", "params 須為物件，backend 請在外層指定")
+                raise HubError("INVALID_PARAMS", "params 须为对象，backend 请在外层指定")
             if op == "help":
                 target = self.schema(domain, op).validate_python(args)
                 return {
@@ -107,7 +107,7 @@ class Service:
                 }
             if aid := args.get("agent_id"):
                 if not isinstance(aid, str) or self.store.agent(aid)["backend"] != backend:
-                    raise HubError("AGENT_SCOPE", "Agent 不屬於所選後端")
+                    raise HubError("AGENT_SCOPE", "Agent 不属于所选后端")
             result = self.schema(domain, op).validate_python({"backend": backend, **args})
             return await result if inspect.isawaitable(result) else result
         except ValidationError as exc:
@@ -245,7 +245,7 @@ class Service:
             return {"session_id": row["session_id"], "draft": row["prompt"], "turn_id": turn_id}
         except HubError as exc:
             raise HubError(
-                "ROLLBACK_UNAVAILABLE", f"{backend} 無法回退，對話保持原狀。{exc}"
+                "ROLLBACK_UNAVAILABLE", f"{backend} 无法回退，对话保持原状。{exc}"
             ) from exc
         finally:
             self.store.release(agent_id)
@@ -257,7 +257,7 @@ class Service:
 
     async def mcp_tools(self, backend: Engine, server: Label):
         if server not in self.mcp_catalog(backend)["servers"]:
-            raise HubError("MCP_NOT_ALLOWED", f"{server} 不在可選清單")
+            raise HubError("MCP_NOT_ALLOWED", f"{server} 不在可选列表")
         tools = await self.operator_tools(server)
         allow = self.store.settings().permissions.mcp_tools.get(server)
         return {"tools": [t for t in tools if allow is None or t in allow]}
@@ -265,7 +265,7 @@ class Service:
     async def operator_tools(self, server):
         catalog, _ = read_catalog(self.store.paths.project)
         if server not in catalog:
-            raise HubError("MCP_NOT_FOUND", "請指定專案內的 MCP 名稱")
+            raise HubError("MCP_NOT_FOUND", "请指定项目内的 MCP 名称")
         return await discover(server, catalog[server])
 
     def mcp_status(self, backend: Engine, agent_id: Label):

@@ -3,16 +3,20 @@
 import asyncio
 import json
 import sqlite3
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from ..logic.common import Engine, HubError, Object
+from ..logic.projects import choose_directory
+from .projects import Projects
 from .service import AgentOp, HubOp, McpOp, Service, SessionOp
 
 
@@ -20,11 +24,11 @@ def failure(exc):
     if isinstance(exc, HubError):
         return {"status": "error", "error": exc.payload()}
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
-        message = "後端逾時，請確認登入及服務狀態"
+        message = "后端超时，请确认登录及服务状态"
     elif isinstance(exc, (OSError, sqlite3.Error)):
-        message = "無法存取 CLI 或本機資料，請確認安裝與檔案權限"
+        message = "无法访问 CLI 或本机数据，请确认安装与文件权限"
     else:
-        message = f"操作失敗 ({type(exc).__name__})"
+        message = f"操作失败 ({type(exc).__name__})"
     return {"status": "error", "error": {"code": "UNAVAILABLE", "message": message}}
 
 
@@ -75,7 +79,34 @@ def mcp_server(service: Service):
     return server
 
 
-def http_app(service: Service):
+def http_app(start: Service):
+    projects = Projects(start)
+    pending_usage: dict[str, asyncio.Task] = {}
+
+    async def quota(service, backend):
+        # Changing projects reloads the console. Share only in-flight quota queries,
+        # never a prior result, and always read fresh data after completion.
+        task = pending_usage.get(backend)
+        if not task or task.done():
+            task = asyncio.create_task(service.call("hub", "usage", backend))
+            pending_usage[backend] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done() and pending_usage.get(backend) is task:
+                pending_usage.pop(backend)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            pending = list(pending_usage.values())
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            projects.close()
+
     async def api(request):
         try:
             if request.headers.get("content-type", "").split(";")[0] != "application/json":
@@ -83,11 +114,29 @@ def http_app(service: Service):
             try:
                 body = await request.json()
             except ValueError as exc:
-                raise HubError("JSON", "請提供有效 JSON") from exc
+                raise HubError("JSON", "请提供有效 JSON") from exc
             if not isinstance(body, dict):
-                raise HubError("JSON", "請提供 JSON 物件")
+                raise HubError("JSON", "请提供 JSON 对象")
             domain, op = request.path_params["domain"], request.path_params["op"]
-            if domain == "operator" and op == "settings":
+            if domain == "operator" and op == "projects":
+                return JSONResponse(projects.list())
+            if domain == "operator" and op == "project_add":
+                return JSONResponse(projects.add(body.get("path")))
+            if domain == "operator" and op == "project_candidates":
+                return JSONResponse(
+                    projects.candidates(body.get("name"), body.get("size"), body.get("modified"))
+                )
+            if domain == "operator" and op == "project_pick":
+                return JSONResponse({"path": await choose_directory(projects.start.project)})
+            service = projects.resolve(request.headers.get("X-Agent-Project"))
+            if (
+                domain == "hub"
+                and op == "usage"
+                and body.get("backend") in ("agy", "codex")
+                and not body.get("params")
+            ):
+                result = await quota(service, body["backend"])
+            elif domain == "operator" and op == "settings":
                 result = service.operator(body.get("settings"))
             elif domain == "operator" and op == "tools" and isinstance(body.get("server"), str):
                 result = {"tools": await service.operator_tools(body["server"])}
@@ -101,9 +150,7 @@ def http_app(service: Service):
     web = Path(__file__).parents[1] / "web"
     if web.is_dir():
         routes.append(Mount("/", app=StaticFiles(directory=web, html=True)))
-    app = Starlette(routes=routes)
-
-    from starlette.middleware.base import BaseHTTPMiddleware
+    app = Starlette(routes=routes, lifespan=lifespan)
 
     async def local_only(request, call_next):
         origin = request.headers.get("origin")
@@ -111,7 +158,7 @@ def http_app(service: Service):
         if request.url.hostname not in ("localhost", "127.0.0.1", "::1") or (
             origin and origin != "http://" + host
         ):
-            return JSONResponse({"error": {"message": "僅接受本機同源請求"}}, status_code=403)
+            return JSONResponse({"error": {"message": "仅接受本机同源请求"}}, status_code=403)
         response = await call_next(request)
         response.headers.update(
             {

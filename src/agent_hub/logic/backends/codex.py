@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import shutil
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,11 +123,24 @@ class Codex(Backend):
         profile.mkdir(mode=0o700, exist_ok=True)
         # Never import project-level .codex settings or persist into the login source.
         source = Path(os.getenv("CODEX_HOME", Path.home() / ".codex"))
-        for file in ("auth.json", "models_cache.json"):
-            src = source / file
-            if src.is_file() and not (profile / file).exists():
-                shutil.copyfile(src, profile / file)
-                (profile / file).chmod(0o600)
+        if source.resolve() == profile.resolve():
+            raise HubError("INVALID_PROFILE", "CODEX_HOME 必须与 Hub 私有设置目录分开")
+        auth = source / "auth.json"
+        local = profile / "auth.json"
+        stamp = profile / ".login-source"
+        if auth.is_file():
+            # Refresh only on a change at the login source. The CLI can rotate the private copy.
+            stat = auth.stat()
+            version = f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}"
+            if not local.exists() or not stamp.exists() or stamp.read_text() != version:
+                self.atomic(local, auth.read_text())
+                self.atomic(stamp, version)
+        elif stamp.exists():
+            local.unlink(missing_ok=True)
+            stamp.unlink()
+        cache = source / "models_cache.json"
+        if cache.is_file() and not (profile / cache.name).exists():
+            self.atomic(profile / cache.name, cache.read_text())
         cwd = self.paths.project
         roots = {cwd, *[p for p in cwd.parents if (p / ".git").exists()]}
         content = "".join(
@@ -164,23 +176,23 @@ class Codex(Backend):
         thread = response["thread"]
         tid = thread.get("id")
         if not tid or (previous and ((tid == previous) == bool(before))):
-            raise HubError("THREAD_MISMATCH", "Codex 回傳不符預期的會話")
+            raise HubError("THREAD_MISMATCH", "Codex 返回不符预期的会话")
         if before and any(t.get("id") == before for t in thread.get("turns", [])):
             raise HubError(
-                "ROLLBACK_UNAVAILABLE", "Codex 未排除指定回合，請更新支援 beforeTurnId 的 CLI"
+                "ROLLBACK_UNAVAILABLE", "Codex 未排除指定回合，请更新支持 beforeTurnId 的 CLI"
             )
         expected = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[params["sandbox"]]
         if response.get("sandbox", {}).get("type") != expected:
-            raise HubError("SANDBOX_MISMATCH", "Codex 未套用要求的沙盒")
+            raise HubError("SANDBOX_MISMATCH", "Codex 未应用要求的沙盒")
         if response.get("cwd") and Path(response["cwd"]).resolve() != self.paths.project:
-            raise HubError("PROJECT_SCOPE", "Codex 回傳其他專案目錄")
+            raise HubError("PROJECT_SCOPE", "Codex 返回其他项目目录")
         return tid
 
     async def rewind(self, plan: Plan, previous: str | None, turn_id: str | None):
         if not previous:
             return None
         if not turn_id:
-            raise HubError("ROLLBACK_UNAVAILABLE", "找不到這一輪的 Codex 原生回合 ID，無法安全回退")
+            raise HubError("ROLLBACK_UNAVAILABLE", "找不到这一轮的 Codex 原生回合 ID，无法安全回退")
         async with self.connect() as cli:
             return await self.thread(cli, plan, previous, before=turn_id)
 
@@ -257,5 +269,5 @@ class Codex(Backend):
                     )
             buckets.append({"name": data.get("limitName") or name, "windows": windows})
         if not any(b["windows"] for b in buckets):
-            raise HubError("USAGE", "Codex 未回傳額度，請確認登入")
+            raise HubError("USAGE", "Codex 未返回额度，请确认登录")
         return {"buckets": buckets}

@@ -17,9 +17,9 @@ def main():
     parser.add_argument("--port", type=int, default=4320)
     args = parser.parse_args()
     if os.getenv("AGENT_HUB_CHILD"):
-        parser.error("禁止以 Agent 工具遞迴啟動 agent-hub")
+        parser.error("禁止以 Agent 工具递归启动 agent-hub")
     if args.port == 4319:
-        parser.error("4319 已保留給舊服務")
+        parser.error("4319 已保留给旧服务")
     os.umask(0o077)
     with closing(Sessions(Paths(args.project, args.data_dir))) as store:
         service = Service(store)
@@ -33,6 +33,7 @@ def main():
                 host="127.0.0.1",
                 port=args.port,
                 log_level="warning",
+                timeout_graceful_shutdown=2,
                 access_log=False,
             )
 

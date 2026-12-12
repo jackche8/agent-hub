@@ -117,7 +117,7 @@ class Rpc:
     async def _read(self) -> None:
         stream = self.proc.stdout
         assert stream is not None
-        failure = HubError("CLI_EXITED", "後端已結束，請檢查 CLI 安裝和登入狀態。")
+        failure = HubError("CLI_EXITED", "后端已结束，请检查 CLI 安装和登录状态。")
         try:
             while line := await stream.readline():
                 msg = json.loads(line)

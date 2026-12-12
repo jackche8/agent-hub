@@ -45,9 +45,9 @@ class Permissions(Strict):
     def check(self):
         for backend, names in self.builtins.items():
             if unknown := set(names) - set(BUILTINS[backend]):
-                raise ValueError(f"{backend} 無此內建工具 {sorted(unknown)}")
+                raise ValueError(f"{backend} 无此内置工具 {sorted(unknown)}")
         if self.mcp_servers is not None and set(self.mcp_tools) - set(self.mcp_servers):
-            raise ValueError("請先選取工具所屬的 MCP")
+            raise ValueError("请先选取工具所属的 MCP")
         return self
 
 
@@ -69,9 +69,9 @@ class Profile(Strict):
 
 def validate_prompt(backend: Engine, text: str):
     size, limit, unit = (
-        (len(text.encode()), 24000, "UTF-8 位元組")
+        (len(text.encode()), 24000, "UTF-8 字节")
         if backend == "agy"
-        else (len(text), 64000, "字元")
+        else (len(text), 64000, "字符")
     )
     if size > limit:
         raise HubError("PROMPT_LIMIT", f"{backend} 收到 {size} {unit}，上限 {limit} {unit}")
@@ -208,7 +208,7 @@ def compile_plan(
         ):
             raise HubError(
                 "MYAI_REQUIRED",
-                "只用 MCP 需要 myai_tools 和檔案工具。請在專案 .mcp.json 或 .agents/mcp_config.json 設定，並在全域與預設中允許。",
+                "只用 MCP 需要 myai_tools 和文件工具。请在项目 .mcp.json 或 .agents/mcp_config.json 设置，并在全局与预设中允许。",
             )
     custom = (
         mode == "replace" and bool(profile.system_prompt) or set(native) != set(BUILTINS[backend])

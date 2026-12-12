@@ -5,10 +5,24 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    "test_native_directory_drop": ("biz/projects.py", "if (p.parent / name).is_dir()", "if False"),
+    "test_project_navigation": (
+        "biz/projects.py",
+        "key = key or self.start.key",
+        "key = self.start.key",
+    ),
+    "test_usage_refresh": ("web/app.js", "30 * 60 * 1000", "35 * 60 * 1000"),
+    "test_rollback_in_console": ("web/app.js", "setDraft(result.draft)", "setDraft('')"),
+    "test_drawers_and_mobile": (
+        "web/permissions.js",
+        "intersect(list, global.mcp_tools[name], role.mcp_tools[name])",
+        "intersect(list, role.mcp_tools[name])",
+    ),
     "test_codex_visible_tools": (
         "logic/tool_policy.py",
         '"shell_tool": "shell" in self.native',
@@ -89,7 +103,7 @@ def run(test):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=100,
+            timeout=130,
         )
         killed = (
             result.returncode == 1 and "FAILED " in result.stdout and f"::{test}" in result.stdout
@@ -99,4 +113,6 @@ def run(test):
 
 
 if __name__ == "__main__":
-    sys.exit(0 if all([run(t) for t in sys.argv[1:] or CASES]) else 1)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(run, sys.argv[1:] or CASES))
+    sys.exit(0 if all(results) else 1)

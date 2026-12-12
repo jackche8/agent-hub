@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from contextlib import contextmanager
+from pathlib import Path
 from uuid import uuid4
 
 from .common import HubError, Paths
@@ -30,6 +31,23 @@ class Store:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS global_settings.settings(id INTEGER PRIMARY KEY, body TEXT NOT NULL)"
         )
+
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS global_settings.projects(key TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL)"
+        )
+        self.register(paths)
+
+    def register(self, paths: Paths):
+        self.db.execute(
+            "INSERT OR IGNORE INTO global_settings.projects VALUES (?,?)",
+            (paths.key, str(paths.project)),
+        )
+
+    def registered(self) -> dict[str, Path]:
+        return {
+            r["key"]: Path(r["path"])
+            for r in self.db.execute("SELECT * FROM global_settings.projects ORDER BY rowid DESC")
+        }
 
     def close(self):
         self.db.close()
@@ -61,7 +79,7 @@ class Store:
             "preset_id": row["id"],
             "source": row["source"],
             "deny_write": bool(row["deny_write"]),
-            "note": "已禁止 MYAI 寫入工具。AGY 原生無法逐項限制，由 Hub 的 MCP 轉接層執行。"
+            "note": "已禁止 MYAI 写入工具。AGY 原生无法逐项限制，由 Hub 的 MCP 转接层运行。"
             if row["deny_write"]
             else "",
         }
@@ -69,7 +87,7 @@ class Store:
     def preset(self, pid):
         row = self.db.execute("SELECT * FROM presets WHERE id=?", (pid,)).fetchone()
         if not row:
-            raise HubError("PRESET_NOT_FOUND", "找不到本專案預設")
+            raise HubError("PRESET_NOT_FOUND", "找不到本项目预设")
         return self._preset(row)
 
     def presets(self):
@@ -89,7 +107,7 @@ class Store:
                 (pid, profile.name, profile.model_dump_json(), source, int(deny)),
             )
         except sqlite3.IntegrityError as exc:
-            raise HubError("DUPLICATE", f"名稱 {profile.name} 已被使用") from exc
+            raise HubError("DUPLICATE", f"名称 {profile.name} 已被使用") from exc
         return self.preset(pid)
 
     def import_all(self, entries):
@@ -115,5 +133,5 @@ class Store:
 
     def delete(self, pid):
         if not self.db.execute("DELETE FROM presets WHERE id=?", (pid,)).rowcount:
-            raise HubError("PRESET_NOT_FOUND", "找不到本專案預設")
+            raise HubError("PRESET_NOT_FOUND", "找不到本项目预设")
         return {"deleted": pid}

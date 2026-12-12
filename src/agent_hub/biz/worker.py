@@ -52,14 +52,14 @@ async def execute(store, aid, key):
             if cancel in done:
                 store.finish(key, "cancelled")
             else:
-                raise HubError("TURN_TIMEOUT", "回合超過 1800 秒")
+                raise HubError("TURN_TIMEOUT", "回合超过 1800 秒")
     except HubError as exc:
         store.finish(key, "error", error=exc.payload())
     except Exception as exc:
         store.finish(
             key,
             "error",
-            error={"code": "WORKER_ERROR", "message": f"後端回應異常 ({type(exc).__name__})"},
+            error={"code": "WORKER_ERROR", "message": f"后端响应异常 ({type(exc).__name__})"},
         )
     finally:
         cancel.cancel()

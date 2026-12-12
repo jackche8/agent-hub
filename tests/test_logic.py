@@ -191,3 +191,40 @@ def test_history_checkpoint(paths):
     items = store.messages(aid, None, None, 10, True)["items"]
     assert [m["prompt"] for m in items] == ["0"]
     store.close()
+
+
+def test_codex_visible_tools(paths):
+    import shutil
+    import subprocess
+
+    from conftest import CODEX
+
+    home = Path(os.environ["CODEX_HOME"])
+    home.mkdir()
+    if (CODEX / "models_cache.json").exists():
+        shutil.copyfile(CODEX / "models_cache.json", home / "models_cache.json")
+    for only in (False, True):
+        plan = compile_plan(
+            "codex",
+            Settings(mcp_only=only),
+            Profile(name="test"),
+            {"myai_tools": {"command": "unused"}},
+        )
+        params = plan.codex_params()
+        args = ["codex", "debug", "prompt-input", "-c", 'model="gpt-6.3-astra"']
+        for key, value in params["config"]["features"].items():
+            args += ["-c", f"features.{key}={json.dumps(value)}"]
+        args += [
+            "-c",
+            f'sandbox_mode="{params["sandbox"]}"',
+            "-c",
+            f'web_search="{params["config"]["web_search"]}"',
+            "test",
+        ]
+        result = subprocess.run(
+            args, cwd=paths.project, capture_output=True, check=True, timeout=25
+        )
+        tools = json.dumps(json.loads(result.stdout)[0]["tools"])
+        assert ("### `exec_command`" in tools) == (not only)
+        assert "### `apply_patch`" in tools
+        assert ("### `view_image`" in tools) == (not only)

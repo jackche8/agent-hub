@@ -312,3 +312,9 @@ class Sessions(Store):
                 turn_id,
             ),
         )
+
+    def set_profile(self, agent_id, profile):
+        self.db.execute(
+            "UPDATE agents SET config=json_set(config,'$.profile',json(?)) WHERE agent_id=?",
+            (json.dumps(profile), agent_id),
+        )

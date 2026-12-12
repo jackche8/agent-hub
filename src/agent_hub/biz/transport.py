@@ -1,0 +1,126 @@
+"""Thin adapters. Only trusted local console requests can edit operator settings."""
+
+import asyncio
+import json
+import sqlite3
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from ..logic.common import Engine, HubError, Object
+from .service import AgentOp, HubOp, McpOp, Service, SessionOp
+
+
+def failure(exc):
+    if isinstance(exc, HubError):
+        return {"status": "error", "error": exc.payload()}
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        message = "後端逾時，請確認登入及服務狀態"
+    elif isinstance(exc, (OSError, sqlite3.Error)):
+        message = "無法存取 CLI 或本機資料，請確認安裝與檔案權限"
+    else:
+        message = f"操作失敗 ({type(exc).__name__})"
+    return {"status": "error", "error": {"code": "UNAVAILABLE", "message": message}}
+
+
+def mcp_server(service: Service):
+    server = FastMCP(
+        "agent-hub",
+        log_level="WARNING",
+        instructions=(
+            "Use agent(op='run',backend='agy' or 'codex',params={'prompt':..., 'preset_id':...}) to delegate. "
+            "Continue using send with agent_id. A running result can be polled with wait. "
+            "Use op=help for exact parameters. Every ID belongs to this project."
+        ),
+    )
+
+    async def call(domain, op, backend, params):
+        try:
+            payload = await service.call(domain, op, backend, params)
+        except Exception as exc:
+            payload = failure(exc)
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+            structuredContent=payload,
+            isError=payload.get("status") == "error",
+        )
+
+    @server.tool()
+    async def agent(op: AgentOp, backend: Engine, params: Object | None = None) -> CallToolResult:
+        """Run a task or create, send, wait, cancel and inspect project agents. Use permissions to narrow tools."""
+        return await call("agent", op, backend, params)
+
+    @server.tool()
+    async def session(
+        op: SessionOp, backend: Engine, params: Object | None = None
+    ) -> CallToolResult:
+        """Switch or compact sessions. rollback takes agent_id and turn_id, returns the original draft."""
+        return await call("session", op, backend, params)
+
+    @server.tool()
+    async def mcp(op: McpOp, backend: Engine, params: Object | None = None) -> CallToolResult:
+        """Inspect project servers and tools or restrict an agent's permissions."""
+        return await call("mcp", op, backend, params)
+
+    @server.tool()
+    async def hub(op: HubOp, backend: Engine, params: Object | None = None) -> CallToolResult:
+        """List models, usage and settings. Manage presets or import global Claude agents."""
+        return await call("hub", op, backend, params)
+
+    return server
+
+
+def http_app(service: Service):
+    async def api(request):
+        try:
+            if request.headers.get("content-type", "").split(";")[0] != "application/json":
+                raise HubError("JSON", "需要 application/json")
+            try:
+                body = await request.json()
+            except ValueError as exc:
+                raise HubError("JSON", "請提供有效 JSON") from exc
+            if not isinstance(body, dict):
+                raise HubError("JSON", "請提供 JSON 物件")
+            domain, op = request.path_params["domain"], request.path_params["op"]
+            if domain == "operator" and op == "settings":
+                result = service.operator(body.get("settings"))
+            elif domain == "operator" and op == "tools" and isinstance(body.get("server"), str):
+                result = {"tools": await service.operator_tools(body["server"])}
+            else:
+                result = await service.call(domain, op, body.get("backend"), body.get("params"))
+            return JSONResponse(result)
+        except Exception as exc:
+            return JSONResponse(failure(exc), status_code=400 if isinstance(exc, HubError) else 503)
+
+    routes = [Route("/api/{domain}/{op}", api, methods=["POST"])]
+    web = Path(__file__).parents[1] / "web"
+    if web.is_dir():
+        routes.append(Mount("/", app=StaticFiles(directory=web, html=True)))
+    app = Starlette(routes=routes)
+
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    async def local_only(request, call_next):
+        origin = request.headers.get("origin")
+        host = request.headers.get("host", "")
+        if request.url.hostname not in ("localhost", "127.0.0.1", "::1") or (
+            origin and origin != "http://" + host
+        ):
+            return JSONResponse({"error": {"message": "僅接受本機同源請求"}}, status_code=403)
+        response = await call_next(request)
+        response.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+            }
+        )
+        return response
+
+    app.add_middleware(BaseHTTPMiddleware, dispatch=local_only)
+    return app

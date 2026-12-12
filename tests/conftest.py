@@ -27,7 +27,9 @@ def isolated(tmp_path, monkeypatch, request):
         # The backend makes a private, writable copy. Never symlink login files.
         monkeypatch.setenv("CODEX_HOME", str(CODEX))
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(CLAUDE))
-    return home
+    yield home
+    for auth in tmp_path.glob("state/*/codex/auth.json"):
+        auth.unlink(missing_ok=True)
 
 
 @pytest.fixture
@@ -109,3 +111,93 @@ for name in ("A","B"):
     }
     (paths.project / ".mcp.json").write_text(json.dumps({"mcpServers": servers}))
     return paths
+
+
+def bridge(paths):
+    import sys
+
+    from agent_hub.logic.mcp_catalog import connect
+
+    env = {
+        k: os.environ[k]
+        for k in (
+            "PATH",
+            "HOME",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+            "LANG",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "PYTHONPATH",
+        )
+        if k in os.environ
+    }
+    return connect(
+        {
+            "command": sys.executable,
+            "args": [
+                "-m",
+                "agent_hub",
+                "mcp",
+                "--project",
+                str(paths.project),
+                "--data-dir",
+                str(paths.data),
+            ],
+            "env": env,
+        }
+    )
+
+
+async def ask(client, domain, op, backend="agy", **params):
+    result = await client.call_tool(domain, {"op": op, "backend": backend, "params": params})
+    if result.isError:
+        detail = (
+            (result.structuredContent or {}).get("error", {}).get("message", "MCP request failed")
+        )
+        pytest.fail(f"{domain}.{op}: {detail[:240]}")
+    return result.structuredContent
+
+
+@pytest.fixture
+def console(paths):
+    """Real loopback HTTP. The stdio server in tests is a second, independent process."""
+    import socket
+    import sys
+    import time
+
+    with socket.socket() as sock:
+        sock.bind(("localhost", 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "agent_hub",
+            "serve",
+            "--project",
+            str(paths.project),
+            "--port",
+            str(port),
+            "--data-dir",
+            str(paths.data),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(100):
+            try:
+                with socket.create_connection(("localhost", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            pytest.fail("Console failed to start")
+        yield f"http://localhost:{port}"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

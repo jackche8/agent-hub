@@ -154,6 +154,13 @@ class Plan:
         return params
 
 
+def permitted_servers(settings: Settings):
+    selected = settings.permissions.mcp_servers
+    if settings.mcp_only and selected is None:
+        return ["myai_tools", "ppwiki"]
+    return selected
+
+
 def compile_plan(
     backend: Engine,
     settings: Settings,
@@ -175,9 +182,7 @@ def compile_plan(
         or deny_write
     ):
         native = [name for name in native if name not in DELEGATION]
-    selected = acl.mcp_servers
-    if settings.mcp_only and selected is None:
-        selected = ["myai_tools", "ppwiki"]
+    selected = intersection(permitted_servers(settings), acl.mcp_servers)
     servers = {}
     for name, spec in catalog.items():
         if selected is not None and name not in selected:

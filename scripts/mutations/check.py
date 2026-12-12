@@ -9,6 +9,31 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    "test_codex_visible_tools": (
+        "logic/tool_policy.py",
+        '"shell_tool": "shell" in self.native',
+        '"shell_tool": True',
+    ),
+    "test_shared_preset_crud": (
+        "biz/service.py",
+        "profile.models[backend] = model",
+        "profile.models[backend] = 'wrong'",
+    ),
+    "test_boundaries_and_global_ceiling": (
+        "biz/service.py",
+        'self.store.agent(aid)["backend"] != backend',
+        "False",
+    ),
+    "test_background_cancel_and_rollback": (
+        "biz/service.py",
+        '"draft": row["prompt"]',
+        '"draft": ""',
+    ),
+    "test_model_scenario": (
+        "logic/tool_policy.py",
+        '"mcp_only": self.mcp_only',
+        '"mcp_only": False',
+    ),
     "test_history_checkpoint": ("logic/sessions.py", "rowid>=?", "rowid>?"),
     "test_preset_sync": ("logic/claude_presets.py", 'metadata.get("effort")', "None"),
     "test_limits_and_policy": (
@@ -48,7 +73,17 @@ def run(test):
             raise RuntimeError(f"Review mutation for {test}")
         target.write_text(src.replace(old, new))
         result = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "--tb=short", "-k", test, "-m", "not live"],
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "--tb=short",
+                "-k",
+                test,
+                "-m",
+                "live" if test == "test_model_scenario" else "not live",
+            ],
             cwd=ROOT,
             env={**os.environ, "PYTHONPATH": str(tmp), "AGENT_HUB_MUTATION": str(tmp)},
             stdout=subprocess.PIPE,

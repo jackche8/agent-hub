@@ -52,9 +52,10 @@ class Turn:
             failed = isinstance(result, dict) and result.get("isError")
             self.trace.append(
                 {
+                    "kind": kind,
                     "tool": item.get("tool") or kind,
                     "server": item.get("server", ""),
-                    "status": "error" if failed else item.get("status", ""),
+                    "status": "error" if failed else item.get("status") or "completed",
                     "arguments": describe(
                         item.get("arguments") or item.get("query") or item.get("command")
                     ),

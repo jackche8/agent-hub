@@ -1,0 +1,330 @@
+"""Shared application operations for the MCP and first-party local console."""
+
+import inspect
+import time
+from typing import Annotated, Literal, get_args
+
+from pydantic import ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
+
+from ..logic import claude_presets
+from ..logic.common import Engine, HubError, Object
+from ..logic.mcp_catalog import discover, read_catalog
+from ..logic.sessions import Sessions
+from ..logic.tool_policy import (
+    BUILTINS,
+    SAFE,
+    Effort,
+    Label,
+    Mode,
+    Permissions,
+    Profile,
+    Settings,
+    narrow,
+    permitted_servers,
+    validate_prompt,
+)
+from . import jobs
+from .runtime import driver, plan_for, require_files
+
+AgentOp = Literal[
+    "list",
+    "get",
+    "create",
+    "run",
+    "send",
+    "wait",
+    "cancel",
+    "messages",
+    "close",
+    "reopen",
+    "delete",
+    "help",
+]
+SessionOp = Literal["list", "create", "switch", "compact", "rollback", "help"]
+McpOp = Literal["catalog", "tools", "status", "restrict", "help"]
+HubOp = Literal[
+    "status",
+    "models",
+    "usage",
+    "settings",
+    "preset_list",
+    "preset_create",
+    "preset_update",
+    "preset_delete",
+    "preset_import",
+    "help",
+]
+OPS = {
+    "agent": get_args(AgentOp),
+    "session": get_args(SessionOp),
+    "mcp": get_args(McpOp),
+    "hub": get_args(HubOp),
+}
+Prompt = Annotated[str, StringConstraints(min_length=1, max_length=500000, pattern=r"\S")]
+Timeout = Annotated[float, Field(gt=0, le=3600, allow_inf_nan=False)]
+
+
+def as_profile(row):
+    return Profile.model_validate({k: row[k] for k in Profile.model_fields})
+
+
+def validation(exc):
+    detail = ", ".join(
+        ".".join(map(str, e["loc"])) + " " + e["msg"]
+        for e in exc.errors(include_input=False, include_url=False)[:5]
+    )
+    return HubError("INVALID_PARAMS", detail)
+
+
+class Service:
+    def __init__(self, store: Sessions):
+        self.store = store
+
+    def schema(self, domain, op):
+        if domain not in OPS or op not in OPS[domain]:
+            raise HubError("INVALID_OPERATION", f"沒有 {domain}.{op} 操作，請用 help 查詢")
+        func = self.help if op == "help" else getattr(self, f"{domain}_{op}")
+        return TypeAdapter(func, config=ConfigDict(strict=True))
+
+    def help(self, op: Label | None = None):
+        return op
+
+    async def call(self, domain: str, op: str, backend: Engine, params: Object | None = None):
+        self.store.recover()
+        if backend not in ("agy", "codex"):
+            raise HubError("BACKEND", f"收到 {backend}，需要 agy 或 codex")
+        try:
+            args = params if params is not None else {}
+            if not isinstance(args, dict) or "backend" in args:
+                raise HubError("INVALID_PARAMS", "params 須為物件，backend 請在外層指定")
+            if op == "help":
+                target = self.schema(domain, op).validate_python(args)
+                return {
+                    "operations": {
+                        name: self.schema(domain, name).json_schema()
+                        for name in ([target] if target else OPS[domain])
+                    }
+                }
+            if aid := args.get("agent_id"):
+                if not isinstance(aid, str) or self.store.agent(aid)["backend"] != backend:
+                    raise HubError("AGENT_SCOPE", "Agent 不屬於所選後端")
+            result = self.schema(domain, op).validate_python({"backend": backend, **args})
+            return await result if inspect.isawaitable(result) else result
+        except ValidationError as exc:
+            raise validation(exc) from exc
+
+    def agent_list(self, backend: Engine, include_closed: bool = False):
+        agents = []
+        for a in self.store.agents(include_closed):
+            if a["backend"] == backend:
+                profile = a.pop("profile")
+                agents.append({**a, "model": profile["models"].get(backend)})
+        return {"agents": agents}
+
+    def agent_get(self, backend: Engine, agent_id: Label):
+        a = self.store.agent(agent_id)
+        return {**a, "effective": plan_for(self.store, a).public()}
+
+    async def agent_create(
+        self,
+        backend: Engine,
+        name: Label | None = None,
+        preset_id: Label | None = None,
+        model: Label | None = None,
+        effort: Effort | None = None,
+        system_prompt: str | None = None,
+        mode: Mode | None = None,
+        permissions: Permissions | None = None,
+    ):
+        preset = self.store.preset(preset_id) if preset_id else None
+        profile = as_profile(preset) if preset else Profile(name=name or backend.upper())
+        profile.name = name or profile.name
+        if system_prompt is not None:
+            profile.system_prompt = system_prompt
+        if model:
+            profile.models[backend] = model
+        profile.effort = effort or profile.effort
+        profile.mode = mode or profile.mode
+        profile.permissions = narrow(profile.permissions, permissions or Permissions())
+        config = {
+            "backend": backend,
+            "profile": profile.model_dump(),
+            "preset_id": preset_id,
+            "deny_write": bool(preset and preset["deny_write"]),
+        }
+        plan = plan_for(self.store, config)
+        await require_files(plan)
+        return {**self.store.create(profile.name, config), "effective": plan.public()}
+
+    async def agent_run(
+        self,
+        backend: Engine,
+        prompt: Prompt,
+        name: Label | None = None,
+        preset_id: Label | None = None,
+        model: Label | None = None,
+        effort: Effort | None = None,
+        system_prompt: str | None = None,
+        mode: Mode | None = None,
+        permissions: Permissions | None = None,
+        wait: bool = True,
+        timeout_sec: Timeout = 120,
+    ):
+        a = await self.agent_create(
+            backend, name, preset_id, model, effort, system_prompt, mode, permissions
+        )
+        return await self.agent_send(backend, a["agent_id"], prompt, wait, timeout_sec)
+
+    async def agent_send(
+        self,
+        backend: Engine,
+        agent_id: Label,
+        prompt: Prompt,
+        wait: bool = True,
+        timeout_sec: Timeout = 120,
+        interrupt: bool = False,
+    ):
+        agent = self.store.agent(agent_id)
+        if interrupt and (key := agent["active_turn_id"]):
+            self.store.cancel(agent_id, key)
+            await jobs.wait_for(self.store, agent_id, key, 10)
+        plan_for(self.store, agent)
+        key = jobs.start(self.store, agent_id, prompt, "send")
+        return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
+
+    async def agent_wait(
+        self, backend: Engine, agent_id: Label, turn_id: Label, timeout_sec: Timeout = 120
+    ):
+        return await jobs.wait_for(self.store, agent_id, turn_id, timeout_sec)
+
+    def agent_cancel(self, backend: Engine, agent_id: Label, turn_id: Label | None = None):
+        return {"cancel_requested": self.store.cancel(agent_id, turn_id)}
+
+    def agent_messages(
+        self,
+        backend: Engine,
+        agent_id: Label,
+        session_id: Label | None = None,
+        turn_id: Label | None = None,
+        limit: Annotated[int, Field(ge=1, le=10000)] = 200,
+        include_trace: bool = True,
+    ):
+        return self.store.messages(agent_id, session_id, turn_id, limit, include_trace)
+
+    def agent_close(self, backend: Engine, agent_id: Label):
+        return self.store.lifecycle(agent_id, "close")
+
+    def agent_reopen(self, backend: Engine, agent_id: Label):
+        return self.store.lifecycle(agent_id, "reopen")
+
+    def agent_delete(self, backend: Engine, agent_id: Label):
+        return self.store.lifecycle(agent_id, "delete")
+
+    def session_list(self, backend: Engine, agent_id: Label):
+        return self.store.sessions(agent_id)
+
+    def session_create(self, backend: Engine, agent_id: Label, title: str = ""):
+        return self.store.activate(agent_id, title=title)
+
+    def session_switch(self, backend: Engine, agent_id: Label, session_id: Label):
+        return self.store.activate(agent_id, session_id)
+
+    async def session_compact(
+        self, backend: Engine, agent_id: Label, wait: bool = True, timeout_sec: Timeout = 120
+    ):
+        key = jobs.start(self.store, agent_id, "", "compact")
+        return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
+
+    async def session_rollback(self, backend: Engine, agent_id: Label, turn_id: Label):
+        row = self.store.checkpoint(agent_id, turn_id)
+        try:
+            plan = plan_for(self.store, self.store.agent(agent_id))
+            cli = driver(self.store, backend, agent_id)
+            branch = await cli.rewind(plan, row["previous"], row["native_turn"])
+            self.store.restore(row, branch)
+            return {"session_id": row["session_id"], "draft": row["prompt"], "turn_id": turn_id}
+        except HubError as exc:
+            raise HubError(
+                "ROLLBACK_UNAVAILABLE", f"{backend} 無法回退，對話保持原狀。{exc}"
+            ) from exc
+        finally:
+            self.store.release(agent_id)
+
+    def mcp_catalog(self, backend: Engine):
+        catalog, _ = read_catalog(self.store.paths.project)
+        names = permitted_servers(self.store.settings())
+        return {"servers": [n for n in catalog if names is None or n in names]}
+
+    async def mcp_tools(self, backend: Engine, server: Label):
+        if server not in self.mcp_catalog(backend)["servers"]:
+            raise HubError("MCP_NOT_ALLOWED", f"{server} 不在可選清單")
+        tools = await self.operator_tools(server)
+        allow = self.store.settings().permissions.mcp_tools.get(server)
+        return {"tools": [t for t in tools if allow is None or t in allow]}
+
+    async def operator_tools(self, server):
+        catalog, _ = read_catalog(self.store.paths.project)
+        if server not in catalog:
+            raise HubError("MCP_NOT_FOUND", "請指定專案內的 MCP 名稱")
+        return await discover(server, catalog[server])
+
+    def mcp_status(self, backend: Engine, agent_id: Label):
+        return self.agent_get(backend, agent_id)["effective"]
+
+    def mcp_restrict(self, backend: Engine, agent_id: Label, permissions: Permissions):
+        with self.store.write():
+            agent = self.store.agent(agent_id, idle=True)
+            p = Profile.model_validate(agent["profile"])
+            p.permissions = narrow(p.permissions, permissions)
+            agent["profile"] = p.model_dump()
+            plan = plan_for(self.store, agent)
+            self.store.set_profile(agent_id, agent["profile"])
+        return plan.public()
+
+    def hub_status(self, backend: Engine):
+        return {
+            "project": self.store.paths.project.name,
+            "backend": backend,
+            "settings": self.store.settings().model_dump(),
+        }
+
+    async def hub_models(self, backend: Engine):
+        return await driver(self.store, backend).models()
+
+    async def hub_usage(self, backend: Engine):
+        data = await driver(self.store, backend).usage()
+        return {**data, "updated_at": int(time.time())}
+
+    def hub_settings(self, backend: Engine):
+        return {"settings": self.store.settings().model_dump(), "builtins": BUILTINS, "safe": SAFE}
+
+    def hub_preset_list(self, backend: Engine):
+        return {"presets": self.store.presets()}
+
+    def hub_preset_create(self, backend: Engine, profile: Profile):
+        validate_prompt(backend, profile.system_prompt)
+        return self.store.save(profile)
+
+    def hub_preset_update(self, backend: Engine, preset_id: Label, profile: Profile):
+        validate_prompt(backend, profile.system_prompt)
+        return self.store.save(profile, preset_id)
+
+    def hub_preset_delete(self, backend: Engine, preset_id: Label):
+        return self.store.delete(preset_id)
+
+    def hub_preset_import(self, backend: Engine):
+        return self.store.import_all(claude_presets.discover())
+
+    def operator(self, settings: Object | None = None):
+        # Deliberately outside OPS. The operator owns the global ceiling, never the MCP caller.
+        if settings is not None:
+            try:
+                self.store.configure(Settings.model_validate(settings))
+            except ValidationError as exc:
+                raise validation(exc) from exc
+        catalog, _ = read_catalog(self.store.paths.project)
+        return {
+            **self.hub_settings("agy"),
+            "servers": list(catalog),
+            "project": self.store.paths.project.name,
+        }

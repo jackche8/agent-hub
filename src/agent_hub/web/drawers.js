@@ -22,6 +22,8 @@ const effort = (selected) =>
 const detailsHint =
   '<p class="hint">追加会保留原生提示，替换会改用自定义角色提示。后端的安全规则仍然生效。</p>'
 const modesLabel = { replace: '替换', append: '追加' }
+const roleTitle = (p) => (p.scope === 'global' ? `${p.label} · ${p.name}` : p.name)
+const importRoles = () => post('operator/preset_import', {})
 const modelCache = {}
 async function loadModel(backend, selected, target) {
   const el = $(target)
@@ -63,7 +65,10 @@ export function drawers(state, reload) {
   }
   const byId = (id) => presets.find((p) => p.preset_id === id)
   const presetOptions = (id) =>
-    option('', '不使用预设', id) + presets.map((p) => option(p.preset_id, p.name, id)).join('')
+    option('', '不使用预设', id) +
+    presets
+      .map((p) => option(p.preset_id, roleTitle(p) + (p.scope === 'global' ? '（全局）' : ''), id))
+      .join('')
   async function settings() {
     state.operator = await post('operator/settings', {})
     const data = state.operator.settings
@@ -101,7 +106,8 @@ export function drawers(state, reload) {
     const rows = presets
       .map((p) => {
         const id = `data-id="${p.preset_id}"`
-        return `<div class="preset"><h3>${esc(p.name)}<span class="tag">${p.source === 'claude' ? 'Claude Code' : '自定义'}</span></h3>
+        const scope = p.scope === 'global' ? '全局' : '本项目'
+        return `<div class="preset"><h3>${esc(roleTitle(p))}<span class="tag">${scope}</span></h3>
       <p>${esc(p.description || '没有描述')}</p>${p.note ? `<p class="info">${esc(p.note)}</p>` : ''}
       <div class="inline">${button('create', '使用预设', 'plus', 'line small', id)}
         ${button('edit', '编辑', 'edit', 'small', id)}${button('remove', '删除', 'trash', 'small danger', id)}</div></div>`
@@ -110,24 +116,26 @@ export function drawers(state, reload) {
     open(
       '角色预设',
       `<div class="inline between">${button('import', '导入 Claude Code', 'upload', 'line small')}${button('edit', '添加预设', 'plus', 'primary small')}</div>
-      <p class="hint" style="margin:13px 0">再次导入会同步同名 Claude 预设，保留自定义预设与已选模型。</p>
+      <p class="hint" style="margin:13px 0">编码员、前端和审查员由所有项目共用。导入会保留这三个角色的模型、推理强度、提示模式和工具权限。项目自建预设不变。</p>
       ${rows || '<p class="info">当前没有预设。你可以添加角色或导入 Claude Code 的全局子代理。</p>'}`,
     )
   }
   async function edit({ id }) {
     const p = byId(id) || {}
+    const shared = p.scope === 'global'
     open(
-      id ? '编辑预设' : '添加预设',
+      shared ? '编辑全局预设 · ' + p.label : id ? '编辑预设' : '添加预设',
       `<div class="fields">
-      ${field('预设名称', input('name', p.name, '例如：代码审查'))}
+      ${shared ? '<p class="info">保存后，所有项目新建的 Agent 使用新配置。已建 Agent 保持不变。修改只保存在 Hub，不会回写 Claude Code。</p>' : ''}
+      ${field(shared ? '角色标识' : '预设名称', input('name', p.name, '例如：代码审查'))}
       ${field('描述', area('description', p.description, 2))}
       ${field('系统提示词', area('prompt', p.system_prompt, 6))}
-      <small>共用预设最多 64,000 字符。创建 AGY 时另限 24,000 UTF-8 字节。</small>
+      <small>${shared ? '全局预设最多 24,000 UTF-8 字节。' : '项目预设最多 64,000 字符。创建 AGY 时另限 24,000 UTF-8 字节。'}</small>
       <div class="pair">${mode(p.mode)}${effort(p.effort)}</div>
       <div class="pair">${engines.map((b) => field(title(b) + ' 模型', `<select id="model-${b}"></select>`)).join('')}</div>
       ${p.note ? `<div class="info">${esc(p.note)}</div>` : ''}
       <div id="permissions"></div></div>`,
-      button('presets', '返回') + submit('保存预设'),
+      button('presets', '返回') + submit(shared ? '保存全局预设' : '保存预设'),
       async () => {
         const models = Object.fromEntries(
           engines.map((b) => [b, $('#model-' + b).value]).filter(([, v]) => v),
@@ -141,15 +149,16 @@ export function drawers(state, reload) {
           mode: $('#mode').value || null,
           permissions: read(),
         }
-        await call(id ? 'hub/preset_update' : 'hub/preset_create', 'codex', {
-          profile,
-          ...(id ? { preset_id: id } : {}),
-        })
+        const data = id ? { profile, preset_id: id } : { profile }
+        if (shared) await post('operator/preset_update', data)
+        else await call(id ? 'hub/preset_update' : 'hub/preset_create', 'codex', data)
         await list()
       },
     )
+    $('#name').readOnly = shared
     const read = permissionEditor($('#permissions'), state.operator, p.permissions, {
-      preset: { deny_write: p.deny_write },
+      shared,
+      preset: { deny_write: p.deny_write, permissions: p.permission_limit },
     })
     await Promise.all(engines.map((b) => loadModel(b, p.models?.[b], '#model-' + b)))
   }
@@ -171,7 +180,7 @@ export function drawers(state, reload) {
       <div><div class="inline between"><label class="field" for="preset">角色预设</label>
         ${presets.length ? '' : button('importForCreate', '导入 Claude Code', 'upload', 'small text')}</div>
         <select id="preset">${presetOptions(id)}</select></div>
-      <div class="pair">${field('子代理名称', input('name', p?.name || '', '默认使用后端名称'))}
+      <div class="pair">${field('子代理名称', input('name', p?.label || '', '默认使用后端名称'))}
         ${field('模型', '<select id="model"></select>')}</div>
       <details class="instructions"><summary>系统提示词与推理设置</summary>
       <div class="fields">
@@ -182,13 +191,15 @@ export function drawers(state, reload) {
       <div id="permissions"></div></div>`,
       button('dismiss', '取消') + submit('创建并打开'),
       async () => {
+        const role = byId($('#preset').value)
+        const override = (key, value) => ($(key).value === value ? null : $(key).value)
         const data = {
           name: $('#name').value || null,
           preset_id: $('#preset').value || null,
-          model: $('#model').value || null,
-          system_prompt: $('#prompt').value,
-          mode: $('#mode').value || null,
-          effort: $('#effort').value || null,
+          model: override('#model', role?.models[backend()]) || null,
+          system_prompt: override('#prompt', role?.system_prompt),
+          mode: override('#mode', role?.mode) || null,
+          effort: override('#effort', role?.effort) || null,
           permissions: read(),
         }
         const a = await call('agent/create', backend(), data)
@@ -204,7 +215,7 @@ export function drawers(state, reload) {
       const role = byId($('#preset').value)
       const b = backend()
       if (reset) {
-        $('#name').value = role?.name || ''
+        $('#name').value = role?.label || ''
         $('#prompt').value = role?.system_prompt || ''
         $('#effort').value = role?.effort || ''
         $('#mode').value = role?.mode || ''
@@ -292,7 +303,7 @@ export function drawers(state, reload) {
     restrict: () => save(),
     importForCreate: async () => {
       const control = $('[data-action="importForCreate"]')
-      await call('hub/preset_import')
+      await importRoles()
       await getPresets()
       if (!control.isConnected) return
       if (!presets.length) throw Error('未找到 Claude Code 角色，请检查全局 agents 目录。')
@@ -301,7 +312,11 @@ export function drawers(state, reload) {
       $('#preset').focus()
     },
     import: async () => {
-      const result = await call('hub/preset_import')
+      if (
+        presets.some((p) => p.scope === 'global') &&
+        !confirm('用 Claude Code 的描述与系统提示词更新全局预设？所有项目都会同步，已建 Agent 不变。')
+      ) return
+      const result = await importRoles()
       await list()
       panel.insertAdjacentHTML(
         'afterbegin',
@@ -309,8 +324,12 @@ export function drawers(state, reload) {
       )
     },
     remove: async ({ id }) => {
-      if (!confirm('删除预设「' + byId(id).name + '」？已创建的 Agent 会保留。')) return
-      await call('hub/preset_delete', 'agy', { preset_id: id })
+      const p = byId(id)
+      const shared = p.scope === 'global'
+      const target = shared ? '从所有项目删除全局预设' : '删除本项目预设'
+      if (!confirm(`${target}「${p.label}」？已创建的 Agent 会保留。`)) return
+      if (shared) await post('operator/preset_delete', { preset_id: id })
+      else await call('hub/preset_delete', 'agy', { preset_id: id })
       await list()
     },
     compact: async () => {

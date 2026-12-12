@@ -50,13 +50,13 @@ export function permissionEditor(
   root,
   operator,
   initial,
-  { operatorMode = false, preset, backend, only } = {},
+  { operatorMode = false, shared = false, preset, backend, only } = {},
 ) {
   const value = structuredClone(initial || empty())
   const global = operatorMode ? empty() : operator.settings.permissions
   const role = preset?.permissions || empty()
   const restricted = only ?? operator.settings.mcp_only
-  const previous = operatorMode ? value.mcp_servers || [] : []
+  const previous = operatorMode || shared ? value.mcp_servers || [] : []
   const globalNames =
     global.mcp_servers ?? (restricted && !operatorMode ? ['myai_tools', 'ppwiki'] : null)
   const known = prioritize([...operator.servers, ...previous], [myai])

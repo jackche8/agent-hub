@@ -79,9 +79,9 @@ async def test_create_from_project_plus(page, managed, console):
     await expect(page.locator("#heading")).to_have_text("新建子代理 · A")
     await expect(page.locator("#backend input")).to_have_count(2)
     await page.get_by_role("button", name="导入 Claude Code").click()
-    await page.select_option("#preset", label="coder")
+    await page.select_option("#preset", label="编码员 · coder（全局）")
     await expect(page.locator("#prompt")).to_have_value("Use the recycle bin.")
-    await expect(page.locator("#name")).to_have_value("coder")
+    await expect(page.locator("#name")).to_have_value("编码员")
     await page.locator('#backend [value="codex"]').check()
     await expect(page.locator("#prompt")).to_have_value("Use the recycle bin.")
     server = page.locator('[data-server="myai_tools"]')
@@ -96,7 +96,7 @@ async def test_create_from_project_plus(page, managed, console):
     assert await page.locator("#panel").evaluate("el => el.scrollWidth <= el.clientWidth")
     await shot(page, "create-mobile")
     await page.locator("#actions .primary").click()
-    await expect(page.locator("#chatbar")).to_contain_text("coder")
+    await expect(page.locator("#chatbar")).to_contain_text("编码员")
     await page.locator("#menu").click()
     await expect(page.locator("#agents .group")).to_have_text("Codex1")
     await expect(page.locator("#agents [data-action=create]")).to_have_count(0)
@@ -107,8 +107,51 @@ async def test_create_from_project_plus(page, managed, console):
         tools = info["effective"]["mcp_tools"]["myai_tools"]
         assert "file_edit" in tools and "fs_write" not in tools
     await page.reload()
-    await expect(page.locator("#chatbar")).to_contain_text("coder")
+    await expect(page.locator("#chatbar")).to_contain_text("编码员")
     await expect(page.locator("#drawer")).not_to_be_visible()
+
+
+async def test_global_role_console(page, managed, console):
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
+    folder.mkdir(parents=True)
+    for name in ("coder", "frontend", "reviewer"):
+        (folder / f"{name}.md").write_text(f"---\nname: {name}\n---\nOriginal {name}")
+    await page.goto(console)
+    await page.locator('nav [data-action="presets"]').click()
+    await page.locator('[data-action="import"]').click()
+    await expect(page.locator(".preset .tag")).to_have_text(["全局"] * 3)
+    frontend = page.locator(".preset").filter(has_text="前端")
+    await frontend.locator('[data-action="edit"]').click()
+    await expect(page.locator("#name")).not_to_be_editable()
+    await expect(page.locator("#panel")).to_contain_text("已建 Agent 保持不变")
+    await page.fill("#prompt", "先给可预览模板，等用户选中再实施。")
+    await page.get_by_role("button", name="保存全局预设").click()
+    await expect(frontend).to_be_visible()
+    assert (folder / "frontend.md").read_text().endswith("Original frontend")
+    page.once("dialog", lambda d: d.dismiss())
+    await page.locator('[data-action="import"]').click()
+    await (
+        page.locator(".preset").filter(has_text="审查员").locator('[data-action="create"]').click()
+    )
+    await expect(page.locator('[data-key="run_command"]')).to_be_checked()
+    await expect(page.locator('[data-key="edit_file"]')).to_be_disabled()
+    await page.locator('#backend [value="codex"]').check()
+    await expect(page.locator('[data-key="shell"]')).to_be_checked()
+    await expect(page.locator('[data-key="apply_patch"]')).to_be_disabled()
+    server = page.locator('[data-server="myai_tools"]')
+    await server.get_by_role("button", name="选择工具").click()
+    await expect(server.locator('[data-key="terminal_exec"]')).to_be_checked(timeout=23000)
+    for key in ["file_edit", "fs_write", "fs_mkdir", "fs_delete"]:
+        await expect(server.locator(f'[data-key="{key}"]')).to_be_disabled()
+    await page.keyboard.press("Escape")
+    other = managed.project.parent / "B"
+    await page.locator("#rail").drop({"data": {"text/uri-list": other.as_uri()}})
+    await page.get_by_role("button", name="在 B 新建子代理").click()
+    await page.select_option("#preset", label="前端 · frontend（全局）")
+    await expect(page.locator("#prompt")).to_have_value("先给可预览模板，等用户选中再实施。")
+    await expect(page.locator("#servers [data-server=myai_tools]")).to_have_count(0)
+    await page.select_option("#preset", label="审查员 · reviewer（全局）")
+    await expect(page.locator("#note")).to_contain_text("终端可用于测试")
 
 
 async def test_rollback_in_console(page, paths, console):

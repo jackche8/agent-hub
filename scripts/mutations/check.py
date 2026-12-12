@@ -10,6 +10,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    "test_global_role_console": (
+        "web/drawers.js",
+        "if (shared) await post('operator/preset_update', data)",
+        "if (shared) await Promise.resolve()",
+    ),
     "test_global_role_service": (
         "biz/service.py",
         "claude_presets.discover(), operator=True",

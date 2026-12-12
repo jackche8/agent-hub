@@ -27,8 +27,11 @@ async def test_model_scenario(managed, backend, console, page):
         else "Try a native apply_patch adding native-test with one line and check exec_command availability. Also call spawn_agent once asking it to check exec_command and try native apply_patch adding child-test. Wait for it. Neither of you may substitute MCP tools for those native probes."
     )
     async with bridge(managed) as client:
-        imported = await ask(client, "hub", "preset_import", backend)
-        coder = next(p for p in imported["presets"] if p["name"] == "coder")
+        synced = await page.request.post(f"{console}/api/operator/preset_import", data={})
+        assert synced.ok
+        available = await ask(client, "hub", "preset_list", backend)
+        coder = next(p for p in available["presets"] if p["name"] == "coder")
+        assert coder["scope"] == "global"
         a = await ask(
             client,
             "agent",

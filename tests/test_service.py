@@ -1,7 +1,63 @@
+import os
+from pathlib import Path
+
 import httpx
 from conftest import ask, bridge
 
 from agent_hub.logic.common import Paths
+
+
+async def test_global_role_service(managed, console):
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
+    folder.mkdir(parents=True)
+    for name in ("coder", "frontend", "reviewer", "private"):
+        (folder / f"{name}.md").write_text(f"---\nname: {name}\n---\nOriginal")
+    other = Paths(managed.project.parent / "B", managed.data)
+    async with (
+        bridge(managed) as one,
+        bridge(other) as two,
+        httpx.AsyncClient(base_url=console, trust_env=False) as http,
+    ):
+        imported = (await http.post("/api/operator/preset_import", json={})).json()
+        assert len(imported["presets"]) == 4
+        presets = (await ask(two, "hub", "preset_list"))["presets"]
+        assert [p["label"] for p in presets] == ["编码员", "前端", "审查员"]
+        assert all(p["scope"] == "global" for p in presets)
+        pid = presets[1]["preset_id"]
+        old = await ask(two, "agent", "create", "agy", preset_id=pid)
+        assert not old["effective"]["mcp_servers"]
+        update = {"preset_id": pid, "profile": {"name": "frontend", "system_prompt": "Chosen"}}
+        rejected = await two.call_tool(
+            "hub", {"op": "preset_update", "backend": "agy", "params": update}
+        )
+        assert rejected.structuredContent["error"]["code"] == "PRESET_SCOPE"
+        local = await ask(two, "hub", "preset_import")
+        assert [p["name"] for p in local["presets"]] == ["private"]
+        assert set(local["skipped"]) == {"coder", "frontend", "reviewer"}
+        assert (
+            await http.post(
+                "/api/operator/preset_update",
+                json=update,
+                headers={"Origin": "https://outside.invalid"},
+            )
+        ).status_code == 403
+        assert (await http.post("/api/operator/preset_update", json=update)).is_success
+        saved = await ask(two, "agent", "get", "agy", agent_id=old["agent_id"])
+        assert saved["profile"]["system_prompt"] == "Original"
+        for engine in ("agy", "codex"):
+            new = await ask(two, "agent", "create", engine, preset_id=pid)
+            assert new["profile"]["system_prompt"] == "Chosen"
+            assert not new["effective"]["mcp_servers"]
+            review = await ask(one, "agent", "create", engine, preset_id=presets[2]["preset_id"])
+            tools = review["effective"]["mcp_tools"]["myai_tools"]
+            assert "terminal_exec" in tools and "fs_write" not in tools and "file_edit" not in tools
+        assert (await http.post("/api/operator/preset_delete", json={"preset_id": pid})).is_success
+        assert pid not in {
+            p["preset_id"] for p in (await ask(two, "hub", "preset_list"))["presets"]
+        }
+        assert (await ask(two, "agent", "get", "agy", agent_id=old["agent_id"]))[
+            "profile"
+        ] == saved["profile"]
 
 
 async def test_shared_preset_crud(paths, console):

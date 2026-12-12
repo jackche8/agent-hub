@@ -315,6 +315,22 @@ class Service:
     def hub_preset_import(self, backend: Engine):
         return self.store.import_all(claude_presets.discover())
 
+    def operator_preset(self, op: str, body: Object):
+        """Global changes are explicit console actions, outside the project MCP surface."""
+        if op == "preset_import":
+            return self.store.import_all(claude_presets.discover(), operator=True)
+        try:
+            pid = TypeAdapter(Label).validate_python(body.get("preset_id"), strict=True)
+            if op == "preset_delete":
+                return self.store.delete(pid, shared=True)
+            if op == "preset_update":
+                profile = Profile.model_validate(body.get("profile"))
+                validate_prompt("agy", profile.system_prompt)
+                return self.store.save(profile, pid, shared=True)
+        except ValidationError as exc:
+            raise validation(exc) from exc
+        raise HubError("INVALID_OPERATION", "不支持的全局预设操作")
+
     def operator(self, settings: Object | None = None):
         # Deliberately outside OPS. The operator owns the global ceiling, never the MCP caller.
         if settings is not None:

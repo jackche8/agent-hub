@@ -138,6 +138,8 @@ def http_app(start: Service):
                 result = await quota(service, body["backend"])
             elif domain == "operator" and op == "settings":
                 result = service.operator(body.get("settings"))
+            elif domain == "operator" and op.startswith("preset_"):
+                result = service.operator_preset(op, body)
             elif domain == "operator" and op == "tools" and isinstance(body.get("server"), str):
                 result = {"tools": await service.operator_tools(body["server"])}
             else:

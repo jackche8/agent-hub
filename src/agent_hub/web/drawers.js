@@ -34,7 +34,8 @@ async function loadModel(backend, selected, target) {
     if (!el.isConnected || el.pending !== request) return
     const ids = data.models.map((m) => m.id)
     if (selected && !ids.includes(selected)) ids.unshift(selected)
-    el.innerHTML = option('', '后端默认', selected) + ids.map((id) => option(id, id, selected)).join('')
+    el.innerHTML =
+      option('', '后端默认', selected) + ids.map((id) => option(id, id, selected)).join('')
   } catch (e) {
     if (el.pending !== request) return
     el.innerHTML = option('', '后端默认') + (selected ? option(selected, selected, selected) : '')
@@ -61,6 +62,8 @@ export function drawers(state, reload) {
     presets = (await call('hub/preset_list')).presets
   }
   const byId = (id) => presets.find((p) => p.preset_id === id)
+  const presetOptions = (id) =>
+    option('', '不使用预设', id) + presets.map((p) => option(p.preset_id, p.name, id)).join('')
   async function settings() {
     state.operator = await post('operator/settings', {})
     const data = state.operator.settings
@@ -69,9 +72,8 @@ export function drawers(state, reload) {
       `<div class="fields">
       <label class="switch"><span><b>只用 MCP 工具</b><br><small>文件与命令交给项目的 myai_tools。保留网页搜索与必要交互。</small></span>
       <input type="checkbox" role="switch" aria-label="只用 MCP 工具" id="only" ${data.mcp_only ? 'checked' : ''}></label>
-      <div class="info" id="warning" hidden>此项目缺少 myai_tools。开启后会阻止创建与运行 Agent，直到项目完成设置。</div>
-      ${mode(data.mode, false)}${detailsHint}
-      <div id="permissions"></div></div>`,
+      <div id="permissions"></div>
+      ${mode(data.mode, false)}${detailsHint}</div>`,
       button('dismiss', '取消') + submit('保存设置'),
       async () => {
         state.operator = await post('operator/settings', {
@@ -85,8 +87,10 @@ export function drawers(state, reload) {
     let read = () => data.permissions
     const paint = () => {
       const only = $('#only').checked
-      $('#warning').hidden = !only || state.operator.servers.includes('myai_tools')
-      read = permissionEditor($('#permissions'), state.operator, read(), { operatorMode: true, only })
+      read = permissionEditor($('#permissions'), state.operator, read(), {
+        operatorMode: true,
+        only,
+      })
     }
     $('#only').onchange = paint
     paint()
@@ -149,24 +153,35 @@ export function drawers(state, reload) {
     })
     await Promise.all(engines.map((b) => loadModel(b, p.models?.[b], '#model-' + b)))
   }
-  async function create({ id, engine = 'agy' }) {
-    await getPresets()
-    state.operator = await post('operator/settings', {})
+  async function create({ id, project }) {
+    if (project && project !== state.key) {
+      location.assign('?project=' + project + '#new-agent')
+      return
+    }
+    const [operator] = await Promise.all([post('operator/settings', {}), getPresets()])
+    state.operator = operator
     const p = byId(id)
+    const backend = () => $('#backend input:checked').value
     open(
-      '创建 Agent',
+      '新建子代理 · ' + operator.project,
       `<div class="fields">
-      ${field('角色预设', `<select id="preset">${option('', '不应用预设', id)}${presets.map((p) => option(p.preset_id, p.name, id)).join('')}</select>`)}
-      <div class="pair">${field('后端', `<select id="backend">${engines.map((b) => option(b, title(b), engine)).join('')}</select>`)}
-      ${field('模型', '<select id="model"></select>')}</div>
-      ${field('Agent 名称', input('name', p?.name || '', '留空使用后端名称'))}
+      <div id="backend" class="pair" role="radiogroup" aria-label="后端">
+        ${engines.map((b, i) => `<label class="engine-choice">${logo(b)}${title(b)}<input type="radio" name="engine" aria-label="${title(b)}" value="${b}" ${i ? '' : 'checked'}></label>`).join('')}
+      </div>
+      <div><div class="inline between"><label class="field" for="preset">角色预设</label>
+        ${presets.length ? '' : button('importForCreate', '导入 Claude Code', 'upload', 'small text')}</div>
+        <select id="preset">${presetOptions(id)}</select></div>
+      <div class="pair">${field('子代理名称', input('name', p?.name || '', '默认使用后端名称'))}
+        ${field('模型', '<select id="model"></select>')}</div>
+      <details class="instructions"><summary>系统提示词与推理设置</summary>
+      <div class="fields">
       <div class="pair">${mode(p?.mode)}<div id="effortField">${effort(p?.effort)}</div></div>
-      ${field('系统提示词', area('prompt', p?.system_prompt))}
+      ${field('系统提示词', area('prompt', p?.system_prompt, 6))}
+      </div></details>
       <div id="note" class="info" hidden></div>
       <div id="permissions"></div></div>`,
       button('dismiss', '取消') + submit('创建并打开'),
       async () => {
-        const backend = $('#backend').value
         const data = {
           name: $('#name').value || null,
           preset_id: $('#preset').value || null,
@@ -176,9 +191,10 @@ export function drawers(state, reload) {
           effort: $('#effort').value || null,
           permissions: read(),
         }
-        const a = await call('agent/create', backend, data)
+        const a = await call('agent/create', backend(), data)
         dismiss()
         $('#filter').value = ''
+        $('#activeProject details').open = true
         await reload(a.agent_id, true)
         $('#draft').focus()
       },
@@ -186,7 +202,7 @@ export function drawers(state, reload) {
     let read
     const sync = (reset) => {
       const role = byId($('#preset').value)
-      const b = $('#backend').value
+      const b = backend()
       if (reset) {
         $('#name').value = role?.name || ''
         $('#prompt').value = role?.system_prompt || ''
@@ -233,7 +249,7 @@ export function drawers(state, reload) {
     )
     const read = permissionEditor($('#permissions'), state.operator, empty(), {
       backend: a.backend,
-      preset: info.profile,
+      preset: { ...info.profile, deny_write: info.deny_write },
     })
     save = async () => {
       await call('mcp/restrict', a.backend, { agent_id: a.agent_id, permissions: read() })
@@ -274,6 +290,16 @@ export function drawers(state, reload) {
     details,
     submit: () => save(),
     restrict: () => save(),
+    importForCreate: async () => {
+      const control = $('[data-action="importForCreate"]')
+      await call('hub/preset_import')
+      await getPresets()
+      if (!control.isConnected) return
+      if (!presets.length) throw Error('未找到 Claude Code 角色，请检查全局 agents 目录。')
+      $('#preset').innerHTML = presetOptions()
+      control.replaceWith(`已导入 ${presets.length} 个预设`)
+      $('#preset').focus()
+    },
     import: async () => {
       const result = await call('hub/preset_import')
       await list()

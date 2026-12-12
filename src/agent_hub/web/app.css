@@ -102,13 +102,11 @@ button.primary:hover {
 button.text {
   color: var(--teal);
 }
-button.line,
-.choices button {
+button.line {
   border-color: #d9e1df;
   background: white;
 }
-button.line:hover,
-.choices button:hover {
+button.line:hover {
   border-color: #9ab6ae;
   background: #f4faf7;
 }
@@ -183,7 +181,7 @@ nav,
 #chatbar,
 .drawer-header,
 footer,
-.choices,
+.engine-choice,
 .filter,
 .titleline,
 .check,
@@ -288,6 +286,17 @@ nav button:last-child svg {
   font-weight: 500;
   margin-left: 3px;
 }
+.project-node {
+  position: relative;
+}
+.project-node .create-child {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}
+.project-node .create-child:hover {
+  background: #d8e8e1;
+}
 .project-row,
 #folderName {
   display: flex;
@@ -296,7 +305,8 @@ nav button:last-child svg {
   min-width: 0;
 }
 .project-row {
-  padding: 9px 8px;
+  padding: 9px 42px 9px 8px;
+  min-height: 41px;
   color: #374845;
   text-decoration: none;
   border-radius: 8px;
@@ -320,6 +330,7 @@ summary.project-row {
 }
 summary.project-row:before {
   content: '';
+  flex-shrink: 0;
   width: 6px;
   height: 6px;
   transform: rotate(-45deg);
@@ -334,7 +345,7 @@ details[open] > summary.project-row:before {
 #activeProject {
   margin-bottom: 6px;
 }
-.project-body {
+.project-body:not(:empty) {
   margin: 0 0 0 15px;
   border-left: 1px solid #dce5e2;
   padding: 0 0 6px 7px;
@@ -501,20 +512,6 @@ main,
 .empty-card p {
   color: var(--muted);
   margin: 10px auto 22px;
-}
-.choices {
-  gap: 12px;
-  margin-bottom: 12px;
-  justify-content: center;
-}
-.choices button {
-  padding: 13px 14px;
-  min-width: 158px;
-  justify-content: flex-start;
-}
-.choices button span {
-  margin-left: auto;
-  color: #889691;
 }
 #chat {
   display: grid;
@@ -718,12 +715,41 @@ footer button {
 }
 .fields {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 .pair {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+.engine-choice {
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  padding: 10px 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.engine-choice:has(:checked) {
+  background: var(--soft);
+  border-color: var(--teal);
+}
+.engine-choice input {
+  width: 16px;
+  height: 16px;
+  margin: 0 0 0 auto;
+  accent-color: var(--teal);
+  cursor: pointer;
+}
+#preset {
+  margin-top: 6px;
+}
+.instructions summary {
+  font-weight: 550;
+  font-size: 13px;
+}
+.instructions[open] summary {
+  margin-bottom: 12px;
 }
 .field {
   display: grid;
@@ -838,6 +864,31 @@ footer button {
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 9px 12px;
+  overflow-wrap: anywhere;
+}
+.server .inline {
+  flex-wrap: wrap;
+}
+.server .check {
+  min-width: 0;
+}
+.server .check span {
+  display: grid;
+  font-family: system-ui, sans-serif;
+  font-weight: 550;
+  font-size: 13px;
+}
+.server .check small {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+}
+.server .tools-area {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+#warning {
+  margin-top: 8px;
 }
 .section .hint,
 .field .hint {
@@ -952,10 +1003,6 @@ footer button {
   .empty-card {
     padding: 14px;
   }
-  .choices button {
-    min-width: 133px;
-    padding: 11px;
-  }
   .drawer-header,
   footer,
   #panel {
@@ -971,16 +1018,10 @@ footer button {
   .checkgrid {
     grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   }
-  .choices {
-    gap: 8px;
-  }
 }
 @media (max-width: 370px) {
   nav button svg {
     display: none;
-  }
-  .choices button {
-    min-width: 123px;
   }
   .pair {
     grid-template-columns: 1fr;
@@ -1003,7 +1044,4 @@ footer button {
   background: var(--soft);
   color: var(--teal);
   border-color: var(--teal);
-}
-.create-child {
-  margin-top: 6px;
 }

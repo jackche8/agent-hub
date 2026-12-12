@@ -10,6 +10,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    "test_create_from_project_plus": (
+        "web/drawers.js",
+        "if (project && project !== state.key)",
+        "if (false)",
+    ),
     "test_native_directory_drop": ("biz/projects.py", "if (p.parent / name).is_dir()", "if False"),
     "test_project_navigation": (
         "biz/projects.py",

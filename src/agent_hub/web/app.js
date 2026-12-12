@@ -63,6 +63,15 @@ function setDraft(text) {
 function status(a) {
   return `<span class="dot ${a.status}" title="${labels[a.status]}"></span>`
 }
+function createButton(p) {
+  return button(
+    'create',
+    '',
+    'plus',
+    'icon text create-child',
+    `data-project="${p.key}" aria-label="在 ${esc(p.name)} 新建子代理" title="新建子代理"`,
+  )
+}
 function renderProjects() {
   const filter = $('#filter').value.trim().toLowerCase()
   const selected = state.projects.find((p) => p.key === state.key)
@@ -76,13 +85,17 @@ function renderProjects() {
   $('#projects').innerHTML = others
     .map(
       (p) =>
-        `<a class="project-row" data-project="${p.key}" href="?project=${p.key}" title="${esc(p.folder)}">${icon('chevronRight')}${icon('folder')}<span class="ellipsis">${esc(p.name)}</span></a>`,
+        `<div class="project-node"><a class="project-row" data-project="${p.key}" href="?project=${p.key}" title="${esc(p.folder)}">${icon('chevronRight')}${icon('folder')}<span class="ellipsis">${esc(p.name)}</span></a>${createButton(p)}</div>`,
     )
     .join('')
   const matches = state.agents.some((a) =>
     [a.name, a.model, a.backend].join(' ').toLowerCase().includes(filter),
   )
-  $('#activeProject').hidden = !!(filter && !matches && !selected?.name.toLowerCase().includes(filter))
+  $('#activeProject').hidden = !!(
+    filter &&
+    !matches &&
+    !selected?.name.toLowerCase().includes(filter)
+  )
   if ($('#activeProject').hidden && !others.length)
     $('#projects').innerHTML = '<p class="info">没有符合的项目或 Agent</p>'
 }
@@ -100,9 +113,10 @@ function renderList() {
       const list = state.agents.filter(
         (a) => a.backend === b && [a.name, a.model, b].join(' ').toLowerCase().includes(filter),
       )
+      if (!list.length) return ''
       return (
         `<div class="group"><span>${title(b)}</span><span>${list.length}</span></div>` +
-        (list
+        list
           .map((a) =>
             button(
               'select',
@@ -115,8 +129,7 @@ function renderList() {
               `${logo(b)}<span class="detail"><b>${esc(a.name)}</b><small>${esc(a.model || '默认模型')} · ${labels[a.status]}</small></span>${status(a)}</button>`,
             ),
           )
-          .join('') ||
-          `<button class="small muted" data-action="create" data-engine="${b}">${icon('plus')}${filter ? '没有匹配的 Agent' : '创建 ' + title(b) + ' Agent'}</button>`)
+          .join('')
       )
     })
     .join('')
@@ -310,6 +323,13 @@ async function init() {
   document.title = state.operator.project + ' · Agent Hub'
   refresh()
   await reload(sessionStorage.getItem('last-agent:' + state.key), true)
+  const project = state.projects.find((p) => p.key === state.key)
+  if (project && !$('#activeProject .create-child'))
+    $('#activeProject').insertAdjacentHTML('beforeend', createButton(project))
+  if (location.hash === '#new-agent') {
+    history.replaceState(null, '', location.pathname + location.search)
+    await guarded(() => actions.create({}))
+  }
 }
 const actions = {
   ...drawers(state, reload),
@@ -337,7 +357,7 @@ document.addEventListener('click', (e) => {
   if (fn) guarded(() => fn(control.dataset), control.tagName === 'BUTTON' ? control : null)
 })
 $('#filter').oninput = () => {
-  $('#activeProject').open = true
+  $('#activeProject details').open = true
   renderList()
 }
 draft.oninput = () => setDraft(draft.value)

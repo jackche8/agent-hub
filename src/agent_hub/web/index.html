@@ -56,15 +56,12 @@
           <button class="drop-hint" data-action="addProject" data-icon="folder">
             拖入文件夹添加项目
           </button>
-          <details open id="activeProject">
-            <summary class="project-row"><span id="folderName">正在获取项目…</span></summary>
-            <div class="project-body">
-              <button class="small text create-child" data-action="create" data-icon="plus">
-                新建子代理
-              </button>
-              <div id="agents"></div>
-            </div>
-          </details>
+          <div class="project-node" id="activeProject">
+            <details open>
+              <summary class="project-row"><span id="folderName">正在获取项目…</span></summary>
+              <div class="project-body" id="agents"></div>
+            </details>
+          </div>
           <div id="projects"></div>
         </div>
         <section class="quota">
@@ -116,16 +113,8 @@
               </svg>
             </div>
             <h1>开始第一段对话</h1>
-            <p>选择后端，或应用已有的角色预设。</p>
-            <div class="choices">
-              <button data-action="create" data-engine="agy">
-                <strong class="logo agy">A</strong>AGY<span data-icon="chevronRight"></span>
-              </button>
-              <button data-action="create" data-engine="codex">
-                <strong class="logo codex">&gt;_</strong>Codex<span data-icon="chevronRight"></span>
-              </button>
-            </div>
-            <button data-action="presets" class="text" data-icon="layers">从预设创建</button>
+            <p>选择 AGY 或 Codex，也可以使用角色预设。</p>
+            <button data-action="create" class="primary" data-icon="plus">新建子代理</button>
           </div>
         </section>
         <section id="chat" hidden>

@@ -45,7 +45,7 @@ async def test_drawers_and_mobile(page, managed, console):
         if i:
             await page.locator('nav [data-action="presets"]').click()
         await page.locator('.preset [data-action="create"]').click()
-        await page.select_option("#backend", backend)
+        await page.locator(f'#backend [value="{backend}"]').check()
         await expect(page.locator("#prompt")).to_have_value("Say hello")
         await page.locator("#servers button").first.click()
         await expect(page.locator('[data-key="fs_delete"]')).to_be_disabled(timeout=23000)
@@ -61,6 +61,54 @@ async def test_drawers_and_mobile(page, managed, console):
     await expect(page.locator("#draft")).to_be_visible()
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     await shot(page, "phone")
+
+
+async def test_create_from_project_plus(page, managed, console):
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
+    folder.mkdir(parents=True)
+    (folder / "coder.md").write_text("---\nname: coder\n---\nUse the recycle bin.")
+    await page.goto(console)
+    await expect(page.locator("#folderName")).to_have_text("A")
+    other = managed.project.parent / "B"
+    await page.locator("#rail").drop({"data": {"text/uri-list": other.as_uri()}})
+    await expect(page.locator("#folderName")).to_have_text("B")
+    await expect(page.locator("#tree .project-node")).to_have_count(2)
+    await expect(page.locator("#tree .create-child")).to_have_count(2)
+    await expect(page.locator("#tree")).not_to_contain_text("新建子代理")
+    await page.get_by_role("button", name="在 A 新建子代理").click()
+    await expect(page.locator("#heading")).to_have_text("新建子代理 · A")
+    await expect(page.locator("#backend input")).to_have_count(2)
+    await page.get_by_role("button", name="导入 Claude Code").click()
+    await page.select_option("#preset", label="coder")
+    await expect(page.locator("#prompt")).to_have_value("Use the recycle bin.")
+    await expect(page.locator("#name")).to_have_value("coder")
+    await page.locator('#backend [value="codex"]').check()
+    await expect(page.locator("#prompt")).to_have_value("Use the recycle bin.")
+    server = page.locator('[data-server="myai_tools"]')
+    await expect(server).to_contain_text("MYAI 编辑工具")
+    await server.get_by_role("button", name="选择工具").click()
+    await expect(server).to_contain_text("精确编辑", timeout=23000)
+    await expect(server).to_contain_text("移入回收站")
+    await expect(server.locator('[data-key="file_edit"]')).to_be_checked()
+    await server.locator('[data-key="fs_write"]').uncheck()
+    await shot(page, "create")
+    await page.set_viewport_size({"width": 375, "height": 740})
+    assert await page.locator("#panel").evaluate("el => el.scrollWidth <= el.clientWidth")
+    await shot(page, "create-mobile")
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#chatbar")).to_contain_text("coder")
+    await page.locator("#menu").click()
+    await expect(page.locator("#agents .group")).to_have_text("Codex1")
+    await expect(page.locator("#agents [data-action=create]")).to_have_count(0)
+    async with bridge(managed) as client:
+        (a,) = (await ask(client, "agent", "list", "codex"))["agents"]
+        info = await ask(client, "agent", "get", "codex", agent_id=a["agent_id"])
+        assert info["profile"]["system_prompt"] == "Use the recycle bin."
+        tools = info["effective"]["mcp_tools"]["myai_tools"]
+        assert "file_edit" in tools and "fs_write" not in tools
+    await page.reload()
+    await expect(page.locator("#chatbar")).to_contain_text("coder")
+    await expect(page.locator("#drawer")).not_to_be_visible()
 
 
 async def test_rollback_in_console(page, paths, console):
@@ -152,8 +200,9 @@ async def test_project_navigation(page, managed, console):
             "/api/mcp/catalog", headers={"X-Agent-Project": key}, json={"backend": "agy"}
         )
         assert not catalog.json()["servers"]
-    await page.locator(".create-child").click()
-    await page.select_option("#backend", "codex")
+    await page.get_by_role("button", name="在 B 新建子代理").click()
+    await expect(page.locator("#warning")).to_contain_text("当前项目未接入 myai_tools")
+    await page.locator('#backend [value="codex"]').check()
     await page.fill("#name", "B only")
     await page.locator("#actions .primary").click()
     await expect(page.locator("#draft")).to_have_value("")
@@ -193,7 +242,8 @@ async def test_native_directory_drop(page, paths, console):
 
     await drop(folder)
     await expect(page.locator("#folderName")).to_have_text(folder.name)
-    await expect(page.locator("#agents .group")).to_have_count(2)
+    await expect(page.locator("#activeProject .create-child")).to_have_count(1)
+    await expect(page.locator("#agents")).to_be_empty()
     assert not list(folder.iterdir())
     other = paths.project.parent.parent / "other" / folder.name
     other.mkdir(parents=True)

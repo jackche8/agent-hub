@@ -186,10 +186,13 @@ function sender(m) {
   return '<span class="sender">消息</span>'
 }
 // One trace entry. A replaced candidate message (kind "message") is text the agent wrote on
-// the way, shown as a step rather than as a tool call.
-function traceHTML(m, t, i) {
-  const key = esc(m.turn_id + '-' + i)
-  if (t.kind === 'message') {
+// the way, shown as a step rather than as a tool call. `n` counts entries of the same kind:
+// tool calls are only appended and messages are inserted in time order, so the key of an
+// entry stays the same while the trace grows.
+function traceHTML(m, t, n) {
+  const kind = t.kind === 'message' ? 'm' : 't'
+  const key = esc(`${m.turn_id}-${kind}${n}`)
+  if (kind === 'm') {
     // The summary is the first line as plain words, without Markdown marks.
     const line = String(t.output || '').split('\n').find((l) => l.trim()) || ''
     const words = line
@@ -197,7 +200,7 @@ function traceHTML(m, t, i) {
       .replace(/\*\*|__|`|~~/g, '')
     return `<details class="step" data-key="${key}"><summary class="step-title">${icon('chevronRight')}
       <span>${esc(words)}</span><small>过程消息</small></summary>
-      <div class="a md">${markdown(m.turn_id + '#' + i, t.output || '')}</div></details>`
+      <div class="a md">${markdown(`${m.turn_id}#m${n}`, t.output || '')}</div></details>`
   }
   const bad = ['error', 'failed'].includes(t.status)
   const run = t.status === 'running'
@@ -210,7 +213,10 @@ function traceHTML(m, t, i) {
 function turnHTML(m, a, rewindable) {
   const id = esc(m.turn_id)
   const running = m.status === 'running'
-  const tools = (m.trace || []).map((t, i) => traceHTML(m, t, i)).join('')
+  const count = { message: 0, tool: 0 }
+  const tools = (m.trace || [])
+    .map((t) => traceHTML(m, t, count[t.kind === 'message' ? 'message' : 'tool']++))
+    .join('')
   const from = sourceOf(m)
   const rewind = rewindable
     ? button('rollback', '回退', 'history', '', `data-id="${id}" title="回到这条消息之前"`)
@@ -220,13 +226,11 @@ function turnHTML(m, a, rewindable) {
       ? `<div class="meta">${sender(m)}<small>${esc(time(m.created_at))}</small>${rewind}</div>
       <p class="q user${from ? ' ' + from : ''}">${esc(m.prompt)}</p>`
       : ''
-  const body = m.error
-    ? `<p class="a error">${esc(m.error.message || m.error)}</p>`
-    : m.answer
-      ? `<div class="a md">${markdown(m.turn_id, m.answer, running)}</div>`
-      : running
-        ? '<p class="a pending">正在处理…</p>'
-        : ''
+  // A failed turn keeps the answer it already wrote; the error shows below it.
+  const body =
+    (m.answer ? `<div class="a md">${markdown(m.turn_id, m.answer, running)}</div>` : '') +
+    (m.error ? `<p class="a error">${esc(m.error.message || m.error)}</p>` : '') +
+    (running && !m.answer && !m.error ? '<p class="a pending">正在处理…</p>' : '')
   return `<article class="turn${running ? ' live' : ''}" data-turn="${id}">${user}<div class="meta">${logo(a.backend)}<b>${esc(a.name)}</b>
       <small>${m.action === 'compact' ? '压缩会话 · ' : ''}${esc(labels[m.status] || m.status)}</small>
       ${m.answer ? button('copy', '复制', 'copy', '', `data-id="${id}"`) : ''}</div>
@@ -239,7 +243,7 @@ const nearBottom = () => thread.scrollHeight - thread.scrollTop - thread.clientH
 function settle(opened) {
   for (const d of thread.querySelectorAll('details[data-key]'))
     if (opened.has(d.dataset.key)) d.open = true
-  for (const body of thread.querySelectorAll('.turn.live > .a')) {
+  for (const body of thread.querySelectorAll('.turn.live > .a.md, .turn.live > .a.pending')) {
     if (body.querySelector('.caret')) continue
     const blocks = [...body.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, th, td, pre > code')]
     const last = blocks.filter((b) => !b.querySelector('p, li, td, pre')).at(-1) || body
@@ -261,14 +265,48 @@ function renderTurns(items, a = current()) {
   put(thread, items.map((m) => turnHTML(m, a, !state.missing)).join(''))
   settle(opened)
 }
-// While a turn runs only its own article is repainted, so selections and open details in
-// other turns stay. The view follows new text only when the reader is at the bottom.
+// A shown element as it was rendered, without the cursor and the reader's open state.
+function rendered(el) {
+  const copy = el.cloneNode(true)
+  for (const c of copy.querySelectorAll('.caret')) c.remove()
+  for (const d of [copy, ...copy.querySelectorAll('details')])
+    if (d.tagName === 'DETAILS') d.removeAttribute('open')
+  return copy.outerHTML
+}
+// Bring `into` to the children of `from`, keeping every unchanged child in place. Children
+// with a data-key match by key, others by position; trace lists and reply bodies are
+// patched one level down, so a growing reply keeps its earlier paragraphs.
+function morph(into, from) {
+  const old = [...into.children]
+  const byKey = new Map(old.filter((c) => c.dataset.key).map((c) => [c.dataset.key, c]))
+  const next = [...from.children]
+  next.forEach((node, i) => {
+    let keep = node.dataset.key ? byKey.get(node.dataset.key) : old[i]
+    if (keep && (keep.dataset.key || '') !== (node.dataset.key || '')) keep = null
+    if (keep && rendered(keep) !== node.outerHTML) {
+      const nested = keep.tagName === node.tagName && keep.className === node.className
+      if (nested && node.matches('.tools, .a.md')) morph(keep, node)
+      else keep = null
+    }
+    const want = keep || node
+    if (into.children[i] !== want) into.insertBefore(want, into.children[i] || null)
+  })
+  while (into.children.length > next.length) into.lastElementChild.remove()
+}
+// While a turn runs only its own article changes, and inside it only the parts whose content
+// changed, so selections, focus and open details stay. The view follows new text only when
+// the reader is at the bottom.
 function paintTurn(m) {
   const el = thread.querySelector(`.turn[data-turn="${CSS.escape(m.turn_id)}"]`)
   if (!el) return
   const bottom = nearBottom()
   const opened = openKeys()
-  el.outerHTML = turnHTML(m, current(), true)
+  const next = document.createElement('template')
+  next.innerHTML = turnHTML(m, current(), !state.missing)
+  const fresh = next.content.firstElementChild
+  for (const c of el.querySelectorAll('.caret')) c.remove()
+  el.className = fresh.className
+  morph(el, fresh)
   painted.delete(thread)
   settle(opened)
   if (bottom) thread.scrollTop = thread.scrollHeight
@@ -296,12 +334,14 @@ function known(key, id) {
 // mode 'enter': first visit, fall back to the newest agent.
 // mode 'pick': the agent was chosen explicitly and must still exist.
 // mode 'list': refresh the list only.
-async function fetchView(key, id, mode) {
+// `light(agent)` true: the history is already streamed, so only the list is fetched.
+async function fetchView(key, id, mode, light = () => false) {
   for (let attempt = 0; ; attempt++) {
     const agents = await listAgents(key)
     let agent = id ? agents.find((a) => a.agent_id === id) : null
     if (!agent && mode === 'enter') agent = [...agents].sort(newestFirst)[0] || null
     if (!agent) return { key, agents, agent: null, lost: mode === 'pick' && !!id }
+    if (light(agent)) return { key, agents, agent, light: true }
     try {
       return { key, agents, agent, ...(await conversation(key, agent)) }
     } catch (e) {
@@ -342,10 +382,16 @@ function apply(view, force, gone) {
     return paint()
   }
   const changed = current()?.agent_id !== a.agent_id
+  const head = (x) => JSON.stringify([x?.status, x?.conflict, x?.name, x?.model])
+  const retitle = head(current()) !== head(a)
   state.current = a
   state.missing = null
   state.last.set(view.key, a.agent_id)
   tree.setCurrent(view.key, a.agent_id)
+  if (view.light) {
+    if (retitle) header(state.sessions)
+    return
+  }
   const { sessions, history } = view
   const switching = state.session !== history.session_id
   if (switching) {
@@ -447,16 +493,29 @@ const reload = (id = current()?.agent_id) =>
 // A poll asked for while one is in flight runs right after it.
 let again = false
 const refreshSoon = () => (polling ? (again = true) : poll())
+// A local change (a sent message shown at once) voids any poll that started before it.
+let edits = 0
 async function poll() {
   if (!state.key || navigating || polling) return
   polling = true
   const token = nav,
     key = state.key,
-    id = current()?.agent_id || null
+    id = current()?.agent_id || null,
+    session = state.session,
+    seen = edits
+  // While the shown turn runs the stream owns it, so the poll fetches the agent list only.
+  // A finished turn or a newer one brings back the full history.
+  const live = state.turns.findLast((t) => t.status === 'running')
+  const light = (a) =>
+    !!live &&
+    a.status === 'running' &&
+    a.active_turn_id === live.turn_id &&
+    a.active_session_id === session
   try {
-    const view = await fetchView(key, id, id ? 'pick' : 'list')
+    const view = await fetchView(key, id, id ? 'pick' : 'list', light)
     if (token !== nav || navigating || key !== state.key || id !== (current()?.agent_id || null))
       return
+    if (seen !== edits) return void (again = true)
     apply(view, false, view.lost ? known(key, id) : null)
   } catch (e) {
     notice(e.message, true)
@@ -468,33 +527,40 @@ async function poll() {
     }
   }
 }
-// Streaming: while the shown agent runs, fetch only its running turn and repaint that turn.
-// When the turn ends, the whole view refreshes once.
-let streaming = false
+// Streaming: while the shown agent runs, only its running turn is fetched, and only the
+// stream writes that turn until it ends; then the whole view refreshes once. Each request
+// belongs to the view and turn that asked. A reply, an error or the cleanup of a request
+// for another view is dropped, and such a request never holds up the new view.
+let flight = null
+const viewNow = () => [nav, state.key, state.session, current()?.agent_id].join('\n')
+const content = (t) => JSON.stringify([t.status, t.answer, t.trace, t.error])
 async function stream() {
   const a = current()
   const turn = state.turns.findLast((t) => t.status === 'running')
-  if (!a || a.status !== 'running' || !turn || navigating || streaming || state.missing) return
-  streaming = true
-  const token = nav,
-    key = state.key,
-    session = state.session
+  if (!a || a.status !== 'running' || !turn || navigating || state.missing) return
+  const view = viewNow()
+  const ticket = view + '\n' + turn.turn_id
+  if (flight === ticket) return
+  flight = ticket
+  const mine = () => !navigating && viewNow() === view
   try {
     const params = { agent_id: a.agent_id, turn_id: turn.turn_id }
-    const [fresh] = (await call('agent/messages', a.backend, params, key)).items
-    if (token !== nav || navigating || key !== state.key || session !== state.session) return
-    const i = state.turns.findIndex((t) => t.turn_id === fresh.turn_id)
-    // A full refresh may already hold a newer copy of this turn.
+    const [fresh] = (await call('agent/messages', a.backend, params, state.key)).items
+    if (!mine()) return
+    const i = state.turns.findIndex((t) => t.turn_id === turn.turn_id)
+    // A finished copy from a full refresh is final.
     if (i < 0 || state.turns[i].status !== 'running') return
+    const changed = content(state.turns[i]) !== content(fresh)
     state.turns[i] = fresh
-    paintTurn(fresh)
+    if (changed) paintTurn(fresh)
     if (fresh.status !== 'running') refreshSoon()
   } catch (e) {
+    if (!mine()) return
     // The turn can vanish through a rollback elsewhere; the refresh shows what is left.
     if (e.code === 'TURN_NOT_FOUND') refreshSoon()
     else notice(e.message, true)
   } finally {
-    streaming = false
+    if (flight === ticket) flight = null
   }
 }
 async function select({ id, project }) {
@@ -533,27 +599,43 @@ async function send() {
   const prompt = draft.value
   const a = current()
   if (navigating || !prompt.trim() || !a || a.status === 'running') return
-  const session = state.session
+  const token = nav,
+    key = state.key,
+    id = a.agent_id,
+    session = state.session
   const job = await invoke('agent/send', { prompt, wait: false })
   if (session === state.session && draft.value === prompt) setDraft('')
-  // Show the message and the running state at once. The refresh that follows replaces this
-  // with the stored turn.
-  if (current() === a && session === state.session) {
+  // Show the message and the running state at once, even when a poll replaced the agent
+  // record meanwhile. Polls that started earlier are void; the stream then owns the turn.
+  const ours =
+    token === nav &&
+    !navigating &&
+    key === state.key &&
+    session === state.session &&
+    current()?.agent_id === id
+  if (ours) {
+    edits++
     const started = new Date().toISOString()
-    Object.assign(a, { status: 'running', active_started_at: started })
-    state.turns = [
-      ...state.turns,
-      {
-        turn_id: job.turn_id,
-        action: 'send',
-        source: 'console',
-        prompt,
-        status: 'running',
-        created_at: started,
-        answer: '',
-        trace: [],
-      },
-    ]
+    Object.assign(current(), {
+      status: 'running',
+      active_turn_id: job.turn_id,
+      active_started_at: started,
+    })
+    // A poll that finished during the send may already list the turn.
+    if (!state.turns.some((t) => t.turn_id === job.turn_id))
+      state.turns = [
+        ...state.turns,
+        {
+          turn_id: job.turn_id,
+          action: 'send',
+          source: 'console',
+          prompt,
+          status: 'running',
+          created_at: started,
+          answer: '',
+          trace: [],
+        },
+      ]
     tree.update(state.key, state.agents)
     header(state.sessions)
     renderTurns(state.turns)

@@ -2,47 +2,34 @@ import { Marked } from './vendor/marked.esm.js'
 import DOMPurify from './vendor/purify.es.mjs'
 import { esc, icon } from './shared.js'
 
-// Agent replies are Markdown. Inline HTML is kept after DOMPurify removes scripts, styles,
-// frames, forms, event attributes and unsafe URLs. Reply content can never carry data-*
-// attributes or ids, so it cannot trigger page actions or shadow page elements.
+// Agent replies are Markdown. Inline HTML passes an explicit allowlist: only the tags
+// Markdown produces plus a few confirmed inline tags, each with its own attributes. Nothing
+// in a reply can name or reach an element outside it (no id, for, form, usemap, name,
+// data-* or aria-*), so it cannot trigger page actions or bind to page controls.
 const parser = new Marked({ gfm: true, breaks: true, async: false })
+const attrs = {
+  a: ['href', 'title'],
+  img: ['src', 'alt', 'title'],
+  td: ['colspan', 'rowspan', 'align'],
+  th: ['colspan', 'rowspan', 'align'],
+  ol: ['start'],
+  details: ['open'],
+  abbr: ['title'],
+  input: ['type', 'checked', 'disabled'],
+}
+const tags = [
+  ...['p', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre', 'code'],
+  ...['ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'caption', 'thead', 'tbody', 'tfoot', 'tr'],
+  ...['strong', 'em', 'b', 'i', 'u', 's', 'del', 'ins', 'mark', 'sub', 'sup', 'small', 'kbd'],
+  ...['span', 'div', 'details', 'summary', ...Object.keys(attrs)],
+]
+const purify = DOMPurify(window)
+purify.addHook('uponSanitizeAttribute', (node, data) => {
+  if (!attrs[node.nodeName.toLowerCase()]?.includes(data.attrName)) data.keepAttr = false
+})
 const policy = {
-  USE_PROFILES: { html: true },
-  FORBID_TAGS: [
-    'style',
-    'form',
-    'button',
-    'textarea',
-    'select',
-    'option',
-    'dialog',
-    'iframe',
-    'frame',
-    'object',
-    'embed',
-    'audio',
-    'video',
-    'source',
-    'track',
-    'picture',
-    'link',
-    'meta',
-    'base',
-  ],
-  FORBID_ATTR: [
-    'style',
-    'id',
-    'name',
-    'class',
-    'srcset',
-    'sizes',
-    'background',
-    'target',
-    'tabindex',
-    'autofocus',
-    'contenteditable',
-    'popover',
-  ],
+  ALLOWED_TAGS: [...new Set(tags)],
+  ALLOWED_ATTR: [...new Set(Object.values(attrs).flat())],
   ALLOW_DATA_ATTR: false,
   ALLOW_ARIA_ATTR: false,
   RETURN_DOM_FRAGMENT: true,
@@ -110,8 +97,8 @@ function finish(fragment, key) {
   return out.innerHTML
 }
 
-// Parsing is cached per key. A long reply that is still growing is parsed at most every few
-// seconds, so frequent polling never re-parses it on every tick.
+// Parsing is cached per key. While a reply of 20 000 characters or more is still growing it
+// is re-parsed at most once per (length / 25) ms, that is every 0.8 to 4 seconds.
 const cache = new Map()
 const pause = (length) => (length < 20000 ? 0 : Math.min(4000, length / 25))
 export function markdown(key, text, live = false) {
@@ -119,7 +106,7 @@ export function markdown(key, text, live = false) {
   if (hit?.text === text) return hit.html
   const now = performance.now()
   if (live && hit && now - hit.at < pause(text.length)) return hit.html
-  const html = finish(DOMPurify.sanitize(parser.parse(text), policy), key)
+  const html = finish(purify.sanitize(parser.parse(text), policy), key)
   cache.set(key, { text, html, at: now })
   return html
 }

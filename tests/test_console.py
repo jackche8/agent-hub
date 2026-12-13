@@ -1066,6 +1066,11 @@ REPLY = f"""## 结论
 <a href="javascript:window.pwned = 4">只剩文字</a><button data-action="stop">停</button>
 <span data-action="stop">停止</span>
 <div id="send" style="position:fixed;inset:0">占位</div><iframe src="https://example.com"></iframe>
+<label for="outside-probe">点我</label><input type="checkbox" form="outside-form" list="outside-list">
+<img src="https://img.test/chart.png" alt="图二" usemap="#outside-map"><map name="outside-map">
+<area href="https://example.com" shape="rect" coords="0,0,9,9"></map><output for="outside-probe">输出</output>
+<a href="https://example.com/docs" name="outside" popovertarget="outside-probe">弹出</a>
+<b align="center" src="https://img.test/chart.png" href="https://example.com">粗</b>
 <style>body {{ display: none }}</style>
 
 <details><summary>更多</summary>
@@ -1098,6 +1103,10 @@ async def test_reply_rendering(page, paths, console):
         step = {**STEP, "arguments": "", "output": "先看看 **样式**"}
         tool = {**TOOL, "status": "completed", "arguments": "rg -n a", "output": "1: a"}
         tid = finished(store, aid, "**粗体** <b>原样</b>", REPLY, trace=[step, tool])
+        with store.write():
+            failed = store.reserve(aid, "会失败", "send", source="console")
+        error = {"code": "TEST", "message": "测试异常"}
+        store.finish(failed, "error", answer="已写出的**部分**", error=error)
     await page.route("https://img.test/**", lambda r: r.fulfill(body=PNG, content_type="image/png"))
     await page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=console)
     fetched = []
@@ -1126,18 +1135,44 @@ async def test_reply_rendering(page, paths, console):
     ):
         assert await body.locator(bad).count() == 0, bad
     await expect(body.locator("a:not([href])")).to_have_text(["坏链接", "只剩文字"])
-    link = body.locator("a[href='https://example.com/docs']")
+    # Reply HTML cannot bind to controls outside the reply.
+    outside = '<form id="outside-form"></form><input id="outside-probe" type="checkbox">'
+    await page.evaluate("html => document.body.insertAdjacentHTML('beforeend', html)", outside)
+    binding = """() => [document.getElementById('outside-probe').labels.length,
+                       document.getElementById('outside-form').elements.length]"""
+    assert await page.evaluate(binding) == [0, 0]
+    await body.get_by_text("点我").click()
+    await expect(page.locator("#outside-probe")).not_to_be_checked()
+    for bad in (
+        "label",
+        "map",
+        "area",
+        "output",
+        "[for]",
+        "[form]",
+        "[list]",
+        "[usemap]",
+        "[name]",
+    ):
+        assert await body.locator(bad).count() == 0, bad
+    assert await body.locator("[popovertarget]").count() == 0
+    # Each tag keeps only its own attributes.
+    await expect(body.locator("b", has_text="粗")).to_have_count(1)
+    assert await body.locator("b[align], b[src], b[href]").count() == 0
+    link = body.locator("a[href='https://example.com/docs']").first
     await expect(link).to_have_attribute("target", "_blank")
     await expect(link).to_have_attribute("rel", "noopener noreferrer")
     # Only https images load; other addresses show where the image would come from.
-    img = body.locator("img")
-    await expect(img).to_have_attribute("src", "https://img.test/chart.png")
-    for name, value in (
-        ("loading", "lazy"),
-        ("decoding", "async"),
-        ("referrerpolicy", "no-referrer"),
-    ):
-        await expect(img).to_have_attribute(name, value)
+    await expect(body.locator("img")).to_have_count(2)
+    for img in await body.locator("img").all():
+        await expect(img).to_have_attribute("src", "https://img.test/chart.png")
+        for name, value in (
+            ("loading", "lazy"),
+            ("decoding", "async"),
+            ("referrerpolicy", "no-referrer"),
+        ):
+            await expect(img).to_have_attribute(name, value)
+    img = body.locator("img").first
     await img.scroll_into_view_if_needed()
     await expect(img).to_have_js_property("naturalWidth", 1)
     gaps = body.locator(".img-gap > span")
@@ -1165,9 +1200,30 @@ async def test_reply_rendering(page, paths, console):
     await page.keyboard.press("Enter")
     await expect(code).to_have_attribute("title", "已复制")
     assert await page.evaluate("navigator.clipboard.readText()") == CODE
+    # A failed turn keeps the answer it already wrote and shows the error below it.
+    broken = page.locator(f'.turn[data-turn="{failed}"]')
+    await expect(broken.locator(".a.md strong")).to_have_text("部分")
+    await expect(broken.locator(".a.error")).to_have_text("测试异常")
+    await expect(broken.get_by_role("button", name="复制", exact=True)).to_have_count(1)
     await page.set_viewport_size({"width": 390, "height": 844})
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert await page.locator("#thread").evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
+def kind_of(request):
+    """The agent list, one running turn (its id) or a full history; None for anything else."""
+    if request.url.endswith("/api/agent/list"):
+        return "list"
+    if request.url.endswith("/api/agent/messages"):
+        return json.loads(request.post_data)["params"].get("turn_id") or "full"
+    return None
+
+
+async def requests(page, kind, count):
+    """Wait until `count` more requests of one kind were sent."""
+    for _ in range(count):
+        async with page.expect_request(lambda r: kind_of(r) == kind):
+            pass
 
 
 async def test_streaming_turn(page, paths, console):
@@ -1175,23 +1231,17 @@ async def test_streaming_turn(page, paths, console):
     ids = {}
     for name in ("Never", "Earlier", "Ahead", "Streamer"):
         ids[name] = (await api("agent/create", name=name))["agent_id"]
+    aid = ids["Streamer"]
     store = Sessions(paths)
     try:
         finished(store, ids["Earlier"], "q", "a", ago=200)
         # A local clock behind the server never shows a negative age.
         finished(store, ids["Ahead"], "q", "a", ago=-90)
-        done = finished(store, ids["Streamer"], "上一轮", "## 上一轮\n" + "完成的内容。\n\n" * 30)
+        done = finished(store, aid, "上一轮", "## 上一轮\n" + "完成的内容。\n\n" * 30)
         with store.write():
-            live = store.reserve(ids["Streamer"], "检查窄屏", "send", source="mcp")
-        asked = []
-        page.on(
-            "request",
-            lambda r: (
-                asked.append(json.loads(r.post_data)["params"])
-                if r.url.endswith("/api/agent/messages")
-                else None
-            ),
-        )
+            live = store.reserve(aid, "检查窄屏", "send", source="mcp")
+        sent = []
+        page.on("request", lambda r: sent.append(kind_of(r)))
         await page.set_viewport_size({"width": 1280, "height": 600})
         await page.goto(console)
         clocks = page.locator("#agents .agent .since [aria-hidden]")
@@ -1208,22 +1258,45 @@ async def test_streaming_turn(page, paths, console):
         await expect(turn.locator(".a.pending")).to_have_text("正在处理…")
         await expect(turn.locator(".caret")).to_have_count(1)
         running = {**TOOL, "status": "running", "arguments": "rg -n b", "output": ""}
-        store.progress(live, answer="## 进展\n第一段", trace=[running])
+        first = "## 进展\n第一段\n\n```py\nx = 1\n```"
+        store.progress(live, answer=first, trace=[running])
         await expect(turn.locator(".a.md h2")).to_have_text("进展")
         await expect(turn.locator(".tool-title small.run")).to_have_text("运行中")
         await expect(turn.locator(".caret")).to_have_count(1)
         await turn.locator(".tool-title").click()
-        # Keep a handle and a text selection in the earlier turn.
+        # Nothing new: the running turn is not repainted, so a selection and the focus in it stay.
+        held = """id => {
+          const p = document.querySelector(`.turn[data-turn="${id}"] > .a.md p`)
+          const focus = document.activeElement
+          return [window.kept === p, getSelection().toString(),
+                  focus.matches('.code-copy') && !!focus.closest(`.turn[data-turn="${id}"]`),
+                  window.caret === document.querySelector('.caret')]
+        }"""
         await page.evaluate(
             """id => {
-              const el = document.querySelector(`.turn[data-turn="${id}"]`)
-              window.kept = el
-              getSelection().selectAllChildren(el.querySelector('.a.md p'))
+              const p = document.querySelector(`.turn[data-turn="${id}"] > .a.md p`)
+              window.kept = p
+              window.caret = document.querySelector('.caret')
+              getSelection().selectAllChildren(p)
+              p.closest('.a.md').querySelector('.code-copy').focus()
             }""",
-            done,
+            live,
         )
-        selected = await page.evaluate("getSelection().toString()")
-        assert selected
+        assert await page.evaluate(held, live) == [True, "第一段", True, True]
+        await requests(page, live, 2)
+        assert await page.evaluate(held, live) == [True, "第一段", True, True]
+        # A message inserted before the open tool call: the call stays open, the message closed.
+        # The reply grows below the selected paragraph, which stays as it is.
+        step = {**STEP, "arguments": "", "output": "换个思路"}
+        finished_call = {**running, "status": "completed", "output": "2: b"}
+        store.progress(live, answer=first + "\n\n- 第二段", trace=[step, finished_call])
+        await expect(turn.locator(".a.md li")).to_have_text("第二段")
+        await expect(turn.locator(".tool-title small")).to_have_text("完成")
+        opened = "d => d.open"
+        assert await turn.locator(".tools > details.step").evaluate(opened) is False
+        assert await turn.locator(".tools > details:not(.step)").evaluate(opened) is True
+        assert (await page.evaluate(held, live))[:3] == [True, "第一段", True]
+        await expect(turn.locator(".caret")).to_have_count(1)
         # Reduced motion: the running light still breathes, the cursor stops blinking.
         await page.emulate_media(reduced_motion="reduce")
         for light in (rows.first.locator(".dot"), page.locator("#chatbar .dot")):
@@ -1231,30 +1304,35 @@ async def test_streaming_turn(page, paths, console):
         caret = turn.locator(".caret")
         assert await caret.evaluate("el => getComputedStyle(el).animationName") == "none"
         await page.emulate_media(reduced_motion="no-preference")
-        # Reading earlier text: new output does not pull the view down.
-        await page.locator("#thread").evaluate("el => (el.scrollTop = 0)")
-        step = {**STEP, "arguments": "", "output": "换个思路"}
-        store.progress(
-            live,
-            answer="## 进展\n第一段\n\n- 第二段",
-            trace=[{**running, "status": "completed", "output": "2: b"}, step],
+        # Reading an earlier turn: new output keeps its selection and the scroll position.
+        await page.evaluate(
+            """id => {
+              const el = document.querySelector(`.turn[data-turn="${id}"]`)
+              window.earlier = el
+              getSelection().selectAllChildren(el.querySelector('.a.md p'))
+            }""",
+            done,
         )
-        await expect(turn.locator(".a.md li")).to_have_text("第二段")
-        await expect(turn.locator(".tool-title small")).to_have_text("完成")
-        await expect(turn.locator(".tools .step")).to_have_count(1)
+        selected = await page.evaluate("getSelection().toString()")
+        assert selected
+        await page.locator("#thread").evaluate("el => (el.scrollTop = 0)")
+        store.progress(live, answer=first + "\n\n- 第二段\n- 第三段", trace=[step, finished_call])
+        await expect(turn.locator(".a.md li")).to_have_count(2)
         assert await page.locator("#thread").evaluate("el => el.scrollTop") == 0
-        # Only the running turn was repainted.
-        same = 'id => window.kept === document.querySelector(`.turn[data-turn="${id}"]`)'
+        same = 'id => window.earlier === document.querySelector(`.turn[data-turn="${id}"]`)'
         assert await page.evaluate(same, done)
         assert await page.evaluate("getSelection().toString()") == selected
-        await expect(turn.locator(".tools details[open]")).to_have_count(1)
-        assert any(p.get("turn_id") == live for p in asked)
         # At the bottom, the view follows the reply.
         await page.locator("#thread").evaluate("el => (el.scrollTop = el.scrollHeight)")
-        store.progress(live, answer="## 进展\n第一段\n\n- 第二段\n- 第三段", trace=[])
-        await expect(turn.locator(".a.md li")).to_have_count(2)
+        store.progress(live, answer=first + "\n\n- 第二段\n- 第三段\n- 第四段", trace=[])
+        await expect(turn.locator(".a.md li")).to_have_count(3)
         follows = "el => el.scrollHeight - el.scrollTop - el.clientHeight < 120"
         assert await page.locator("#thread").evaluate(follows)
+        # While the turn runs, polls read the agent list only; the stream alone reads the turn.
+        async with page.expect_response(lambda r: kind_of(r.request) == "list"):
+            pass
+        await requests(page, live, 2)
+        assert sent.count("full") == 1
 
         store.finish(live, "completed", answer="## 完成\n全部检查通过。")
         await expect(turn.locator(".a.md h2")).to_have_text("完成")
@@ -1263,22 +1341,134 @@ async def test_streaming_turn(page, paths, console):
         await expect(rows.first.locator(".dot")).not_to_have_class(re.compile("running"))
         await expect(page.locator("#send")).to_have_attribute("data-action", "send")
 
-        # A sent message and the running state show before any list refresh answers.
-        release = asyncio.Event()
+        # Sending is stored as the server would store it; no model runs in tests.
+        turns = []
+        send_open, lists_open = asyncio.Event(), asyncio.Event()
+        send_open.set()
+        lists_open.set()
 
-        async def held(route):
-            await release.wait()
+        async def fake_send(route):
+            await send_open.wait()
+            prompt = json.loads(route.request.post_data)["params"]["prompt"]
+            with store.write():
+                turns.append(store.reserve(aid, prompt, "send", source="console"))
+            store.progress(turns[-1], answer="A", trace=[])
+            reply = {"agent_id": aid, "turn_id": turns[-1], "status": "running"}
+            await route.fulfill(json={**reply, "source": "console"})
+
+        hold_full, held_full, read_now, read, deliver = (asyncio.Event() for _ in range(5))
+
+        async def history(route):
+            if kind_of(route.request) != "full" or not hold_full.is_set():
+                return await route.continue_()
+            hold_full.clear()
+            held_full.set()
+            await read_now.wait()
+            response = await route.fetch()
+            read.set()
+            await deliver.wait()
+            await route.fulfill(response=response)
+
+        async def agent_list(route):
+            await lists_open.wait()
             await route.continue_()
 
-        await page.route("**/api/agent/list", held)
-        await page.fill("#draft", "再看一眼")
+        await page.route("**/api/agent/send", fake_send)
+        await page.route("**/api/agent/messages", history)
+        await page.route("**/api/agent/list", agent_list)
+        # A stale full history that arrives after the stream showed newer text changes nothing.
+        hold_full.set()
+        await held_full.wait()
+        await page.fill("#draft", "核对结果")
         await page.locator("#send").click()
+        reply = page.locator(".turn.live .a.md")
+        await expect(reply).to_have_text("A")
+        read_now.set()
+        await read.wait()
+        store.progress(turns[-1], answer="ABC", trace=[])
+        await expect(reply).to_have_text("ABC")
+        await page.evaluate(
+            """() => {
+              window.seen = []
+              const record = () => window.seen.push(
+                document.querySelector('.turn.live .a.md')?.textContent,
+                document.querySelector('#send').dataset.action)
+              new MutationObserver(record).observe(document.querySelector('main'),
+                { subtree: true, childList: true, characterData: true, attributes: true })
+            }"""
+        )
+        # Later list replies wait, so nothing but the stale history can change the page.
+        lists_open.clear()
+        async with page.expect_request(lambda r: kind_of(r) == "list"):
+            deliver.set()
+        seen = await page.evaluate("window.seen")
+        assert "A" not in seen and "send" not in seen
+        lists_open.set()
+        await expect(reply).to_have_text("ABC")
+        store.finish(turns[-1], "completed")
+        await expect(page.locator(".turn.live")).to_have_count(0)
+        await expect(page.locator("#send")).to_have_attribute("data-action", "send")
+
+        # A poll that finishes while the send is pending does not delay showing the message.
+        send_open.clear()
+        await page.fill("#draft", "再看一眼")
+        async with page.expect_request("**/api/agent/send"):
+            await page.locator("#send").click()
+        store.db.execute("UPDATE agents SET name=? WHERE agent_id=?", ("Streamer 2", aid))
+        await expect(rows.locator(".name").first).to_have_text("Streamer 2")
+        lists_open.clear()
+        send_open.set()
         await expect(page.locator(".turn.live .q.user")).to_have_text("再看一眼")
         await expect(page.locator("#send")).to_have_attribute("data-action", "stop")
         await expect(rows.first.locator(".dot")).to_have_class(re.compile("running"))
         await expect(clocks.first).to_have_text(re.compile(r"^0:0\d$"))
-        release.set()
-        await page.locator('#send[data-action="stop"]').click()
-        await expect(page.locator(".turn.live")).to_have_count(0, timeout=30000)
+        lists_open.set()
+        store.finish(turns[-1], "completed")
+        await expect(page.locator(".turn.live")).to_have_count(0)
+    finally:
+        store.close()
+
+
+async def test_stream_ownership(page, paths, console):
+    """A running-turn request belongs to the view that sent it."""
+    api = await api_for(page, console)
+    second = (await api("agent/create", name="Second"))["agent_id"]
+    first = (await api("agent/create", name="First"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        live = {}
+        for aid, text in ((first, "A-first"), (second, "B-first")):
+            with store.write():
+                live[aid] = store.reserve(aid, "看看", "send", source="mcp")
+            store.progress(live[aid], answer=text, trace=[])
+        held, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_first(route):
+            if kind_of(route.request) != live[first] or held.is_set():
+                return await route.continue_()
+            held.set()
+            await release.wait()
+            failure = {"code": "INTERNAL", "message": "旧请求失败"}
+            await route.fulfill(json={"status": "error", "error": failure})
+
+        await page.route("**/api/agent/messages", slow_first)
+        await page.goto(console)
+        await expect(page.locator(".turn.live .a.md")).to_have_text("A-first")
+        await held.wait()
+        # The other agent streams while the first agent's request is still pending.
+        await page.locator("#agents .agent", has_text="Second").click()
+        reply = page.locator(f'.turn[data-turn="{live[second]}"] .a.md')
+        await expect(reply).to_have_text("B-first")
+        store.progress(live[second], answer="B-second", trace=[])
+        await expect(reply).to_have_text("B-second")
+        # Its late failure reaches neither the new view nor its drawer.
+        await page.get_by_role("button", name="Agent 详情").click()
+        await expect(page.locator("#drawer")).to_be_visible()
+        stale = lambda r: kind_of(r) == live[first]  # noqa: E731
+        async with page.expect_event("requestfinished", stale):
+            release.set()
+        await requests(page, live[second], 1)
+        await expect(page.locator("#problem")).to_be_hidden()
+        await expect(page.locator("#toast")).not_to_contain_text("旧请求失败")
     finally:
         store.close()

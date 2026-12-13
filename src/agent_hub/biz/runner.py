@@ -115,11 +115,19 @@ async def _await_cancellable[T](coro: Awaitable[T], cancel_event: asyncio.Event)
             await watcher
 
 
+_FORCE_KILL_TERM_GRACE_SEC = 0.2
+
+
 async def _default_force_kill(rpc: Any) -> None:
-    """Kill the service-owned CLI process group with SIGKILL and close its Rpc wrapper."""
+    """Briefly SIGTERM (~0.2s) so in-group filter_mcp proxies can kill upstream PGIDs, then SIGKILL and close."""
     proc = getattr(rpc, "proc", None)
     pid = getattr(proc, "pid", None)
     if isinstance(pid, int) and pid > 0:
+        if signal_owned_pgid(pid, signal.SIGTERM):
+            loop = asyncio.get_running_loop()
+            until = loop.time() + _FORCE_KILL_TERM_GRACE_SEC
+            while loop.time() < until and signal_owned_pgid(pid, 0):
+                await asyncio.sleep(min(0.02, max(0.0, until - loop.time())))
         if not signal_owned_pgid(pid, signal.SIGKILL) and getattr(proc, "returncode", None) is None:
             with suppress(ProcessLookupError, PermissionError, OSError):
                 os.kill(pid, signal.SIGKILL)
@@ -2225,9 +2233,15 @@ class Runner:
             if remaining <= 0:
                 break
             await asyncio.sleep(min(0.05, remaining))
-        # Deadline reached: unconditionally SIGKILL every service-owned process group (turns,
-        # pre-existing cancel_tasks, EXCLUSIVE thread/fork/compact, probes, idle slots, workspace git).
+        # Deadline reached: first SIGTERM all service-owned PGIDs and wait ~0.2s so in-group
+        # filter_mcp proxies can SIGKILL their independent upstream PGIDs before we SIGKILL survivors.
         self._workspace_stop.set()
+        live = [pgid for pgid in owned_pgids_snapshot() if signal_owned_pgid(pgid, signal.SIGTERM)]
+        if live:
+            term_until = loop.time() + _FORCE_KILL_TERM_GRACE_SEC
+            while live and loop.time() < term_until:
+                await asyncio.sleep(min(0.02, max(0.0, term_until - loop.time())))
+                live = [pgid for pgid in live if signal_owned_pgid(pgid, 0)]
         self._shutdown_hard_killed.set()
         for pgid in owned_pgids_snapshot():
             signal_owned_pgid(pgid, signal.SIGKILL)

@@ -3917,7 +3917,8 @@ async def test_r9_b1_filter_proxy_hub_shutdown_leaves_no_orphan_upstream(paths, 
             await _r2_wait_until(lambda: (md / "upstream.json").exists(), timeout=5.0)
             info = json.loads((md / "upstream.json").read_text(encoding="utf-8"))
             tracked_pids.extend([info["ppid"], info["pid"]])
-            assert info["pgid"] == info["ppid"], f"upstream must share proxy PGID: {info}"
+            assert info["pgid"] == info["pid"]
+            assert info["pgid"] != info["ppid"]
 
             t0 = time.monotonic()
             proc.terminate()
@@ -3944,6 +3945,200 @@ async def test_r9_b1_filter_proxy_hub_shutdown_leaves_no_orphan_upstream(paths, 
             assert check.agents(include_closed=True) == []
         finally:
             check.close()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for p in tracked_pids:
+            for fn in (os.killpg, os.kill):
+                try:
+                    fn(p, 9)
+                except ProcessLookupError:
+                    pass
+
+
+async def test_r10_agy_same_pgid_proxy_watchdog_sigterm_then_sigkill_reaps_upstream_and_descendant(
+    paths, tmp_path, monkeypatch
+):
+    """R10: simulated AGY running real filter_mcp in AGY's PGID; at shutdown deadline Hub watchdog sends SIGTERM then ~0.2s later SIGKILL, reaping AGY, proxy, stubborn upstream, and upstream's descendant."""
+    import fcntl
+    import sys
+    import time
+
+    from conftest import start_test_serve
+
+    bin_dir = tmp_path / "r10_bin"
+    md = tmp_path / "r10_m"
+    bin_dir.mkdir()
+    md.mkdir()
+
+    # Stubborn upstream in its OWN PGID, ignoring SIGTERM & EOF, with a SIGTERM-ignoring helper descendant.
+    upstream_py = tmp_path / "r10_agy_upstream.py"
+    upstream_py.write_text(
+        "import json, os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R10_AGY_DIR'])\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "helper = subprocess.Popen(\n"
+        "    [sys.executable, '-B', '-c',\n"
+        "     'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "info = {'pid': os.getpid(), 'ppid': os.getppid(), 'pgid': os.getpgrp(), 'helper': helper.pid}\n"
+        "(md / 'upstream.json').write_text(json.dumps(info), encoding='utf-8')\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw); mid = req.get('id'); m = req.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'protocolVersion': '2024-11-05',\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'r10-agy-up', 'version': '1'},\n"
+        "        }})\n"
+        "    elif m == 'tools/list':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [\n"
+        "            {'name': 'fs_read', 'inputSchema': {'type': 'object'}},\n"
+        "        ]}})\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    filter_cfg = md / "filter.json"
+    filter_cfg.write_text(
+        json.dumps(
+            {
+                "command": sys.executable,
+                "args": ["-B", str(upstream_py)],
+                "env": {"R10_AGY_DIR": str(md)},
+                "enabled_tools": ["fs_read"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Fake AGY CLI: ignores session/cancel AND ignores SIGTERM; launches real filter_mcp inside
+    # AGY's own PGID (start_new_session=False) so only the watchdog's SIGTERM-before-SIGKILL window
+    # lets filter_mcp kill its independent upstream PGID before AGY's PGID is SIGKILLed.
+    py_path = os.environ.get("PYTHONPATH")
+    proxy_args = [
+        sys.executable,
+        "-B" if py_path else "-I",
+        "-m",
+        "agent_hub.logic.filter_mcp",
+        str(filter_cfg),
+    ]
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R10_AGY_DIR'])\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "def emit(obj): sys.stdout.write(json.dumps(obj) + '\\n'); sys.stdout.flush()\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'acp':\n"
+        "    proxy = None\n"
+        "    for raw in sys.stdin:\n"
+        "        req = json.loads(raw); mid = req.get('id'); m = req.get('method')\n"
+        "        if m == 'initialize':\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}})\n"
+        "        elif m == 'session/new':\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's-r10'}})\n"
+        "        elif m == 'session/set_model':\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {}})\n"
+        "        elif m == 'session/prompt':\n"
+        f"            proxy_env = {{**os.environ, **({{'PYTHONPATH': {py_path!r}}} if {bool(py_path)!r} else {{}})}}\n"
+        "            proxy = subprocess.Popen(\n"
+        f"                {proxy_args!r},\n"
+        "                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,\n"
+        "                env=proxy_env, start_new_session=False,\n"
+        "            )\n"
+        "            (md / 'agy.json').write_text(json.dumps({\n"
+        "                'agy_pid': os.getpid(), 'agy_pgid': os.getpgrp(),\n"
+        "                'proxy_pid': proxy.pid, 'proxy_pgid': os.getpgid(proxy.pid),\n"
+        "            }), encoding='utf-8')\n"
+        "            # Block forever ignoring session/cancel and SIGTERM until SIGKILL.\n"
+        "            time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o700)
+
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R10_AGY_DIR", str(md))
+
+    proc, port = start_test_serve(paths)
+    tracked_pids: list[int] = []
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=15.0
+        ) as http:
+            c_resp = await http.post(
+                "/api/agent/create", json={"backend": "agy", "params": {"name": "R10Agy"}}
+            )
+            assert c_resp.status_code == 200, c_resp.text
+            aid = c_resp.json()["agent_id"]
+
+            s_resp = await http.post(
+                "/api/agent/send",
+                json={
+                    "backend": "agy",
+                    "params": {"agent_id": aid, "prompt": "hold turn", "wait": False},
+                },
+            )
+            assert s_resp.status_code == 200, s_resp.text
+
+            await _r2_wait_until(
+                lambda: (md / "agy.json").exists() and (md / "upstream.json").exists(),
+                timeout=6.0,
+            )
+            agy_info = json.loads((md / "agy.json").read_text(encoding="utf-8"))
+            up_info = json.loads((md / "upstream.json").read_text(encoding="utf-8"))
+            tracked_pids.extend(
+                [agy_info["agy_pid"], agy_info["proxy_pid"], up_info["pid"], up_info["helper"]]
+            )
+            # Confirm real AGY topology: proxy shares AGY's PGID, upstream+helper are in upstream's own PGID.
+            assert agy_info["proxy_pgid"] == agy_info["agy_pgid"]
+            assert up_info["ppid"] == agy_info["proxy_pid"]
+            assert up_info["pgid"] == up_info["pid"]
+            assert up_info["pgid"] != agy_info["agy_pgid"]
+
+            t0 = time.monotonic()
+            proc.terminate()
+            rc = await asyncio.to_thread(proc.wait, 5.5)
+            elapsed = time.monotonic() - t0
+            assert rc in (0, -15)
+            assert 2.8 <= elapsed < 4.5, f"R10 AGY watchdog shutdown took {elapsed:.3f}s"
+
+            # Wait briefly for kernel reap of SIGKILLed upstream PGID.
+            await _r2_wait_until(
+                lambda: (
+                    not any(
+                        _r4_pid_or_pgid_alive(p)
+                        for p in (
+                            agy_info["agy_pid"],
+                            agy_info["proxy_pid"],
+                            up_info["pid"],
+                            up_info["helper"],
+                        )
+                    )
+                ),
+                timeout=1.0,
+            )
+            for label, pid in (
+                ("agy", agy_info["agy_pid"]),
+                ("filter_mcp", agy_info["proxy_pid"]),
+                ("upstream", up_info["pid"]),
+                ("helper", up_info["helper"]),
+            ):
+                assert not _r4_pid_or_pgid_alive(pid), f"R10 {label} pid/pgid {pid} leaked"
+
+        lock_fd = os.open(paths.data / "serve.lock", os.O_RDWR)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
     finally:
         if proc.poll() is None:
             proc.kill()

@@ -5306,11 +5306,16 @@ async def test_r9_filter_proxy_cleans_up_stubborn_upstream_across_sdk_hub_and_si
 
     upstream_py = tmp_path / "r9_stubborn_upstream.py"
     upstream_py.write_text(
-        "import json, os, signal, sys, time\n"
+        "import json, os, signal, subprocess, sys, time\n"
         "from pathlib import Path\n"
         "md = Path(os.environ['R9_DIR'])\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "info = {'pid': os.getpid(), 'ppid': os.getppid(), 'pgid': os.getpgrp()}\n"
+        "helper = subprocess.Popen(\n"
+        "    [sys.executable, '-B', '-c',\n"
+        "     'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "info = {'pid': os.getpid(), 'ppid': os.getppid(), 'pgid': os.getpgrp(), 'helper': helper.pid}\n"
         "(md / 'upstream.json').write_text(json.dumps(info), encoding='utf-8')\n"
         "def emit(obj):\n"
         "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
@@ -5380,15 +5385,15 @@ async def test_r9_filter_proxy_cleans_up_stubborn_upstream_across_sdk_hub_and_si
                     tools = sorted(t.name for t in await list_tools(session, {}))
                     assert tools == ["ok_tool"]
                     sdk_info = json.loads((sdk_md / "upstream.json").read_text(encoding="utf-8"))
-                    created_pids.extend([sdk_info["ppid"], sdk_info["pid"]])
-                    assert sdk_info["pgid"] == sdk_info["ppid"], (
-                        f"SDK path: upstream must join filter_mcp PGID: {sdk_info}"
-                    )
+                    created_pids.extend([sdk_info["ppid"], sdk_info["pid"], sdk_info["helper"]])
+                    assert sdk_info["pgid"] == sdk_info["pid"]
+                    assert sdk_info["pgid"] != sdk_info["ppid"]
                     t_close_start = time.monotonic()
         sdk_close_dt = time.monotonic() - t_close_start
         assert sdk_close_dt < 1.8, f"SDK proxy close took {sdk_close_dt:.3f}s"
         assert not _pid_alive(sdk_info["ppid"]), f"SDK proxy pid {sdk_info['ppid']} leaked"
         assert not _pid_alive(sdk_info["pid"]), f"SDK upstream pid {sdk_info['pid']} orphaned"
+        assert not _pid_alive(sdk_info["helper"]), f"SDK helper pid {sdk_info['helper']} orphaned"
 
         # Path 2: Hub discover() / owned_stdio_client starts filter_mcp.
         hub_spec, hub_md = _proxy_spec("hub")
@@ -5397,17 +5402,17 @@ async def test_r9_filter_proxy_cleans_up_stubborn_upstream_across_sdk_hub_and_si
         hub_dt = time.monotonic() - t0
         assert hub_tools == ["ok_tool"]
         hub_info = json.loads((hub_md / "upstream.json").read_text(encoding="utf-8"))
-        created_pids.extend([hub_info["ppid"], hub_info["pid"]])
-        assert hub_info["pgid"] == hub_info["ppid"], (
-            f"Hub path: upstream must join filter_mcp PGID: {hub_info}"
-        )
+        created_pids.extend([hub_info["ppid"], hub_info["pid"], hub_info["helper"]])
+        assert hub_info["pgid"] == hub_info["pid"]
+        assert hub_info["pgid"] != hub_info["ppid"]
         assert hub_dt < 2.2, f"Hub discover+close took {hub_dt:.3f}s"
         assert not _pid_alive(hub_info["ppid"]), f"Hub proxy pid {hub_info['ppid']} leaked"
         assert not _pid_alive(hub_info["pid"]), f"Hub upstream pid {hub_info['pid']} orphaned"
+        assert not _pid_alive(hub_info["helper"]), f"Hub helper pid {hub_info['helper']} orphaned"
         assert hub_info["ppid"] not in owned_pgids_snapshot()
         assert hub_info["pid"] not in owned_pgids_snapshot()
 
-        # Path 3: Direct SIGTERM to filter_mcp while stdin stays open must reap stubborn upstream promptly.
+        # Path 3: Direct SIGTERM to filter_mcp while stdin stays open must synchronously SIGKILL upstream PGID + helper.
         sig_spec, sig_md = _proxy_spec("sigterm")
         env = {**os.environ, **(sig_spec.get("env") or {})}
         proc = await spawn_anyio_process(
@@ -5424,17 +5429,28 @@ async def test_r9_filter_proxy_cleans_up_stubborn_upstream_across_sdk_hub_and_si
                 await asyncio.sleep(0.02)
             assert (sig_md / "upstream.json").exists(), "upstream did not start"
             sig_info = json.loads((sig_md / "upstream.json").read_text(encoding="utf-8"))
-            created_pids.append(sig_info["pid"])
+            created_pids.extend([sig_info["pid"], sig_info["helper"]])
             assert sig_info["ppid"] == proc.pid
-            assert sig_info["pgid"] == proc.pid
+            assert sig_info["pgid"] == sig_info["pid"]
+            assert sig_info["pgid"] != proc.pid
 
             t_sig = time.monotonic()
             os.kill(proc.pid, signal.SIGTERM)
-            await asyncio.wait_for(proc.wait(), timeout=1.5)
+            rc = await asyncio.wait_for(proc.wait(), timeout=1.0)
             sig_dt = time.monotonic() - t_sig
-            assert sig_dt < 1.0, f"filter_mcp SIGTERM cleanup took {sig_dt:.3f}s"
+            assert rc == 143, f"expected synchronous os._exit(143), got rc={rc}"
+            assert sig_dt < 0.5, f"filter_mcp SIGTERM cleanup took {sig_dt:.3f}s"
+            # Wait briefly for kernel reap of SIGKILLed upstream PGID.
+            reap_deadline = time.monotonic() + 1.0
+            while (
+                _pid_alive(sig_info["pid"]) or _pid_alive(sig_info["helper"])
+            ) and time.monotonic() < reap_deadline:
+                await asyncio.sleep(0.01)
             assert not _pid_alive(sig_info["pid"]), (
                 f"upstream pid {sig_info['pid']} survived filter_mcp SIGTERM"
+            )
+            assert not _pid_alive(sig_info["helper"]), (
+                f"helper pid {sig_info['helper']} survived filter_mcp SIGTERM"
             )
         finally:
             if proc.returncode is None:
@@ -5449,3 +5465,127 @@ async def test_r9_filter_proxy_cleans_up_stubborn_upstream_across_sdk_hub_and_si
         for pid in created_pids:
             with suppress(ProcessLookupError, OSError):
                 os.kill(pid, signal.SIGKILL)
+
+
+async def test_r10_b1_b2_filter_proxy_descendant_cleanup_and_32mib_call(tmp_path):
+    """R10 B1 & B2: upstream exits cleanly on EOF leaving a SIGTERM-ignoring helper (must be reaped) + 32MiB tools/call forwards cleanly with follow-up calls working."""
+    import json
+    import os
+    import signal
+    import sys
+    import time
+    from contextlib import suppress
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    md = tmp_path / "r10_b1_b2"
+    md.mkdir()
+
+    upstream_py = tmp_path / "r10_b1_b2_upstream.py"
+    upstream_py.write_text(
+        "import json, os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R10_DIR'])\n"
+        "helper = subprocess.Popen(\n"
+        "    [sys.executable, '-B', '-c',\n"
+        "     'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "info = {'pid': os.getpid(), 'ppid': os.getppid(), 'pgid': os.getpgrp(), 'helper': helper.pid}\n"
+        "(md / 'info.json').write_text(json.dumps(info), encoding='utf-8')\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw); mid = req.get('id'); m = req.get('method'); p = req.get('params') or {}\n"
+        "    if m == 'initialize':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'protocolVersion': '2024-11-05',\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'r10-up', 'version': '1'},\n"
+        "        }})\n"
+        "    elif m == 'tools/list':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [\n"
+        "            {'name': 'echo_len', 'inputSchema': {'type': 'object'}},\n"
+        "            {'name': 'blocked_tool', 'inputSchema': {'type': 'object'}},\n"
+        "        ]}})\n"
+        "    elif m == 'tools/call':\n"
+        "        args = p.get('arguments') or {}\n"
+        "        blob = args.get('blob', '')\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'content': [{'type': 'text', 'text': f'len={len(blob)}'}],\n"
+        "            'isError': False,\n"
+        "        }})\n",
+        encoding="utf-8",
+    )
+
+    cfg = md / "filter.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "command": sys.executable,
+                "args": ["-B", str(upstream_py)],
+                "env": {"R10_DIR": str(md)},
+                "enabled_tools": ["echo_len"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    py_path = os.environ.get("PYTHONPATH")
+    spec: dict = {
+        "command": sys.executable,
+        "args": [
+            "-B" if py_path else "-I",
+            "-m",
+            "agent_hub.logic.filter_mcp",
+            str(cfg),
+        ],
+    }
+    if py_path:
+        spec["env"] = {"PYTHONPATH": py_path}
+
+    big_size = 32 * 1024 * 1024  # 32 MiB string payload -> JSON line > 32 MiB!
+    info: dict[str, int] = {}
+    try:
+        with open(os.devnull, "w", encoding="utf-8") as errlog:
+            async with stdio_client(StdioServerParameters(**spec), errlog=errlog) as (r, w):
+                async with ClientSession(r, w) as session:
+                    await session.initialize()
+                    res_big = await session.call_tool("echo_len", {"blob": "a" * big_size})
+                    assert not res_big.isError
+                    assert res_big.content[0].text == f"len={big_size}"
+
+                    # Follow-up request must still succeed after 32 MiB payload.
+                    res_next = await session.call_tool("echo_len", {"blob": "ok"})
+                    assert not res_next.isError
+                    assert res_next.content[0].text == "len=2"
+
+                    # ACL still enforced.
+                    res_denied = await session.call_tool("blocked_tool", {})
+                    assert res_denied.isError
+                    assert res_denied.content[0].text == "TOOL_DENIED"
+
+                    info = json.loads((md / "info.json").read_text(encoding="utf-8"))
+                    assert info["pgid"] == info["pid"]
+                    assert info["pgid"] != info["ppid"]
+                    t_close = time.monotonic()
+        close_dt = time.monotonic() - t_close
+        assert close_dt < 1.8, f"R10 B1 close with helper took {close_dt:.3f}s"
+
+        for label, pid in (
+            ("proxy", info["ppid"]),
+            ("upstream", info["pid"]),
+            ("helper", info["helper"]),
+        ):
+            alive = True
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                alive = False
+            assert not alive, f"R10 B1 {label} pid {pid} orphaned after upstream clean EOF exit"
+    finally:
+        for key in ("helper", "pid", "ppid"):
+            if key in info:
+                with suppress(ProcessLookupError, OSError):
+                    os.kill(info[key], signal.SIGKILL)

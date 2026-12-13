@@ -23,6 +23,7 @@ import anyio.abc
 _ACTIVE_CLEANUPS: set[asyncio.Task[None]] = set()
 _PGID_LOCK = threading.Lock()
 _OWNED_PGIDS: set[int] = set()
+_OWNED_PGIDS_LOCKFREE: tuple[int, ...] = ()
 _ORIG_CREATE_SUBPROCESS_EXEC = asyncio.create_subprocess_exec
 _PROC_TRANSPORTS: WeakKeyDictionary[asyncio.subprocess.Process, asyncio.SubprocessTransport] = (
     WeakKeyDictionary()
@@ -36,21 +37,30 @@ _LOOP_SHUTDOWN_EVENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Even
 
 def register_owned_pgid(pgid: int) -> None:
     """Record a process group created by this service via start_new_session=True."""
+    global _OWNED_PGIDS_LOCKFREE
     if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0:
         with _PGID_LOCK:
             _OWNED_PGIDS.add(pgid)
+            _OWNED_PGIDS_LOCKFREE = tuple(_OWNED_PGIDS)
 
 
 def release_owned_pgid(pgid: int) -> None:
     """Revoke ownership once the child process/group has been reaped or converged."""
+    global _OWNED_PGIDS_LOCKFREE
     if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0:
         with _PGID_LOCK:
             _OWNED_PGIDS.discard(pgid)
+            _OWNED_PGIDS_LOCKFREE = tuple(_OWNED_PGIDS)
 
 
 def owned_pgids_snapshot() -> list[int]:
     with _PGID_LOCK:
         return list(_OWNED_PGIDS)
+
+
+def owned_pgids_lockfree() -> tuple[int, ...]:
+    """Lock-free immutable snapshot safe to read inside synchronous signal handlers."""
+    return _OWNED_PGIDS_LOCKFREE
 
 
 def signal_owned_pgid(pgid: int, sig: int) -> bool:
@@ -281,13 +291,9 @@ async def spawn_anyio_process(
     stderr: Any = subprocess.DEVNULL,
     cwd: Any = None,
     env: Any = None,
-    join_parent_group: bool = False,
 ) -> anyio.abc.Process:
-    """Unified anyio.open_process launcher.
+    """Unified anyio.open_process launcher: starts a new session and registers PGID ownership.
 
-    By default starts a new session (`start_new_session=True`) and registers PGID ownership.
-    When `join_parent_group=True` (used by filter_mcp for its upstream), the child stays in the
-    caller's process group so outer process-group termination reaps both proxy and upstream.
     anyio's Process.wait() watches protocol.exited directly (independent of stdout/stderr pipe EOF).
     """
     proc = await anyio.open_process(
@@ -297,10 +303,9 @@ async def spawn_anyio_process(
         stderr=stderr,
         cwd=cwd,
         env=env,
-        start_new_session=not join_parent_group,
+        start_new_session=True,
     )
-    if not join_parent_group:
-        register_owned_pgid(proc.pid)
+    register_owned_pgid(proc.pid)
     return proc
 
 
@@ -545,13 +550,8 @@ async def close_owned_anyio_process(
     eof_grace: float = 2.0,
     term_grace: float = 2.0,
     immediate_kill: bool = False,
-    owned_group: bool = True,
 ) -> None:
-    """Converge an anyio Process (and its owned process group when owned_group=True).
-
-    Normal close uses SDK grace; service shutdown tightens to shared shutdown/reap deadlines.
-    When owned_group=False (child joined parent's PGID), only the child process itself is signaled.
-    """
+    """Converge an owned anyio Process and its process group using SDK grace normally and shutdown deadline on stop."""
     loop = asyncio.get_running_loop()
     pgid = proc.pid
     try:
@@ -563,18 +563,16 @@ async def close_owned_anyio_process(
         if proc.returncode is None:
             if immediate_kill:
                 kill_sent = True
-                if owned_group:
-                    signal_owned_pgid(pgid, signal.SIGKILL)
+                signal_owned_pgid(pgid, signal.SIGKILL)
                 with suppress(ProcessLookupError, OSError):
                     proc.kill()
                 await proc.wait()
-                if owned_group:
-                    await converge_process_group(
-                        pgid,
-                        deadline=loop.time(),
-                        reap_deadline=get_loop_reap_deadline(loop),
-                        kill_sent=True,
-                    )
+                await converge_process_group(
+                    pgid,
+                    deadline=loop.time(),
+                    reap_deadline=get_loop_reap_deadline(loop),
+                    kill_sent=True,
+                )
                 return
             if eof_grace > 0:
                 await _wait_anyio_exit_until(proc, loop.time() + eof_grace, share_of_shutdown=0.5)
@@ -582,36 +580,26 @@ async def close_owned_anyio_process(
                 sd = get_loop_shutdown_deadline(loop)
                 if sd is None or loop.time() < sd:
                     term_sent = True
-                    if owned_group:
-                        signaled = signal_owned_pgid(pgid, signal.SIGTERM)
-                    else:
-                        signaled = False
-                        with suppress(ProcessLookupError, OSError):
-                            proc.terminate()
-                            signaled = True
-                    if signaled:
+                    if signal_owned_pgid(pgid, signal.SIGTERM):
                         await _wait_anyio_exit_until(
                             proc, loop.time() + term_grace, share_of_shutdown=1.0
                         )
             if proc.returncode is None:
                 kill_sent = True
-                if owned_group:
-                    signal_owned_pgid(pgid, signal.SIGKILL)
+                signal_owned_pgid(pgid, signal.SIGKILL)
                 with suppress(ProcessLookupError, OSError):
                     proc.kill()
                 await proc.wait()
-        if owned_group:
-            sd = get_loop_shutdown_deadline(loop)
-            group_deadline = (
-                min(loop.time() + term_grace, sd) if sd is not None else loop.time() + term_grace
-            )
-            await converge_process_group(
-                pgid,
-                deadline=group_deadline,
-                reap_deadline=get_loop_reap_deadline(loop),
-                term_sent=term_sent,
-                kill_sent=kill_sent,
-            )
+        sd = get_loop_shutdown_deadline(loop)
+        group_deadline = (
+            min(loop.time() + term_grace, sd) if sd is not None else loop.time() + term_grace
+        )
+        await converge_process_group(
+            pgid,
+            deadline=group_deadline,
+            reap_deadline=get_loop_reap_deadline(loop),
+            term_sent=term_sent,
+            kill_sent=kill_sent,
+        )
     finally:
-        if owned_group:
-            release_owned_pgid(pgid)
+        release_owned_pgid(pgid)

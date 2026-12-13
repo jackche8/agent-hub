@@ -2,6 +2,7 @@
 
 import inspect
 import time
+from contextvars import ContextVar
 from typing import Annotated, Literal, get_args
 
 from pydantic import ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError
@@ -69,6 +70,8 @@ OPS = {
 }
 Prompt = Annotated[str, StringConstraints(min_length=1, max_length=500000, pattern=r"\S")]
 Timeout = Annotated[float, Field(gt=0, le=3600, allow_inf_nan=False)]
+type Source = Literal["mcp", "console"]
+_SOURCE: ContextVar[Source | None] = ContextVar("hub_source", default=None)
 
 
 class ToolPreview(Strict):
@@ -104,10 +107,19 @@ class Service:
     def help(self, op: Label | None = None):
         return op
 
-    async def call(self, domain: str, op: str, backend: Engine, params: Object | None = None):
+    async def call(
+        self,
+        domain: str,
+        op: str,
+        backend: Engine,
+        params: Object | None = None,
+        *,
+        source: Source | None = None,
+    ):
         self.store.recover()
         if backend not in ("agy", "codex"):
             raise HubError("BACKEND", f"收到 {backend}，需要 agy 或 codex")
+        token = _SOURCE.set(source)
         try:
             args = params if params is not None else {}
             if not isinstance(args, dict) or "backend" in args:
@@ -127,6 +139,8 @@ class Service:
             return await result if inspect.isawaitable(result) else result
         except ValidationError as exc:
             raise validation(exc) from exc
+        finally:
+            _SOURCE.reset(token)
 
     def agent_list(self, backend: Engine, include_closed: bool = False):
         raw = [a for a in self.store.agents(include_closed) if a["backend"] == backend]
@@ -137,21 +151,27 @@ class Service:
                 backend == "agy" and (self.store.paths.project / ".agents/mcp_config.json").exists()
             )
         )
-        catalog, workspace = (
-            read_catalog(self.store.paths.project) if needs_catalog else ({}, set())
-        )
+        catalog, workspace, catalog_error = {}, set(), None
+        if needs_catalog:
+            try:
+                catalog, workspace = read_catalog(self.store.paths.project)
+            except HubError as exc:
+                catalog_error = exc.payload()
         agents = []
         for a in raw:
             profile = a.pop("profile")
-            conflict = None
-            if needs_catalog:
+            conflict = catalog_error
+            if needs_catalog and not catalog_error:
                 acl = narrow(settings.permissions, Profile.model_validate(profile).permissions)
                 servers = mounted_servers(settings, acl, catalog, a["deny_write"])
                 conflict = myai_conflict(settings, servers)
                 if not conflict and backend == "agy" and workspace:
                     conflict = workspace_conflict(workspace, servers, self.store.paths.project)
             agents.append({**a, "model": profile["models"].get(backend), "conflict": conflict})
-        return {"agents": agents}
+        result: Object = {"agents": agents}
+        if catalog_error:
+            result["warnings"] = [catalog_error["message"]]
+        return result
 
     def agent_get(self, backend: Engine, agent_id: Label):
         a = self.store.agent(agent_id)
@@ -193,7 +213,7 @@ class Service:
         plan = plan_for(self.store, config)
         await require_files(plan)
         return {
-            **self.store.create(profile.name, config),
+            **self.store.create(profile.name, config, source=_SOURCE.get()),
             "effective": plan.public(),
             "warnings": plan_warnings(plan),
         }
@@ -232,7 +252,7 @@ class Service:
             self.store.cancel(agent_id, key)
             await jobs.wait_for(self.store, agent_id, key, 10)
         plan_for(self.store, agent)
-        key = jobs.start(self.store, agent_id, prompt, "send")
+        key = jobs.start(self.store, agent_id, prompt, "send", source=_SOURCE.get())
         return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
 
     async def agent_wait(
@@ -276,7 +296,7 @@ class Service:
         self, backend: Engine, agent_id: Label, wait: bool = True, timeout_sec: Timeout = 120
     ):
         plan_for(self.store, self.store.agent(agent_id))
-        key = jobs.start(self.store, agent_id, "", "compact")
+        key = jobs.start(self.store, agent_id, "", "compact", source=_SOURCE.get())
         return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
 
     async def session_rollback(self, backend: Engine, agent_id: Label, turn_id: Label):
@@ -408,6 +428,27 @@ class Service:
         except ValidationError as exc:
             raise validation(exc) from exc
         raise HubError("INVALID_OPERATION", "不支持的全局预设操作")
+
+    async def sync_roles(self, *, check=False, accept_existing=False, keep_custom=False):
+        if check:
+            return self.store.sync_roles(
+                check=True, accept_existing=accept_existing, keep_custom=keep_custom
+            )
+
+        def apply():
+            changed, conflicts = self.store.sync_roles(
+                check=False, accept_existing=accept_existing, keep_custom=keep_custom
+            )
+            wrote = not conflicts or accept_existing or keep_custom
+            saved = (
+                [p for p in self.store.presets() if p["scope"] == "global" and p["name"] in changed]
+                if wrote
+                else []
+            )
+            return {"presets": saved, "changed": changed, "conflicts": conflicts}
+
+        result = await self.access.presets(apply)
+        return result["changed"], result["conflicts"]
 
     async def operator(self, settings: Object | None = None):
         # Deliberately outside OPS. The operator owns the global ceiling, never the MCP caller.

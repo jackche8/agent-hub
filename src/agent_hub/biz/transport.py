@@ -45,7 +45,7 @@ def mcp_server(service: Service):
 
     async def call(domain, op, backend, params):
         try:
-            payload = await service.call(domain, op, backend, params)
+            payload = await service.call(domain, op, backend, params, source="mcp")
         except Exception as exc:
             payload = failure(exc)
         return CallToolResult(
@@ -88,7 +88,7 @@ def http_app(start: Service):
         # never a prior result, and always read fresh data after completion.
         task = pending_usage.get(backend)
         if not task or task.done():
-            task = asyncio.create_task(service.call("hub", "usage", backend))
+            task = asyncio.create_task(service.call("hub", "usage", backend, source="console"))
             pending_usage[backend] = task
         try:
             return await asyncio.shield(task)
@@ -143,7 +143,9 @@ def http_app(start: Service):
             elif domain == "operator" and op == "tools" and isinstance(body.get("server"), str):
                 result = await service.operator_preview(body)
             else:
-                result = await service.call(domain, op, body.get("backend"), body.get("params"))
+                result = await service.call(
+                    domain, op, body.get("backend"), body.get("params"), source="console"
+                )
             return JSONResponse(result)
         except Exception as exc:
             return JSONResponse(failure(exc), status_code=400 if isinstance(exc, HubError) else 503)

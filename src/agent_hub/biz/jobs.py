@@ -12,10 +12,12 @@ from ..logic.common import Object as Record
 from ..logic.sessions import Sessions
 
 
-def start(store: Sessions, agent_id: str, prompt: str, action: str) -> str:
+def start(
+    store: Sessions, agent_id: str, prompt: str, action: str, *, source: str | None = None
+) -> str:
     # Only IDs and server options travel via argv. Prompts stay in the private database.
     with store.write():
-        key = store.reserve(agent_id, prompt, action)
+        key = store.reserve(agent_id, prompt, action, source=source)
         try:
             child = subprocess.Popen(
                 [
@@ -41,8 +43,8 @@ def start(store: Sessions, agent_id: str, prompt: str, action: str) -> str:
     return key
 
 
-def pending(store: Sessions, agent_id: str, turn_id: str):
-    return {"agent_id": agent_id, "turn_id": turn_id, "status": "running"}
+def pending(store: Sessions, agent_id: str, turn_id: str, source: str | None = None):
+    return {"agent_id": agent_id, "turn_id": turn_id, "status": "running", "source": source}
 
 
 async def wait_for(store: Sessions, agent_id: str, turn_id: str, timeout: float) -> Record:
@@ -57,6 +59,6 @@ async def wait_for(store: Sessions, agent_id: str, turn_id: str, timeout: float)
             return result
         left = deadline - asyncio.get_running_loop().time()
         if left <= 0:
-            return pending(store, agent_id, turn_id)
+            return pending(store, agent_id, turn_id, result["source"])
         await asyncio.sleep(min(delay, left))
         delay = min(delay * 1.5, 0.5)

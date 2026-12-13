@@ -542,9 +542,9 @@ async def test_deny_write_workspace_detection(paths, tmp_path, monkeypatch):
 
         action["fn"] = edit_files
 
-        def inline_start(s, aid, prompt, act):
+        def inline_start(s, aid, prompt, act, *, source=None):
             with s.write():
-                key = s.reserve(aid, prompt, act)
+                key = s.reserve(aid, prompt, act, source=source)
             asyncio.get_running_loop().create_task(worker.execute(s, aid, key))
             return key
 
@@ -699,9 +699,9 @@ async def test_create_warns_without_file_tools(paths, monkeypatch):
         assert codex_search["warnings"][0].startswith("该 Agent 没有文件读写工具")
 
         # agent_run also propagates warnings.
-        def fake_start(s, aid, prompt, action):
+        def fake_start(s, aid, prompt, action, *, source=None):
             with s.write():
-                return s.reserve(aid, prompt, action)
+                return s.reserve(aid, prompt, action, source=source)
 
         monkeypatch.setattr(jobs, "start", fake_start)
         run_res = await service.agent_run(
@@ -746,3 +746,86 @@ async def test_create_warns_without_file_tools(paths, monkeypatch):
             ),
         )
         assert with_file_mcp["warnings"] == []
+
+
+def test_preset_baselines_trimmed_and_migrated(paths, tmp_path):
+    import sqlite3
+
+    with closing(Store(paths)) as store:
+        local = store.save(
+            Profile(
+                name="secret-local",
+                description="LOCAL SECRET DESC",
+                system_prompt="LOCAL SECRET PROMPT",
+                permissions=Permissions(mcp_servers=["myai_tools"]),
+            )
+        )
+        # Rename and delete both write baselines without storing prompt/description.
+        store.save(
+            Profile(
+                name="renamed-local",
+                description="RENAMED SECRET DESC",
+                system_prompt="RENAMED SECRET PROMPT",
+                permissions=Permissions(mcp_servers=["myai_tools"]),
+            ),
+            local["preset_id"],
+        )
+        store.delete(local["preset_id"])
+
+        shared = store.save(
+            Profile(
+                name="coder",
+                description="GLOBAL SECRET DESC",
+                system_prompt="GLOBAL SECRET PROMPT",
+                permissions=Permissions(mcp_servers=[]),
+            ),
+            shared=True,
+        )
+        store.delete(shared["preset_id"], shared=True)
+
+        for db in ("main", "global_settings"):
+            rows = store.db.execute(f"SELECT name, profile FROM {db}.preset_baselines").fetchall()
+            assert rows
+            for row in rows:
+                assert "SECRET" not in row["profile"]
+                assert set(json.loads(row["profile"])) == {"permissions"}
+
+    # Legacy DB with full Profile JSON in preset_baselines is trimmed during migration.
+    legacy_dir = tmp_path / "legacy_baseline_proj"
+    legacy_dir.mkdir()
+    legacy_paths = Paths(legacy_dir, tmp_path / "legacy_baseline_state")
+    full_local = Profile(
+        name="old-local",
+        description="LEGACY LOCAL DESC",
+        system_prompt="LEGACY LOCAL PROMPT",
+        permissions=Permissions(mcp_servers=["myai_tools"]),
+    ).model_dump_json()
+    full_global = Profile(
+        name="coder",
+        description="LEGACY GLOBAL DESC",
+        system_prompt="LEGACY GLOBAL PROMPT",
+        permissions=Permissions(mcp_servers=[]),
+    ).model_dump_json()
+    with closing(sqlite3.connect(legacy_paths.directory / "hub.db")) as raw:
+        raw.execute(
+            "CREATE TABLE preset_baselines(name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL)"
+        )
+        raw.execute("INSERT INTO preset_baselines VALUES(?,?,?)", ("old-local", full_local, 1))
+        raw.commit()
+    with closing(sqlite3.connect(legacy_paths.data / "operator.db")) as raw:
+        raw.execute(
+            "CREATE TABLE preset_baselines(name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL)"
+        )
+        raw.execute("INSERT INTO preset_baselines VALUES(?,?,?)", ("coder", full_global, 0))
+        raw.commit()
+
+    with closing(Store(legacy_paths)) as store:
+        for db in ("main", "global_settings"):
+            for row in store.db.execute(f"SELECT profile FROM {db}.preset_baselines").fetchall():
+                assert "LEGACY" not in row["profile"]
+                assert set(json.loads(row["profile"])) == {"permissions"}
+        baselines = store.baselines()
+        assert baselines[("project", "old-local")]["permissions"]["mcp_servers"] == ["myai_tools"]
+        assert baselines[("project", "old-local")]["deny_write"] is True
+        assert baselines[("global", "coder")]["permissions"]["mcp_servers"] == []
+        assert baselines[("global", "coder")]["deny_write"] is False

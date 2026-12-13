@@ -33,12 +33,15 @@ def main(*, confirm=confirm_desktop):
         parser.error("4319 已保留给旧服务")
     os.umask(0o077)
     with closing(Sessions(Paths(args.project, args.data_dir))) as store:
+        service = Service(store, confirm)
         if args.mode == "sync-roles":
             try:
-                changed, conflicts = store.sync_roles(
-                    check=args.check,
-                    accept_existing=args.accept_existing,
-                    keep_custom=args.keep_custom,
+                changed, conflicts = asyncio.run(
+                    service.sync_roles(
+                        check=args.check,
+                        accept_existing=args.accept_existing,
+                        keep_custom=args.keep_custom,
+                    )
                 )
             except HubError as exc:
                 parser.error(f"{exc.code}: {exc}")
@@ -50,7 +53,6 @@ def main(*, confirm=confirm_desktop):
             if changed:
                 print(("待同步 " if args.check else "已同步 ") + "、".join(changed))
             return
-        service = Service(store, confirm)
         try:
             asyncio.run(service.access.register(store.paths))
         except HubError as exc:

@@ -14,7 +14,8 @@ PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS agents(
     agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL,
-    active_session_id TEXT NOT NULL, rewind_pid INTEGER, closed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+    active_session_id TEXT NOT NULL, rewind_pid INTEGER, closed INTEGER NOT NULL DEFAULT 0,
+    source TEXT, created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions(
     session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
@@ -26,7 +27,7 @@ CREATE TABLE IF NOT EXISTS turns(
     session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE, action TEXT NOT NULL,
     prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
     previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
-    workspace_changed TEXT, workspace_note TEXT,
+    workspace_changed TEXT, workspace_note TEXT, source TEXT,
     created_at TEXT NOT NULL, finished_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_turn ON turns(agent_id) WHERE status='running';
@@ -66,8 +67,11 @@ class Sessions(Store):
     def __init__(self, paths: Paths):
         super().__init__(paths)
         self.db.executescript(_SCHEMA)
+        agent_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(agents)")}
+        if "source" not in agent_cols:
+            self.db.execute("ALTER TABLE agents ADD COLUMN source TEXT")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(turns)")}
-        for col in ("workspace_changed", "workspace_note"):
+        for col in ("workspace_changed", "workspace_note", "source"):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT")
 
@@ -127,12 +131,13 @@ class Sessions(Store):
             result.append(agent)
         return result
 
-    def create(self, name: str, config: Record) -> Record:
+    def create(self, name: str, config: Record, *, source: str | None = None) -> Record:
         agent_id, sid = ident("agt"), ident("ses")
         with self.write():
             self.db.execute(
-                "INSERT INTO agents VALUES(?,?,?,?,NULL,0,?)",
-                (agent_id, name, json.dumps(config), sid, now()),
+                "INSERT INTO agents(agent_id,name,config,active_session_id,rewind_pid,closed,source,created_at) "
+                "VALUES(?,?,?,?,NULL,0,?,?)",
+                (agent_id, name, json.dumps(config), sid, source, now()),
             )
             self.db.execute(
                 "INSERT INTO sessions VALUES(?,?,?,NULL,?)", (sid, agent_id, "New session", now())
@@ -221,7 +226,7 @@ class Sessions(Store):
     def release(self, aid):
         self.db.execute("UPDATE agents SET rewind_pid=NULL WHERE agent_id=?", (aid,))
 
-    def reserve(self, agent_id: str, prompt: str, action: str) -> str:
+    def reserve(self, agent_id: str, prompt: str, action: str, *, source: str | None = None) -> str:
         """Called in the same transaction as worker launch and pid assignment."""
         agent = self.agent(agent_id, idle=True)
         if agent["status"] == "closed":
@@ -231,14 +236,15 @@ class Sessions(Store):
             raise HubError("EMPTY_SESSION", "Send a prompt before compacting this session.")
         turn_id = ident("turn")
         self.db.execute(
-            """INSERT INTO turns(turn_id,agent_id,session_id,action,prompt,status,created_at,previous)
-               VALUES (?,?,?,?,?,'running',?,?)""",
+            """INSERT INTO turns(turn_id,agent_id,session_id,action,prompt,status,source,created_at,previous)
+               VALUES (?,?,?,?,?,'running',?,?,?)""",
             (
                 turn_id,
                 agent_id,
                 sid,
                 action,
                 prompt,
+                source,
                 now(),
                 self.session(agent_id, sid)["thread_id"],
             ),

@@ -254,3 +254,36 @@ async def test_myai_required_inspect_vs_run(paths):
             assert service.agent_list(backend)["agents"][0]["conflict"] is None
             assert service.agent_get(backend, aid)["conflict"] is None
             assert service.mcp_status(backend, aid)["conflict"] is None
+
+
+async def test_agent_list_corrupted_mcp_config(paths):
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        agy = await service.agent_create("agy", name="Agy")
+        codex = await service.agent_create("codex", name="Codex")
+
+        workspace = paths.project / ".agents/mcp_config.json"
+        workspace.parent.mkdir(parents=True)
+        workspace.write_text("{not valid json")
+
+        # AGY list must not fail; conflict & warnings carry the config error.
+        agy_list = service.agent_list("agy")
+        assert [a["agent_id"] for a in agy_list["agents"]] == [agy["agent_id"]]
+        conflict = agy_list["agents"][0]["conflict"]
+        assert conflict["code"] == "CATALOG"
+        assert ".agents/mcp_config.json" in conflict["message"]
+        assert agy_list["warnings"] == [conflict["message"]]
+
+        # Codex list is unaffected when mcp_only=False.
+        codex_list = service.agent_list("codex")
+        assert [a["agent_id"] for a in codex_list["agents"]] == [codex["agent_id"]]
+        assert codex_list["agents"][0]["conflict"] is None
+        assert "warnings" not in codex_list
+
+        # Even under mcp_only=True, neither backend crashes agent_list on broken JSON.
+        store.configure(Settings(mcp_only=True))
+        for backend, aid in (("agy", agy["agent_id"]), ("codex", codex["agent_id"])):
+            res = service.agent_list(backend)
+            assert [a["agent_id"] for a in res["agents"]] == [aid]
+            assert res["agents"][0]["conflict"]["code"] == "CATALOG"
+            assert res["warnings"] == [res["agents"][0]["conflict"]["message"]]

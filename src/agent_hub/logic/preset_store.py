@@ -21,6 +21,12 @@ def prompt_digest(profile: Profile) -> str:
     return hashlib.sha256(json.dumps(pair).encode()).hexdigest()
 
 
+def _baseline_json(raw) -> str:
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    perms = Permissions.model_validate(data.get("permissions", {}))
+    return json.dumps({"permissions": perms.model_dump()})
+
+
 class Store:
     def __init__(self, paths: Paths):
         self.paths = paths
@@ -37,15 +43,28 @@ class Store:
             self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.preset_baselines(
                     name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL
                 )""")
+            stale = []
+            for row in self.db.execute(f"SELECT name, profile FROM {db}.preset_baselines"):
+                trimmed = _baseline_json(row["profile"])
+                if trimmed != row["profile"]:
+                    stale.append((trimmed, row["name"]))
+            if stale:
+                with self.write():
+                    self.db.executemany(
+                        f"UPDATE {db}.preset_baselines SET profile=? WHERE name=?", stale
+                    )
         self.db.execute("""CREATE TEMP VIEW visible_presets AS
             SELECT *, 'global' AS scope FROM global_settings.presets
             UNION ALL SELECT *, 'project' AS scope FROM main.presets""")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS global_settings.settings(id INTEGER PRIMARY KEY, body TEXT NOT NULL)"
         )
-
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS global_settings.projects(key TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL)"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS global_settings.prompt_sync("
+            "name TEXT PRIMARY KEY, digest TEXT NOT NULL)"
         )
 
     def register(self, paths: Paths):
@@ -123,10 +142,19 @@ class Store:
             "SELECT name, profile, deny_write, 'global' AS scope FROM global_settings.preset_baselines "
             "UNION ALL SELECT name, profile, deny_write, 'project' AS scope FROM main.preset_baselines"
         )
-        return {
-            (row["scope"], row["name"]): self._preset({**dict(row), "id": "", "source": ""})
-            for row in rows
-        }
+        result = {}
+        for row in rows:
+            perms = Permissions.model_validate(json.loads(row["profile"]).get("permissions", {}))
+            limit = REVIEW_LIMIT if row["name"] == "reviewer" else None
+            if limit:
+                perms = narrow(perms, limit)
+            result[(row["scope"], row["name"])] = {
+                "name": row["name"],
+                "scope": row["scope"],
+                "permissions": perms.model_dump(),
+                "deny_write": bool(row["deny_write"] or limit),
+            }
+        return result
 
     def save(self, profile: Profile, pid=None, *, imported=False, deny=False, shared=False):
         old = self.preset(pid) if pid else None
@@ -141,10 +169,9 @@ class Store:
         db = "global_settings" if shared else "main"
         with nullcontext() if self.db.in_transaction else self.write():
             if old and old["name"] != profile.name:
-                old_profile = Profile.model_validate({k: old[k] for k in Profile.model_fields})
                 self.db.execute(
                     f"INSERT OR REPLACE INTO {db}.preset_baselines VALUES(?,?,?)",
-                    (old["name"], old_profile.model_dump_json(), int(old["deny_write"])),
+                    (old["name"], _baseline_json(old), int(old["deny_write"])),
                 )
             try:
                 self.db.execute(
@@ -202,11 +229,7 @@ class Store:
         """Local operator only. Synchronize text atomically, preserving raw policy and IDs."""
         roles = installed_roles()
         changes, conflicts = [], []
-        with self.write():
-            self.db.execute(
-                "CREATE TABLE IF NOT EXISTS global_settings.prompt_sync("
-                "name TEXT PRIMARY KEY, digest TEXT NOT NULL)"
-            )
+        with nullcontext() if self.db.in_transaction else self.write():
             previous = dict(self.db.execute("SELECT name, digest FROM global_settings.prompt_sync"))
             for name, (source, deny) in roles.items():
                 row = self.db.execute(
@@ -262,7 +285,7 @@ class Store:
                 raise HubError("PRESET_NOT_FOUND", "找不到本项目预设")
             self.db.execute(
                 f"INSERT OR REPLACE INTO {db}.preset_baselines VALUES(?,?,?)",
-                (row["name"], row["profile"], row["deny_write"]),
+                (row["name"], _baseline_json(row["profile"]), row["deny_write"]),
             )
             self.db.execute(f"DELETE FROM {db}.presets WHERE id=?", (pid,))
         return {"deleted": pid}

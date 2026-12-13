@@ -216,7 +216,7 @@ def console(paths):
 
 
 @pytest.fixture
-async def page():
+async def page(request):
     import shutil
 
     from playwright.async_api import async_playwright
@@ -229,6 +229,16 @@ async def page():
         page.set_default_timeout(12000)
         errors = []
         page.on("pageerror", lambda e: errors.append(e.name))
+        if not request.node.get_closest_marker("real_usage"):
+            # Quota probes start the real CLIs, take seconds and are still open at teardown,
+            # so each test would wait out the console's 2 s graceful shutdown. Tests that
+            # need quotas mark real_usage or route the request themselves.
+            await page.route(
+                "**/api/hub/usage",
+                lambda route: route.fulfill(
+                    json={"status": "error", "error": {"message": "offline"}}
+                ),
+            )
         try:
             yield page
         finally:

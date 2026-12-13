@@ -20,7 +20,10 @@ agent-hub = "agent_hub.__main__:main"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-markers = ["live: sends requests to authenticated models"]
+markers = [
+    "live: sends requests to authenticated models",
+    "real_usage: the page reaches the real CLI quota probes",
+]
 
 [tool.ruff]
 line-length = 100

@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from conftest import ask, bridge
 from playwright.async_api import expect
 
@@ -241,6 +242,7 @@ async def test_rollback_in_console(page, paths, console):
     await expect(running).to_have_count(0, timeout=30000)
 
 
+@pytest.mark.real_usage
 async def test_usage_refresh(page, console):
     await page.clock.install()
     urls = []

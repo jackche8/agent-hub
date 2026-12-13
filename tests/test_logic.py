@@ -1576,23 +1576,43 @@ def _codex_msg_events(item_id: str, chunks: list[str], *, phase: str | None = No
     return evs
 
 
+class _FakeQueueCli:
+    def __init__(self, items):
+        import asyncio
+
+        self.q = asyncio.Queue()
+        for ev in items:
+            self.q.put_nowait(ev)
+
+    async def event(self):
+        return await self.q.get()
+
+
 def _legacy_codex_answer(events: list[dict]) -> str:
-    """Reference implementation of the pre-streaming Turn.answer() projection."""
+    """Reference implementation of pre-streaming Turn.answer(), including turn/completed.items backfill."""
     final, last_message, deltas = None, "", {}
+
+    def apply_item(item: dict) -> None:
+        nonlocal final, last_message
+        if item.get("type") != "agentMessage":
+            return
+        if item.get("id"):
+            deltas.pop(item["id"], None)
+        if item.get("phase") == "commentary" or not isinstance(item.get("text"), str):
+            return
+        last_message = item["text"]
+        if item.get("phase") == "final_answer":
+            final = last_message
+
     for ev in events:
         method, params = ev["method"], ev["params"]
         if method == "item/agentMessage/delta":
             deltas.setdefault(params["itemId"], []).append(params["delta"])
         elif method == "item/completed":
-            item = params["item"]
-            if item.get("type") == "agentMessage":
-                if item.get("id"):
-                    deltas.pop(item["id"], None)
-                if item.get("phase") == "commentary" or not isinstance(item.get("text"), str):
-                    continue
-                last_message = item["text"]
-                if item.get("phase") == "final_answer":
-                    final = last_message
+            apply_item(params["item"])
+        elif method == "turn/completed" and final is None:
+            for item in (params.get("turn") or {}).get("items", []):
+                apply_item(item)
     if final is not None:
         return final
     if last_message:
@@ -1662,13 +1682,52 @@ def _legacy_codex_answer(events: list[dict]) -> str:
             "final",
             [],
         ),
+        # 6. R2: displayed unknown-phase candidate later reclassified as commentary stays in trace.
+        (
+            [
+                *_codex_msg_events("a1", ["A"], complete=False),
+                *_codex_msg_events("f1", ["F"], phase="final_answer"),
+                _codex_ev(
+                    "item/completed",
+                    item={"type": "agentMessage", "id": "a1", "text": "A", "phase": "commentary"},
+                ),
+            ],
+            ["A", "F"],
+            "F",
+            [("message", "A")],
+        ),
+        # 7. R2: displaced candidate whose item/completed arrives later updates its trace text to latest.
+        (
+            [
+                *_codex_msg_events("a1", ["A"], complete=False),
+                *_codex_msg_events("f1", ["F"], phase="final_answer"),
+                _codex_ev(
+                    "item/completed",
+                    item={"type": "agentMessage", "id": "a1", "text": "AB"},
+                ),
+            ],
+            ["A", "F", "F"],
+            "F",
+            [("message", "AB")],
+        ),
+        # 8. R1: normal completion item/completed text is authoritative even if shorter than streamed deltas.
+        (
+            [
+                *_codex_msg_events("m1", ["hello", " world"], complete=False),
+                _codex_ev(
+                    "item/completed",
+                    item={"type": "agentMessage", "id": "m1", "text": "hello"},
+                ),
+            ],
+            ["hello", "hello world", "hello"],
+            "hello",
+            [],
+        ),
     ],
 )
 async def test_codex_unified_projection_and_message_trace(
     events, expected_answers, expected_final, expected_trace_kinds_outputs
 ):
-    import asyncio
-
     from agent_hub.logic.backends.codex import Turn
 
     full = [
@@ -1679,18 +1738,9 @@ async def test_codex_unified_projection_and_message_trace(
         },
     ]
 
-    class FakeCli:
-        def __init__(self, items):
-            self.q = asyncio.Queue()
-            for ev in items:
-                self.q.put_nowait(ev)
-
-        async def event(self):
-            return await self.q.get()
-
     snaps = []
     turn = Turn("thr-1", "turn-1")
-    status = await turn.consume(FakeCli(full), lambda ans, tr: snaps.append((ans, tr)))
+    status = await turn.consume(_FakeQueueCli(full), lambda ans, tr: snaps.append((ans, tr)))
     assert status == "completed"
     assert [ans for ans, _ in snaps] == expected_answers
     assert turn.answer() == expected_final == _legacy_codex_answer(full)
@@ -1707,8 +1757,49 @@ async def test_codex_unified_projection_and_message_trace(
             }
 
 
+async def test_codex_empty_non_final_exception_and_late_commentary():
+    from agent_hub.logic.backends.codex import Turn
+
+    # Intentional deviation from legacy Turn.answer() per decision #20 addendum:
+    # an empty non-final completed message must NOT erase a previously displayed candidate.
+    for empty_phase in (None, "partial_answer"):
+        item = {"type": "agentMessage", "id": "empty-2", "text": ""}
+        if empty_phase is not None:
+            item["phase"] = empty_phase
+        events = [
+            *_codex_msg_events("m1", ["before"]),
+            _codex_ev("item/completed", item=item),
+            {
+                "method": "turn/completed",
+                "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "status": "completed"}},
+            },
+        ]
+        assert _legacy_codex_answer(events) == ""  # Legacy projection returned empty string.
+        turn = Turn("thr-1", "turn-1")
+        assert await turn.consume(_FakeQueueCli(events)) == "completed"
+        assert turn.answer() == "before" and turn.trace == []
+
+    # A candidate displayed with unknown phase that is later marked commentary (without a replacement)
+    # still moves its displayed text into trace instead of vanishing; never-displayed commentary stays out.
+    late_commentary = [
+        *_codex_msg_events("c0", ["never shown"], phase="commentary"),
+        *_codex_msg_events("m1", ["shown"], complete=False),
+        _codex_ev(
+            "item/completed",
+            item={"type": "agentMessage", "id": "m1", "text": "shown full", "phase": "commentary"},
+        ),
+        {
+            "method": "turn/completed",
+            "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "status": "completed"}},
+        },
+    ]
+    turn = Turn("thr-1", "turn-1")
+    assert await turn.consume(_FakeQueueCli(late_commentary)) == "completed"
+    assert turn.answer() == "" == _legacy_codex_answer(late_commentary)
+    assert [(t["kind"], t["output"]) for t in turn.trace] == [("message", "shown full")]
+
+
 async def test_codex_tools_cap_and_rpc_item_started(paths):
-    import asyncio
     import sys
 
     from agent_hub.logic.backends.codex import Turn
@@ -1754,19 +1845,11 @@ async def test_codex_tools_cap_and_rpc_item_started(paths):
         },
     ]
 
-    class FakeCli:
-        def __init__(self, items):
-            self.q = asyncio.Queue()
-            for ev in items:
-                self.q.put_nowait(ev)
-
-        async def event(self):
-            return await self.q.get()
-
     snaps = []
     turn = Turn("thr-1", "turn-1")
     assert (
-        await turn.consume(FakeCli(events), lambda ans, tr: snaps.append((ans, tr))) == "completed"
+        await turn.consume(_FakeQueueCli(events), lambda ans, tr: snaps.append((ans, tr)))
+        == "completed"
     )
     assert snaps[0][1][0]["status"] == "running" and len(snaps[0][1][0]["arguments"]) == 4096
     assert snaps[1][1][0]["status"] == "completed" and len(snaps[1][1][0]["output"]) == 4096
@@ -1858,41 +1941,66 @@ async def test_codex_native_interrupt_and_console_cancel(paths, monkeypatch):
         service = Service(store)
         aid = (await service.agent_create("codex", name="Interrupt"))["agent_id"]
 
-        # 1. Native interrupted after partial_answer("draft") completed + final_answer delta("real") without item/completed.
-        native_events = [
-            *_codex_msg_events("p1", ["draft"], phase="partial_answer"),
-            *_codex_msg_events("f1", ["re", "al"], phase="final_answer", complete=False),
-            {
-                "method": "turn/completed",
-                "params": {
-                    "threadId": "thr-1",
-                    "turn": {"id": "turn-1", "status": "interrupted", "items": []},
+        # 1. R1 + B2: Native interrupted after partial_answer("draft") completed + final_answer delta("real")
+        # must keep "real" (or longer snapshot) across items=[], shorter text="re", empty text="", and longer text="real+".
+        for idx, (turn_items, expected_ans) in enumerate(
+            [
+                ([], "real"),
+                (
+                    [{"type": "agentMessage", "id": "f1", "phase": "final_answer", "text": "re"}],
+                    "real",
+                ),
+                (
+                    [{"type": "agentMessage", "id": "f1", "phase": "final_answer", "text": ""}],
+                    "real",
+                ),
+                (
+                    [
+                        {
+                            "type": "agentMessage",
+                            "id": "f1",
+                            "phase": "final_answer",
+                            "text": "real+",
+                        }
+                    ],
+                    "real+",
+                ),
+            ]
+        ):
+            native_events = [
+                *_codex_msg_events("p1", ["draft"], phase="partial_answer"),
+                *_codex_msg_events("f1", ["re", "al"], phase="final_answer", complete=False),
+                {
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thr-1",
+                        "turn": {"id": "turn-1", "status": "interrupted", "items": turn_items},
+                    },
                 },
-            },
-        ]
-        cli1 = FakeCodexRpc(native_events)
+            ]
+            cli1 = FakeCodexRpc(native_events)
 
-        @asynccontextmanager
-        async def fake_connect1(self):
-            yield cli1
+            @asynccontextmanager
+            async def fake_connect1(self, _cli=cli1):
+                yield _cli
 
-        monkeypatch.setattr(Codex, "connect", fake_connect1)
-        with store.write():
-            t1 = store.reserve(aid, "p1", "send")
-        await worker.execute(store, aid, t1)
-        res1 = store.turn(aid, t1)
-        assert res1["status"] == "cancelled"
-        assert res1["answer"] == "real"
-        assert res1["trace"] == [
-            {
-                "kind": "message",
-                "tool": "message",
-                "server": "",
-                "status": "completed",
-                "arguments": "",
-                "output": "draft",
-            }
-        ]
+            monkeypatch.setattr(Codex, "connect", fake_connect1)
+            with store.write():
+                t1 = store.reserve(aid, f"p-{idx}", "send")
+            await worker.execute(store, aid, t1)
+            res1 = store.turn(aid, t1)
+            assert res1["status"] == "cancelled"
+            assert res1["answer"] == expected_ans
+            assert res1["trace"] == [
+                {
+                    "kind": "message",
+                    "tool": "message",
+                    "server": "",
+                    "status": "completed",
+                    "arguments": "",
+                    "output": "draft",
+                }
+            ]
 
         # 2. Console-initiated cancel sends turn/interrupt and preserves streamed partial text.
         cancel_events = [*_codex_msg_events("f2", ["before"], phase="final_answer", complete=False)]
@@ -1936,30 +2044,54 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
                 "mode = sys.argv[1]",
                 "gate = Path(sys.argv[2]) if len(sys.argv) > 2 else None",
                 "def emit(obj): sys.stdout.write(json.dumps(obj) + '\\n'); sys.stdout.flush()",
+                "def wait_gate():",
+                "    deadline = time.monotonic() + 10",
+                "    while not gate.exists():",
+                "        if time.monotonic() > deadline: sys.exit(2)",
+                "        time.sleep(0.005)",
                 "for line in sys.stdin:",
                 "    msg = json.loads(line)",
                 "    method = msg.get('method')",
                 "    if method == 'initialize':",
                 "        emit({'jsonrpc':'2.0','id':msg['id'],'result':{'agentCapabilities':{'sessionCapabilities':{'fork':True}}}})",
                 "    elif method in ('session/new', 'session/fork'):",
-                "        sid = 'sid-2' if method == 'session/fork' else 'sid-1'",
+                "        sid = f'sid-{mode}'",
                 "        emit({'jsonrpc':'2.0','id':msg['id'],'result':{'sessionId':sid}})",
                 "    elif method == 'session/prompt':",
                 "        sid = msg['params']['sessionId']",
                 "        upd = {'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'text':'abc'}}}}",
+                "        late = {'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'text':'LATE'}}}}",
+                "        bad_upd = {'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':'not-a-dict'}}",
                 "        resp = {'jsonrpc':'2.0','id':msg['id'],'result':{'stopReason':'end_turn'}}",
+                "        rpc_err = {'jsonrpc':'2.0','id':msg['id'],'error':{'code':-32000,'message':'boom'}}",
                 "        if mode == 'after_together':",
                 "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(resp) + '\\n{not-json\\n'); sys.stdout.flush()",
                 "        elif mode == 'after_split':",
                 "            emit(upd)",
-                "            while not gate.exists(): time.sleep(0.005)",
+                "            wait_gate()",
                 "            sys.stdout.write(json.dumps(resp) + '\\n{not-json\\n'); sys.stdout.flush()",
                 "        elif mode == 'before_together':",
                 "            sys.stdout.write(json.dumps(upd) + '\\n{not-json\\n'); sys.stdout.flush()",
                 "        elif mode == 'before_split':",
                 "            emit(upd)",
-                "            while not gate.exists(): time.sleep(0.005)",
+                "            wait_gate()",
                 "            sys.stdout.write('{not-json\\n'); sys.stdout.flush()",
+                "        elif mode == 'rpc_err_plain':",
+                "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(rpc_err) + '\\n'); sys.stdout.flush()",
+                "        elif mode == 'rpc_err_then_late':",
+                "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(rpc_err) + '\\n' + json.dumps(late) + '\\n'); sys.stdout.flush()",
+                "        elif mode == 'rpc_err_then_late_split':",
+                "            emit(upd)",
+                "            wait_gate()",
+                "            sys.stdout.write(json.dumps(rpc_err) + '\\n' + json.dumps(late) + '\\n'); sys.stdout.flush()",
+                "        elif mode == 'rpc_err_then_bad_upd':",
+                "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(rpc_err) + '\\n' + json.dumps(bad_upd) + '\\n'); sys.stdout.flush()",
+                "        elif mode == 'consumer_err_then_ok_and_late':",
+                "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(bad_upd) + '\\n' + json.dumps(late) + '\\n' + json.dumps(resp) + '\\n' + json.dumps(late) + '\\n'); sys.stdout.flush()",
+                "        elif mode == 'consumer_err_then_ok_and_late_split':",
+                "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(bad_upd) + '\\n'); sys.stdout.flush()",
+                "            wait_gate()",
+                "            sys.stdout.write(json.dumps(resp) + '\\n' + json.dumps(late) + '\\n'); sys.stdout.flush()",
                 "        break",
             ]
         )
@@ -1991,10 +2123,19 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
         assert res.status == "completed" and res.answer == "abc"
         assert seen.is_set()
 
-    # 2. Fault BEFORE session/prompt response: both timings fail with PROTOCOL_ERROR and preserve 'abc'.
+    # 2. Fault BEFORE response & R3 RPC error response boundaries (never cross boundary or mutate error code).
     with closing(Sessions(paths)) as store:
         aid = (await Service(store).agent_create("agy", name="B3Err"))["agent_id"]
-        for mode in ("before_together", "before_split"):
+        for mode, expected_code in (
+            ("before_together", "PROTOCOL_ERROR"),
+            ("before_split", "PROTOCOL_ERROR"),
+            ("rpc_err_plain", "CLI_RPC_ERROR"),
+            ("rpc_err_then_late", "CLI_RPC_ERROR"),
+            ("rpc_err_then_late_split", "CLI_RPC_ERROR"),
+            ("rpc_err_then_bad_upd", "CLI_RPC_ERROR"),
+            ("consumer_err_then_ok_and_late", "PROTOCOL_ERROR"),
+            ("consumer_err_then_ok_and_late_split", "PROTOCOL_ERROR"),
+        ):
             gate = paths.project / f"gate-{mode}"
 
             @asynccontextmanager
@@ -2012,21 +2153,27 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
                 if answer == "abc":
                     g.write_text("go")
 
-            with monkeypatch.context() as mp:
-                mp.setattr(store, "progress", unlock_on_write)
-                with store.write():
-                    tid = store.reserve(aid, "hi", "send")
-                await worker.execute(store, aid, tid)
+            try:
+                with monkeypatch.context() as mp:
+                    mp.setattr(store, "progress", unlock_on_write)
+                    with store.write():
+                        tid = store.reserve(aid, "hi", "send")
+                    await worker.execute(store, aid, tid)
+            finally:
+                gate.write_text("go")
             turn = store.turn(aid, tid)
             assert turn["status"] == "error"
-            assert turn["error"]["code"] == "PROTOCOL_ERROR"
+            assert turn["error"]["code"] == expected_code
             assert turn["answer"] == "abc"
 
     # 3. Concurrent tool streaming, truncation, 128 cap, pre-boundary error propagation, and cancel.
     class FakeAgyRpc:
+        drain_updates = Rpc.drain_updates
+
         def __init__(self, release: asyncio.Event, *, pre_boundary_err: HubError | None = None):
             self.hello = {"agentCapabilities": {"sessionCapabilities": {"fork": True}}}
             self.q: asyncio.Queue = asyncio.Queue()
+            self._events = self.q
             self.release = release
             self.pre_err = pre_boundary_err
             self.prompt_started = asyncio.Event()
@@ -2042,14 +2189,6 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
             if isinstance(ev, HubError):
                 raise ev
             return ev
-
-        def drain_updates(self):
-            while not self.q.empty():
-                ev = self.q.get_nowait()
-                if isinstance(ev, HubError):
-                    raise ev
-                if isinstance(ev, dict) and "params" in ev:
-                    yield ev["params"]
 
         async def request(self, method: str, params: dict, timeout: float = 30, *, marker=None):
             if method == "session/new":
@@ -2130,6 +2269,42 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     with pytest.raises(HubError) as exc_info:
         await agy.run(plan, None, "hi", lambda s, t: None)
     assert exc_info.value.code == "PROTOCOL_ERROR"
+
+    # R3 drain path: when session/prompt raises CLI_RPC_ERROR before consumer reaches boundary,
+    # exception cleanup drains up to boundary ONLY and never reads updates or bad records after it.
+    class ImmediateErrAgyRpc(FakeAgyRpc):
+        async def request(self, method: str, params: dict, timeout: float = 30, *, marker=None):
+            if method == "session/new":
+                return {"sessionId": "sid-1"}
+            if method == "session/prompt":
+                self.push(
+                    "sid-1", {"sessionUpdate": "agent_message_chunk", "content": {"text": "abc"}}
+                )
+                if marker is not None:
+                    self.q.put_nowait(marker)
+                self.push(
+                    "sid-1", {"sessionUpdate": "agent_message_chunk", "content": {"text": "LATE"}}
+                )
+                self.q.put_nowait(
+                    {"method": "session/update", "params": {"sessionId": "sid-1", "update": "bad"}}
+                )
+                raise HubError("CLI_RPC_ERROR", "boom")
+            return {}
+
+    imm_cli = ImmediateErrAgyRpc(asyncio.Event())
+
+    @asynccontextmanager
+    async def connect_imm_err(self, _plan):
+        yield imm_cli
+
+    monkeypatch.setattr(Agy, "connect", connect_imm_err)
+    imm_snaps = []
+    with pytest.raises(HubError) as imm_exc:
+        await agy.run(
+            plan, None, "hi", lambda s, t: None, progress=lambda a, t: imm_snaps.append(a)
+        )
+    assert imm_exc.value.code == "CLI_RPC_ERROR"
+    assert imm_snaps == ["abc"]
 
     # 128 tool cap in project_events keeps existing toolCallId updatable.
     many = [
@@ -2228,6 +2403,26 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
         done_lock = store.turn(aid, lock_tid)
         assert done_lock["status"] == "cancelled" and done_lock["answer"] == "AB"
         store.db.execute("PRAGMA busy_timeout=5000")
+
+        # 1b. Non-lock sqlite3.Error stops progress retries immediately without blocking store.finish().
+        with store.write():
+            ro_tid = store.reserve(aid, "readonly", "send")
+        ro_attempts = 0
+
+        def fail_readonly(turn_id, *, answer, trace):
+            nonlocal ro_attempts
+            ro_attempts += 1
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(store, "progress", fail_readonly)
+            ro_rep = worker._ProgressReporter(store, ro_tid, interval=0.02)
+            ro_rep("X", [])
+            ro_rep("XY", [])
+            ro_rep.close(flush=True)
+            assert ro_attempts == 1
+        store.finish(ro_tid, "error", error={"code": "TURN_FAILED", "message": "x"})
+        assert store.turn(aid, ro_tid)["status"] == "error"
 
         # 2. Deferred serialization: 128-entry trace burst of 200 updates inside window serializes only on flush.
         with store.write():

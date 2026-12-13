@@ -278,19 +278,27 @@ class Agy(Backend):
             if not compact:
                 boundary = object()
                 projection = _Projection()
+                reached_boundary = False
 
-                def ingest(params: Object) -> None:
+                def ingest(params: object) -> None:
+                    if not isinstance(params, dict):
+                        raise HubError("PROTOCOL_ERROR", "AGY 返回格式异常的会话通知")
                     if params.get("sessionId") == sid and "update" in params:
-                        if projection.apply(params["update"]) and progress is not None:
+                        update = params["update"]
+                        if not isinstance(update, dict):
+                            raise HubError("PROTOCOL_ERROR", "AGY 返回格式异常的会话更新")
+                        if projection.apply(update) and progress is not None:
                             progress(projection.answer(), projection.trace())
 
                 async def pump() -> None:
+                    nonlocal reached_boundary
                     while True:
                         event = await cli.event()
                         if event is boundary:
+                            reached_boundary = True
                             return
                         if isinstance(event, dict) and event.get("method") == "session/update":
-                            ingest(event.get("params") or {})
+                            ingest(event.get("params"))
 
                 consumer = asyncio.create_task(pump())
                 try:
@@ -307,19 +315,22 @@ class Agy(Backend):
                     consumer.cancel()
                     with suppress(asyncio.CancelledError):
                         await consumer
-                    for params in cli.drain_updates():
-                        ingest(params)
+                    if not reached_boundary:
+                        for params in cli.drain_updates(stop_at=boundary):
+                            ingest(params)
                     raise
                 except BaseException:
+                    consumer_failed = False
                     if not consumer.done():
                         consumer.cancel()
                         with suppress(asyncio.CancelledError):
                             await consumer
                     elif not consumer.cancelled():
-                        consumer.exception()
-                    with suppress(HubError):
-                        for params in cli.drain_updates():
-                            ingest(params)
+                        consumer_failed = consumer.exception() is not None
+                    if not reached_boundary and not consumer_failed:
+                        with suppress(HubError):
+                            for params in cli.drain_updates(stop_at=boundary):
+                                ingest(params)
                     raise
                 return projection.result(reply.get("stopReason", "end_turn"))
         await self.command("conversations", "compact", "--yes", sid)

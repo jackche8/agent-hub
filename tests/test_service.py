@@ -237,7 +237,9 @@ async def test_live_stream_cross_process_and_security_headers(paths, tmp_path, m
                 "        emit({'method': 'item/started', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'item': {'type': 'mcpToolCall', 'id': 't1', 'server': 'myai_tools', 'tool': 'fs_read', 'status': 'inProgress', 'arguments': {'path': 'README.md'}}}})",
                 "        emit({'method': 'item/started', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'item': {'type': 'agentMessage', 'id': 'p1', 'text': '', 'phase': 'partial_answer'}}})",
                 "        emit({'method': 'item/agentMessage/delta', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'itemId': 'p1', 'delta': '跨进程流式'}})",
+                "        deadline = time.monotonic() + 10",
                 "        while not release.exists():",
+                "            if time.monotonic() > deadline: sys.exit(2)",
                 "            time.sleep(0.02)",
                 "        emit({'method': 'item/completed', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'item': {'type': 'agentMessage', 'id': 'p1', 'text': '跨进程流式', 'phase': 'partial_answer'}}})",
                 "        emit({'method': 'item/completed', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'item': {'type': 'mcpToolCall', 'id': 't1', 'server': 'myai_tools', 'tool': 'fs_read', 'status': 'completed', 'arguments': {'path': 'README.md'}, 'result': {'ok': True}}}})",
@@ -285,46 +287,52 @@ async def test_live_stream_cross_process_and_security_headers(paths, tmp_path, m
             tid = sent["turn_id"]
             assert sent["status"] == "running"
 
-            # Poll service HTTP until the separate OS worker writes live progress into SQLite.
-            msg = None
-            async with asyncio.timeout(10):
-                while True:
-                    cur = (
-                        await http.post(
-                            "/api/agent/messages",
-                            json={"backend": "codex", "params": {"agent_id": aid, "turn_id": tid}},
-                        )
-                    ).json()["items"][0]
-                    if cur["answer"] == "跨进程流式" and cur["trace"]:
-                        msg = cur
-                        break
-                    await asyncio.sleep(0.02)
+            try:
+                # Poll service HTTP until the separate OS worker writes live progress into SQLite.
+                msg = None
+                async with asyncio.timeout(10):
+                    while True:
+                        cur = (
+                            await http.post(
+                                "/api/agent/messages",
+                                json={
+                                    "backend": "codex",
+                                    "params": {"agent_id": aid, "turn_id": tid},
+                                },
+                            )
+                        ).json()["items"][0]
+                        if cur["answer"] == "跨进程流式" and cur["trace"]:
+                            msg = cur
+                            break
+                        await asyncio.sleep(0.02)
 
-            assert msg["status"] == "running"
-            assert msg["trace"][0]["tool"] == "fs_read" and msg["trace"][0]["status"] == "running"
-            listed = (await http.post("/api/agent/list", json={"backend": "codex"})).json()[
-                "agents"
-            ][0]
-            got = (
-                await http.post(
-                    "/api/agent/get", json={"backend": "codex", "params": {"agent_id": aid}}
+                assert msg["status"] == "running"
+                assert (
+                    msg["trace"][0]["tool"] == "fs_read" and msg["trace"][0]["status"] == "running"
                 )
-            ).json()
-            assert listed["status"] == "running" and got["status"] == "running"
-            assert listed["active_started_at"] == msg["created_at"] == got["active_started_at"]
-            assert listed["last_finished_at"] is None and got["last_finished_at"] is None
+                listed = (await http.post("/api/agent/list", json={"backend": "codex"})).json()[
+                    "agents"
+                ][0]
+                got = (
+                    await http.post(
+                        "/api/agent/get", json={"backend": "codex", "params": {"agent_id": aid}}
+                    )
+                ).json()
+                assert listed["status"] == "running" and got["status"] == "running"
+                assert listed["active_started_at"] == msg["created_at"] == got["active_started_at"]
+                assert listed["last_finished_at"] is None and got["last_finished_at"] is None
 
-            # MCP agent.wait contract unchanged: still returns running status before completion.
-            waiting = await service.agent_wait("codex", aid, tid, timeout_sec=0.05)
-            assert waiting == {
-                "agent_id": aid,
-                "turn_id": tid,
-                "status": "running",
-                "source": "console",
-            }
+                # MCP agent.wait contract unchanged: still returns running status before completion.
+                waiting = await service.agent_wait("codex", aid, tid, timeout_sec=0.05)
+                assert waiting == {
+                    "agent_id": aid,
+                    "turn_id": tid,
+                    "status": "running",
+                    "source": "console",
+                }
+            finally:
+                release_file.write_text("go")
 
-            # Release child codex process to replace partial_answer with final_answer and finish.
-            release_file.write_text("go")
             final = await service.agent_wait("codex", aid, tid, timeout_sec=10)
             assert final["status"] == "completed" and final["answer"] == "最终结论"
             assert [(t["kind"], t["status"]) for t in final["trace"]] == [

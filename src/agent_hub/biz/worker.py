@@ -19,6 +19,13 @@ PROGRESS_INTERVAL = 0.3
 TURN_TIMEOUT = 1800
 
 
+def _is_lock_error(exc: sqlite3.Error) -> bool:
+    if isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+    return False
+
+
 class _ProgressReporter:
     """Throttle live progress writes, deferring serialization until flush and retrying on DB errors."""
 
@@ -72,9 +79,14 @@ class _ProgressReporter:
             return True
         try:
             self._store.progress(self._key, answer=answer, trace=trace)
-        except sqlite3.Error:
-            if schedule_retry and not self._closed and self._timer is None:
-                self._timer = self._loop.call_later(self._interval, self._on_timer)
+        except sqlite3.Error as exc:
+            if _is_lock_error(exc):
+                if schedule_retry and not self._closed and self._timer is None:
+                    self._timer = self._loop.call_later(self._interval, self._on_timer)
+            else:
+                # Non-transient DB error: stop retrying progress writes without blocking store.finish().
+                self._closed = True
+                self._pending = None
             return False
         self._pending = None
         self._last_write = ts

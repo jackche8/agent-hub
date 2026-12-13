@@ -50,6 +50,7 @@ class _Message:
     text: str
     seq: int
     completed: bool = False
+    was_candidate: bool = False
 
 
 @dataclass
@@ -57,18 +58,16 @@ class Turn:
     thread_id: str
     turn_id: str | None = None
     usage: Object | None = None
-    trace: list[Object] = field(default_factory=list)
     error: str = ""
     _seq: int = 0
-    _trace_seqs: list[int] = field(default_factory=list)
-    _trace_index: dict[str, int] = field(default_factory=dict)
+    _tools: list[tuple[int, Object]] = field(default_factory=list)
+    _tool_index: dict[str, int] = field(default_factory=dict)
     _trace_cache: list[Object] = field(default_factory=list)
     _trace_dirty: bool = False
     _phases: dict[str, str | None] = field(default_factory=dict)
     _msg_seqs: dict[str, int] = field(default_factory=dict)
     _messages: dict[str, _Message] = field(default_factory=dict)
     _completed_ids: set[str] = field(default_factory=set)
-    _archived: set[str] = field(default_factory=set)
     _candidate: _Message | None = None
 
     def _next_seq(self) -> int:
@@ -80,54 +79,64 @@ class Turn:
             self._msg_seqs[key] = self._next_seq()
         return self._msg_seqs[key]
 
-    def _trace_snapshot(self) -> list[Object]:
+    @property
+    def trace(self) -> list[Object]:
+        """Derive process trace deterministically from tools + previously displayed non-current candidates.
+
+        Entries are merged in first-occurrence order (seq) and share a deterministic 128-entry cap
+        (keeping the earliest 128 items). Each displaced candidate appears at most once with its latest text;
+        candidates that were already displayed remain even if later reclassified as commentary, while
+        never-displayed commentary never enters trace.
+        """
         if self._trace_dirty:
-            self._trace_cache = [dict(entry) for entry in self.trace]
+            merged: list[tuple[int, Object]] = [(seq, dict(entry)) for seq, entry in self._tools]
+            for msg in self._messages.values():
+                if msg.was_candidate and msg is not self._candidate and msg.text:
+                    merged.append(
+                        (
+                            msg.seq,
+                            {
+                                "kind": "message",
+                                "tool": "message",
+                                "server": "",
+                                "status": "completed",
+                                "arguments": "",
+                                "output": describe(msg.text),
+                            },
+                        )
+                    )
+            merged.sort(key=lambda pair: pair[0])
+            self._trace_cache = [entry for _, entry in merged[:128]]
             self._trace_dirty = False
         return self._trace_cache
 
-    def _archive(self, msg: _Message) -> bool:
-        if msg.phase == "commentary" or not msg.text or msg.key in self._archived:
-            return False
-        self._archived.add(msg.key)
-        if len(self.trace) >= 128:
-            return False
-        entry: Object = {
-            "kind": "message",
-            "tool": "message",
-            "server": "",
-            "status": "completed",
-            "arguments": "",
-            "output": describe(msg.text),
-        }
-        pos = len(self.trace)
-        while pos > 0 and self._trace_seqs[pos - 1] > msg.seq:
-            pos -= 1
-        self.trace.insert(pos, entry)
-        self._trace_seqs.insert(pos, msg.seq)
-        for tid, idx in self._trace_index.items():
-            if idx >= pos:
-                self._trace_index[tid] = idx + 1
-        self._trace_dirty = True
-        return True
+    def _mark_candidate(self, msg: _Message | None) -> None:
+        if msg is not None and msg.text:
+            msg.was_candidate = True
 
     def _select(self, msg: _Message, *, allow_empty: bool = False) -> bool:
         if self._candidate is None:
             if not msg.text and not allow_empty:
                 return False
             self._candidate = msg
+            self._mark_candidate(msg)
             return True
         if self._candidate.key == msg.key:
+            self._mark_candidate(msg)
             return True
         if self._candidate.phase == "final_answer" and msg.phase != "final_answer":
             return False
         if not msg.text and not allow_empty:
             return False
-        self._archive(self._candidate)
+        prev = self._candidate
         self._candidate = msg
+        self._mark_candidate(msg)
+        if prev.was_candidate and prev.text:
+            self._trace_dirty = True
         return True
 
     def _recompute_candidate(self) -> None:
+        prev = self._candidate
         final_msg = None
         fallback = None
         for msg in self._messages.values():
@@ -138,6 +147,9 @@ class Turn:
             elif msg.completed or msg.text:
                 fallback = msg
         self._candidate = final_msg or fallback
+        self._mark_candidate(self._candidate)
+        if prev is not self._candidate:
+            self._trace_dirty = True
 
     def started(self, item: Object) -> bool:
         kind = item.get("type")
@@ -148,17 +160,17 @@ class Turn:
                 self._msg_seq(item_id)
             return False
         if kind in _TOOL_KINDS:
-            if item_id and item_id in self._trace_index:
-                idx = self._trace_index[item_id]
-                self.trace[idx] = _tool_entry(item, started=True, previous=self.trace[idx])
+            if item_id and item_id in self._tool_index:
+                idx = self._tool_index[item_id]
+                seq, prev = self._tools[idx]
+                self._tools[idx] = (seq, _tool_entry(item, started=True, previous=prev))
                 self._trace_dirty = True
                 return True
-            if len(self.trace) < 128:
+            if len(self._tools) < 128:
                 entry = _tool_entry(item, started=True)
                 if item_id:
-                    self._trace_index[item_id] = len(self.trace)
-                self.trace.append(entry)
-                self._trace_seqs.append(self._next_seq())
+                    self._tool_index[item_id] = len(self._tools)
+                self._tools.append((self._next_seq(), entry))
                 self._trace_dirty = True
                 return True
         return False
@@ -175,9 +187,14 @@ class Turn:
             self._messages[item_id] = msg
         else:
             msg.text += text
-        return self._select(msg)
+        if self._select(msg):
+            return True
+        if msg.was_candidate and msg is not self._candidate:
+            self._trace_dirty = True
+            return True
+        return False
 
-    def item(self, item: Object) -> bool:
+    def item(self, item: Object, *, preserve_longer: bool = False) -> bool:
         kind = item.get("type")
         item_id = item.get("id")
         if kind == "agentMessage":
@@ -188,41 +205,64 @@ class Turn:
                 else:
                     phase = self._phases.get(item_id)
                 self._completed_ids.add(item_id)
+            text = item.get("text")
             if phase == "commentary":
                 if item_id and item_id in self._messages:
-                    self._messages[item_id].phase = "commentary"
-                    if self._candidate is not None and self._candidate.key == item_id:
+                    msg = self._messages[item_id]
+                    msg.phase = "commentary"
+                    msg.completed = True
+                    changed = False
+                    if isinstance(text, str) and text:
+                        if not preserve_longer or len(text) > len(msg.text):
+                            if msg.text != text:
+                                msg.text = text
+                                changed = True
+                    if self._candidate is msg:
                         self._recompute_candidate()
                         return True
+                    if msg.was_candidate and changed:
+                        self._trace_dirty = True
+                        return True
                 return False
-            text = item.get("text")
             if not isinstance(text, str):
                 return False
             key = item_id or f"__anon_{self._next_seq()}"
             prev_ans = self.answer()
-            prev_trace_len = len(self.trace)
+            prev_candidate = self._candidate
             msg = self._messages.get(key)
+            text_changed = False
             if msg is None:
                 msg = _Message(key, phase, text, self._msg_seq(key), completed=True)
                 self._messages[key] = msg
+                text_changed = bool(text)
             else:
                 msg.phase = phase
-                msg.text = text
                 msg.completed = True
-            self._select(msg, allow_empty=(phase == "final_answer"))
-            return self.answer() != prev_ans or len(self.trace) != prev_trace_len
-        if kind in _TOOL_KINDS:
-            if item_id and item_id in self._trace_index:
-                idx = self._trace_index[item_id]
-                self.trace[idx] = _tool_entry(item, started=False, previous=self.trace[idx])
+                if not preserve_longer or len(text) > len(msg.text):
+                    if msg.text != text:
+                        msg.text = text
+                        text_changed = True
+            selected = self._select(
+                msg, allow_empty=(phase == "final_answer" and not preserve_longer)
+            )
+            if not selected and msg.was_candidate and msg is not self._candidate and text_changed:
                 self._trace_dirty = True
                 return True
-            if len(self.trace) < 128:
+            if self._candidate is not prev_candidate:
+                return True
+            return self.answer() != prev_ans
+        if kind in _TOOL_KINDS:
+            if item_id and item_id in self._tool_index:
+                idx = self._tool_index[item_id]
+                seq, prev = self._tools[idx]
+                self._tools[idx] = (seq, _tool_entry(item, started=False, previous=prev))
+                self._trace_dirty = True
+                return True
+            if len(self._tools) < 128:
                 entry = _tool_entry(item, started=False)
                 if item_id:
-                    self._trace_index[item_id] = len(self.trace)
-                self.trace.append(entry)
-                self._trace_seqs.append(self._next_seq())
+                    self._tool_index[item_id] = len(self._tools)
+                self._tools.append((self._next_seq(), entry))
                 self._trace_dirty = True
                 return True
         return False
@@ -258,6 +298,8 @@ class Turn:
             elif method == "error" and not params.get("willRetry"):
                 self.error = str((params.get("error") or {}).get("message") or "")
             elif method == "turn/completed":
+                status = turn.get("status")
+                interrupted = status == "interrupted"
                 if not (
                     self._candidate is not None
                     and self._candidate.phase == "final_answer"
@@ -268,8 +310,7 @@ class Turn:
                             iid = item.get("id")
                             if iid and iid in self._completed_ids:
                                 continue
-                            self.item(item)
-                status = turn.get("status")
+                            self.item(item, preserve_longer=interrupted)
                 if status == "interrupted":
                     return "cancelled"
                 if status == "completed":
@@ -279,7 +320,7 @@ class Turn:
                 )
                 raise HubError("TURN_FAILED", str(reason)[:1500])
             if changed and progress is not None:
-                progress(self.answer(), self._trace_snapshot())
+                progress(self.answer(), self.trace)
 
     async def interrupt(self, cli: Rpc) -> None:
         if self.turn_id:

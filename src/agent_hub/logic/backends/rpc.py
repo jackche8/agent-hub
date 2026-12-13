@@ -112,9 +112,11 @@ class Rpc:
     async def notify(self, method: str, params: Object):
         await self._send({"method": method, "params": params})
 
-    def drain_updates(self):
+    def drain_updates(self, *, stop_at: object | None = None):
         while not self._events.empty():
             event = self._events.get_nowait()
+            if stop_at is not None and event is stop_at:
+                return
             if isinstance(event, HubError):
                 raise event
             if isinstance(event, dict) and "params" in event:
@@ -154,13 +156,12 @@ class Rpc:
                 waiter = self._pending.get(msg_id)
                 if waiter is None or waiter.done():
                     continue
+                if (marker := self._markers.pop(msg_id, None)) is not None:
+                    self._events.put_nowait(marker)
                 if err := msg.get("error"):
-                    self._markers.pop(msg_id, None)
                     detail = err.get("message") if isinstance(err, dict) else str(err)
                     waiter.set_exception(HubError("CLI_RPC_ERROR", str(detail)[:1500]))
                 else:
-                    if (marker := self._markers.pop(msg_id, None)) is not None:
-                        self._events.put_nowait(marker)
                     result = msg.get("result")
                     waiter.set_result(result if isinstance(result, dict) else {})
         except (ValueError, OSError, HubError, TypeError):

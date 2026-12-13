@@ -366,7 +366,10 @@ def http_app(
                     lambda s=service, o=op, b=backend: s.call("hub", o, b, source="console"),
                 )
             elif domain == "operator" and op == "settings":
-                result = await service.operator(body.get("settings"))
+                result = await service.operator(
+                    body.get("settings"),
+                    on_configured=projects.broadcast_agent_summaries,
+                )
             elif domain == "operator" and op.startswith("preset_"):
                 result = await service.operator_preset(op, body)
             elif domain == "operator" and op == "tools" and isinstance(body.get("server"), str):

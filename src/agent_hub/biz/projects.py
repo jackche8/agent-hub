@@ -1,6 +1,7 @@
 """Console and internal multi-project routing sharing one Runner and EventBus."""
 
 import asyncio
+import logging
 import sqlite3
 from pathlib import Path
 
@@ -9,6 +10,8 @@ from ..logic.projects import directory
 from ..logic.sessions import Sessions
 from .runner import LOCK_RETRY_DELAYS, _is_lock_error
 from .service import Service
+
+logger = logging.getLogger(__name__)
 
 LAZY_OPEN_BUSY_TIMEOUT_SEC = 0.005
 STARTUP_RECOVER_BUSY_TIMEOUT_SEC = 0.015
@@ -157,6 +160,16 @@ class Projects:
 
             loaders.append((key, _load))
         return self.runner.recover_on_startup(loaders)
+
+    def broadcast_agent_summaries(self) -> int:
+        """Broadcast fresh agent.updated summaries across all loaded projects after global config changes."""
+        published = 0
+        for key, service in list(self.services.items()):
+            try:
+                published += service.publish_project_summaries()
+            except (HubError, sqlite3.Error, OSError) as exc:
+                logger.warning("Failed to broadcast agent summaries for project %s: %s", key, exc)
+        return published
 
     def close(self):
         for key, service in self.services.items():

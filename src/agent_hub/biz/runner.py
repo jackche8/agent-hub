@@ -48,7 +48,7 @@ from ..logic.workspace import (
     snapshot,
 )
 from .events import EventBus
-from .runtime import driver, plan_for, require_files
+from .runtime import driver, plan_for, require_files, summary_conflict
 
 logger = logging.getLogger(__name__)
 
@@ -410,11 +410,11 @@ def _agent_summary_payload(
     project_key: str,
     agent: Object,
     *,
+    conflict: Object | None,
     status: str | None = None,
     active_turn_id: str | None = None,
     active_started_at: str | None = None,
     last_finished_at: str | None = None,
-    conflict: Object | None = None,
     deleted: bool = False,
 ) -> Object:
     resolved_status = status if status is not None else agent.get("status", "idle")
@@ -1428,8 +1428,14 @@ class Runner:
             active_turn_id=None,
             active_started_at=None,
             last_finished_at=pending.finished_at,
-            conflict=None,
         )
+
+    def resolve_agent_conflict(self, key: SlotKey, store: Sessions, agent: Object) -> Object | None:
+        """Compute authoritative summary conflict matching agent/list + overlay_agent_sync."""
+        slot = self._slots.get(key)
+        if slot is not None and slot.dirty_finish is not None:
+            return dict(STORAGE_CONFLICT)
+        return summary_conflict(store, agent)
 
     def _emit_agent_summary(
         self,
@@ -1441,7 +1447,6 @@ class Runner:
         active_turn_id: str | None = None,
         active_started_at: str | None = None,
         last_finished_at: str | None = None,
-        conflict: Object | None = None,
     ) -> None:
         if self.events is None:
             return
@@ -1449,6 +1454,7 @@ class Runner:
             agent = store.agent(agent_id)
         except (HubError, sqlite3.Error, OSError):
             return
+        conflict = self.resolve_agent_conflict((project_key, agent_id), store, agent)
         self.events.publish(
             "agent.updated",
             _agent_summary_payload(
@@ -1512,7 +1518,6 @@ class Runner:
                     pending.agent_id,
                     status="idle",
                     last_finished_at=pending.finished_at,
-                    conflict=None,
                 )
             return
         logger.warning(
@@ -1527,9 +1532,7 @@ class Runner:
                 "storage_error", project_key=pending.project_key, agent_id=pending.agent_id
             )
         if emit_clear_summary:
-            self._emit_agent_summary(
-                store, pending.project_key, pending.agent_id, status="idle", conflict=None
-            )
+            self._emit_agent_summary(store, pending.project_key, pending.agent_id, status="idle")
 
     def _commit_finish_once(
         self,
@@ -1618,7 +1621,6 @@ class Runner:
             active_turn_id=None,
             active_started_at=None,
             last_finished_at=pending.finished_at,
-            conflict=STORAGE_CONFLICT,
         )
         if self.events is not None:
             self.events.resync(
@@ -1765,7 +1767,7 @@ class Runner:
                     status="running",
                     active_turn_id=turn_id,
                     active_started_at=job["created_at"],
-                    conflict=None,
+                    conflict=self.resolve_agent_conflict(key, store, agent),
                 ),
             )
 

@@ -4728,3 +4728,382 @@ async def test_http_messages_220_turns_pagination_outline_bytes(paths):
             assert one_resp.json()["items"][0]["trace"][0]["output"] == out_blob
     finally:
         app.state.projects.close()
+
+
+async def test_agent_updated_preserves_conflict_across_lifecycle_turns_and_dirty_finish(
+    paths, tmp_path, monkeypatch
+):
+    """Fix12 #1: Real HTTP/SSE agent.updated MUST preserve real conflict (never reset to None)."""
+    import sys
+
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+    from agent_hub.logic.tool_policy import Settings
+
+    bin_dir = tmp_path / "fix12_1_bin"
+    gate_dir = tmp_path / "fix12_1_gate"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "gate = Path(os.environ['FIX12_GATE'])\n"
+        "sid = 's-fix12'\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw)\n"
+        "    m = req.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        print(json.dumps({'id': req['id'], 'result': {'agentCapabilities': {}}}), flush=True)\n"
+        "    elif m in ('session/new', 'session/resume'):\n"
+        "        print(json.dumps({'id': req['id'], 'result': {'sessionId': sid}}), flush=True)\n"
+        "    elif m == 'session/set_model':\n"
+        "        print(json.dumps({'id': req['id'], 'result': {}}), flush=True)\n"
+        "    elif m == 'session/prompt':\n"
+        "        (gate / 'in-turn').touch()\n"
+        "        end = time.monotonic() + 8.0\n"
+        "        while not (gate / 'release').exists() and time.monotonic() < end:\n"
+        "            time.sleep(0.005)\n"
+        "        print(json.dumps({'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'done'}}}}), flush=True)\n"
+        "        print(json.dumps({'id': req['id'], 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("FIX12_GATE", str(gate_dir))
+
+    async def _approve(_msg: str) -> bool:
+        return True
+
+    bus = EventBus()
+    runner = Runner(bus)
+    store = Sessions(paths)
+    svc = Service(store, confirm=_approve, runner=runner, events=bus)
+    app = http_app(svc, write_token=False)
+
+    async def _drain_agent_updates(stream, expected: int) -> list[dict]:
+        out: list[dict] = []
+        while len(out) < expected:
+            frame = await asyncio.wait_for(anext(stream), timeout=3.0)
+            if "event: agent.updated\n" in frame:
+                data_line = [ln[6:] for ln in frame.splitlines() if ln.startswith("data: ")][0]
+                out.append(json.loads(data_line))
+        return out
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+            created = (
+                await http.post(
+                    "/api/agent/create", json={"backend": "agy", "params": {"name": "A"}}
+                )
+            ).json()
+            aid = created["agent_id"]
+            first_sid = created["active_session_id"]
+
+            # --- Part A: Turn finishes AFTER operator tightens global settings -> conflict preserved ---
+            stream = bus.stream(project_key=paths.key, agent_id=aid)
+            assert "connected" in await anext(stream)
+
+            send_resp = await http.post(
+                "/api/agent/send",
+                json={"backend": "agy", "params": {"agent_id": aid, "prompt": "hi", "wait": False}},
+            )
+            assert send_resp.status_code == 200, send_resp.text
+            tid = send_resp.json()["turn_id"]
+            end = asyncio.get_running_loop().time() + 5.0
+            while not (gate_dir / "in-turn").exists():
+                assert asyncio.get_running_loop().time() < end
+                await asyncio.sleep(0.005)
+
+            # Running event had no conflict yet.
+            ev_running = (await _drain_agent_updates(stream, 1))[0]
+            assert ev_running["status"] == "running" and ev_running["conflict"] is None
+
+            # Tighten global settings mid-turn (mcp_only=True, no myai_tools -> MYAI_REQUIRED).
+            op_resp = await http.post(
+                "/api/operator/settings",
+                json={"settings": Settings(mcp_only=True).model_dump()},
+            )
+            assert op_resp.status_code == 200, op_resp.text
+            ev_mid = (await _drain_agent_updates(stream, 1))[0]
+            assert ev_mid["status"] == "running"
+            assert ev_mid["conflict"]["code"] == "MYAI_REQUIRED"
+
+            # Release turn -> final idle agent.updated MUST STILL carry MYAI_REQUIRED (never None!).
+            (gate_dir / "release").touch()
+            ev_idle = (await _drain_agent_updates(stream, 1))[0]
+            assert ev_idle["status"] == "idle"
+            assert ev_idle["conflict"]["code"] == "MYAI_REQUIRED"
+
+            listed = (await http.post("/api/agent/list", json={"backend": "agy"})).json()["agents"]
+            assert listed[0]["conflict"] == ev_idle["conflict"]
+
+            # --- Part B: Session create/switch & close/reopen on conflicted agent preserve conflict ---
+            s2 = (
+                await http.post(
+                    "/api/session/create",
+                    json={"backend": "agy", "params": {"agent_id": aid, "title": "S2"}},
+                )
+            ).json()
+            ev_s2 = (await _drain_agent_updates(stream, 1))[0]
+            assert ev_s2["active_session_id"] == s2["session_id"]
+            assert ev_s2["conflict"]["code"] == "MYAI_REQUIRED"
+
+            assert (
+                await http.post(
+                    "/api/session/switch",
+                    json={"backend": "agy", "params": {"agent_id": aid, "session_id": first_sid}},
+                )
+            ).status_code == 200
+            ev_sw = (await _drain_agent_updates(stream, 1))[0]
+            assert ev_sw["active_session_id"] == first_sid
+            assert ev_sw["conflict"]["code"] == "MYAI_REQUIRED"
+
+            assert (
+                await http.post(
+                    "/api/agent/close", json={"backend": "agy", "params": {"agent_id": aid}}
+                )
+            ).status_code == 200
+            ev_cl = (await _drain_agent_updates(stream, 1))[0]
+            assert ev_cl["closed"] is True and ev_cl["conflict"]["code"] == "MYAI_REQUIRED"
+
+            assert (
+                await http.post(
+                    "/api/agent/reopen", json={"backend": "agy", "params": {"agent_id": aid}}
+                )
+            ).status_code == 200
+            ev_ro = (await _drain_agent_updates(stream, 1))[0]
+            assert ev_ro["closed"] is False and ev_ro["conflict"]["code"] == "MYAI_REQUIRED"
+
+            # --- Part C: dirty_finish flush clears STORAGE_CONFLICT back to underlying MYAI_REQUIRED ---
+            from agent_hub.biz.runner import PendingFinish
+
+            with store.write():
+                t_dirty = store.reserve(aid, "dirty", "send")
+            key = (paths.key, aid)
+            runner.slot(key).dirty_finish = PendingFinish(
+                store=store,
+                project_key=paths.key,
+                agent_id=aid,
+                session_id=first_sid,
+                turn_id=t_dirty,
+                status="completed",
+                answer="ok",
+                trace=[],
+                usage=None,
+                error=None,
+                workspace_changed=None,
+                workspace_note=None,
+                finished_at="2026-12-13T09:00:00+00:00",
+                is_lock_error=True,
+                last_error="locked",
+                next_retry_at=0.0,
+            )
+            assert await runner.flush_dirty_finish(key, force=True) is True
+            ev_flushed = (await _drain_agent_updates(stream, 1))[0]
+            assert ev_flushed["status"] == "idle"
+            assert ev_flushed["conflict"]["code"] == "MYAI_REQUIRED"
+            assert store.turn(aid, tid)["status"] == "completed"
+
+            # --- Part D: dispatch_turn running summary also carries live conflict (never None) ---
+            d_conf = await runner.dispatch_turn(key, store, aid, "after-conflict", "send")
+            ev_disp = (await _drain_agent_updates(stream, 1))[0]
+            assert ev_disp["status"] == "running"
+            assert ev_disp["conflict"]["code"] == "MYAI_REQUIRED"
+            ev_disp_end = (await _drain_agent_updates(stream, 1))[0]
+            assert ev_disp_end["status"] == "idle"
+            assert ev_disp_end["conflict"]["code"] == "MYAI_REQUIRED"
+            assert store.turn(aid, d_conf["turn_id"])["error"]["code"] == "MYAI_REQUIRED"
+            await stream.aclose()
+    finally:
+        (gate_dir / "release").touch()
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()
+
+
+async def test_operator_settings_broadcasts_agent_updated_across_projects(paths, tmp_path):
+    """Fix12 #2: POST /api/operator/settings broadcasts agent.updated with monotonic seq across projects."""
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.common import Paths
+    from agent_hub.logic.sessions import Sessions
+    from agent_hub.logic.tool_policy import Permissions, Settings
+
+    proj_b = tmp_path / "proj_b"
+    proj_b.mkdir()
+    paths_b = Paths(proj_b, paths.data)
+    # Put an AGY workspace MCP server in Project B so excluding it via global settings creates AGY_MCP_CONFLICT.
+    ws_b = proj_b / ".agents" / "mcp_config.json"
+    ws_b.parent.mkdir(parents=True)
+    ws_b.write_text(
+        json.dumps({"mcpServers": {"extra_srv": {"command": "echo", "args": ["ok"]}}}),
+        encoding="utf-8",
+    )
+
+    async def _approve(_msg: str) -> bool:
+        return True
+
+    bus = EventBus()
+    runner = Runner(bus)
+    store = Sessions(paths)
+    svc = Service(store, confirm=_approve, runner=runner, events=bus)
+    app = http_app(svc, write_token=False)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(proj_b)})
+            ).status_code == 200
+
+            a1 = (
+                await http.post(
+                    "/api/agent/create",
+                    json={"backend": "codex", "params": {"name": "ProjA-Codex"}},
+                    headers={"X-Agent-Project": paths.key},
+                )
+            ).json()["agent_id"]
+            b1 = (
+                await http.post(
+                    "/api/agent/create",
+                    json={"backend": "agy", "params": {"name": "ProjB-Agy"}},
+                    headers={"X-Agent-Project": paths_b.key},
+                )
+            ).json()["agent_id"]
+
+            # Open both projects' list scopes (matching console startup).
+            assert (
+                await http.post(
+                    "/api/agent/list",
+                    json={"backend": "codex"},
+                    headers={"X-Agent-Project": paths.key},
+                )
+            ).json()["agents"][0]["conflict"] is None
+            assert (
+                await http.post(
+                    "/api/agent/list",
+                    json={"backend": "agy"},
+                    headers={"X-Agent-Project": paths_b.key},
+                )
+            ).json()["agents"][0]["conflict"] is None
+
+            stream = bus.stream()
+            assert "connected" in await anext(stream)
+
+            # Read-only operator/settings query MUST NOT emit spurious events.
+            seq_read = bus.seq
+            assert (
+                await http.post(
+                    "/api/operator/settings",
+                    json={},
+                    headers={"X-Agent-Project": paths.key},
+                )
+            ).status_code == 200
+            assert bus.seq == seq_read
+
+            # Save global settings: mcp_only=True + mcp_servers=[] -> MYAI_REQUIRED in A & B.
+            seq_before = bus.seq
+            res = await http.post(
+                "/api/operator/settings",
+                json={
+                    "settings": Settings(
+                        mcp_only=True, permissions=Permissions(mcp_servers=[])
+                    ).model_dump()
+                },
+                headers={"X-Agent-Project": paths.key},
+            )
+            assert res.status_code == 200, res.text
+            assert bus.seq >= seq_before + 2
+
+            ev1 = json.loads(
+                [
+                    ln[6:]
+                    for ln in (await asyncio.wait_for(anext(stream), 1.0)).splitlines()
+                    if ln.startswith("data: ")
+                ][0]
+            )
+            ev2 = json.loads(
+                [
+                    ln[6:]
+                    for ln in (await asyncio.wait_for(anext(stream), 1.0)).splitlines()
+                    if ln.startswith("data: ")
+                ][0]
+            )
+            assert ev1["seq"] > seq_before and ev2["seq"] > ev1["seq"]
+            by_key = {(ev["project_key"], ev["agent_id"]): ev for ev in (ev1, ev2)}
+            assert by_key[(paths.key, a1)]["conflict"]["code"] == "MYAI_REQUIRED"
+            assert by_key[(paths_b.key, b1)]["conflict"]["code"] == "MYAI_REQUIRED"
+
+            # Save global settings: mcp_only=False with mcp_servers=[] -> A clears, B gets AGY_MCP_CONFLICT.
+            seq_before2 = bus.seq
+            res2 = await http.post(
+                "/api/operator/settings",
+                json={
+                    "settings": Settings(
+                        mcp_only=False, permissions=Permissions(mcp_servers=[])
+                    ).model_dump()
+                },
+                headers={"X-Agent-Project": paths.key},
+            )
+            assert res2.status_code == 200, res2.text
+            assert bus.seq >= seq_before2 + 2
+
+            ev3 = json.loads(
+                [
+                    ln[6:]
+                    for ln in (await asyncio.wait_for(anext(stream), 1.0)).splitlines()
+                    if ln.startswith("data: ")
+                ][0]
+            )
+            ev4 = json.loads(
+                [
+                    ln[6:]
+                    for ln in (await asyncio.wait_for(anext(stream), 1.0)).splitlines()
+                    if ln.startswith("data: ")
+                ][0]
+            )
+            by_key2 = {(ev["project_key"], ev["agent_id"]): ev for ev in (ev3, ev4)}
+            assert by_key2[(paths.key, a1)]["conflict"] is None
+            assert by_key2[(paths_b.key, b1)]["conflict"]["code"] == "AGY_MCP_CONFLICT"
+
+            # External file edit outside service emits no proactive SSE; next HTTP read reflects it.
+            seq_ext = bus.seq
+            ws_b.unlink()
+            assert bus.seq == seq_ext
+            list_b = (
+                await http.post(
+                    "/api/agent/list",
+                    json={"backend": "agy"},
+                    headers={"X-Agent-Project": paths_b.key},
+                )
+            ).json()
+            assert list_b["agents"][0]["conflict"] is None
+            await stream.aclose()
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()

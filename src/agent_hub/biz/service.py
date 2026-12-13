@@ -12,7 +12,7 @@ from pydantic import ConfigDict, Field, StringConstraints, TypeAdapter, Validati
 from ..logic import claude_presets
 from ..logic.common import Engine, HubError, Object
 from ..logic.desktop import confirm_desktop
-from ..logic.mcp_catalog import discover, read_catalog, workspace_conflict
+from ..logic.mcp_catalog import discover, read_catalog
 from ..logic.sessions import Sessions, TraceMode
 from ..logic.tool_policy import (
     BUILTINS,
@@ -29,7 +29,6 @@ from ..logic.tool_policy import (
     file_tools_state,
     mount_tools,
     mounted_servers,
-    myai_conflict,
     narrow,
     native_tools,
     permitted_servers,
@@ -39,7 +38,14 @@ from ..logic.tool_policy import (
 from .access import Access
 from .events import EventBus
 from .runner import Runner, _agent_summary_payload, _await_cancellable
-from .runtime import driver, plan_for, require_files, verify_file_tools
+from .runtime import (
+    driver,
+    needs_summary_catalog,
+    plan_for,
+    require_files,
+    resolve_summary_conflict,
+    verify_file_tools,
+)
 
 AgentOp = Literal[
     "list",
@@ -137,6 +143,9 @@ def validation(exc):
     return HubError("INVALID_PARAMS", detail)
 
 
+_UNSET: object = object()
+
+
 class Service:
     def __init__(
         self,
@@ -168,22 +177,70 @@ class Service:
         self,
         agent: Object,
         *,
-        conflict: Object | None = None,
+        conflict: Object | None | object = _UNSET,
         deleted: bool = False,
     ) -> None:
+        key = self._slot_key(agent["agent_id"])
+        if deleted:
+            resolved_conflict: Object | None = None
+            overlaid = agent
+        else:
+            base_conflict = (
+                self.runner.resolve_agent_conflict(key, self.store, agent)
+                if conflict is _UNSET
+                else conflict
+            )
+            overlaid = self.runner.overlay_agent_sync(key, {**agent, "conflict": base_conflict})
+            resolved_conflict = overlaid["conflict"]
         self.events.publish(
             "agent.updated",
             _agent_summary_payload(
                 self.store.paths.key,
-                agent,
-                status=agent.get("status"),
-                active_turn_id=agent.get("active_turn_id"),
-                active_started_at=agent.get("active_started_at"),
-                last_finished_at=agent.get("last_finished_at"),
-                conflict=conflict,
+                overlaid,
+                status=overlaid.get("status"),
+                active_turn_id=overlaid.get("active_turn_id"),
+                active_started_at=overlaid.get("active_started_at"),
+                last_finished_at=overlaid.get("last_finished_at"),
+                conflict=resolved_conflict,
                 deleted=deleted,
             ),
         )
+
+    def publish_project_summaries(self) -> int:
+        """Broadcast fresh agent.updated summaries for all open agents in this project."""
+        raw = self.store.agents(include_closed=False)
+        if not raw:
+            return 0
+        settings = self.store.settings()
+        by_backend: dict[Engine, list[Object]] = {"agy": [], "codex": []}
+        for agent in raw:
+            backend = agent.get("backend")
+            if backend in by_backend:
+                by_backend[backend].append(agent)
+        published = 0
+        for backend, items in by_backend.items():
+            if not items:
+                continue
+            needs_catalog = needs_summary_catalog(self.store, backend, settings)
+            catalog, workspace, catalog_error = {}, set(), None
+            if needs_catalog:
+                try:
+                    catalog, workspace = read_catalog(self.store.paths.project)
+                except HubError as exc:
+                    catalog_error = exc.payload()
+            for agent in items:
+                conflict = resolve_summary_conflict(
+                    self.store,
+                    agent,
+                    settings=settings,
+                    needs_catalog=needs_catalog,
+                    catalog=catalog,
+                    workspace=workspace,
+                    catalog_error=catalog_error,
+                )
+                self._publish_agent_updated(agent, conflict=conflict)
+                published += 1
+        return published
 
     def schema(self, domain, op):
         if domain not in OPS or op not in OPS[domain]:
@@ -239,12 +296,7 @@ class Service:
     def agent_list(self, backend: Engine, include_closed: bool = False):
         raw = [a for a in self.store.agents(include_closed) if a["backend"] == backend]
         settings = self.store.settings() if raw else None
-        needs_conflict_catalog = bool(raw) and (
-            settings.mcp_only
-            or (
-                backend == "agy" and (self.store.paths.project / ".agents/mcp_config.json").exists()
-            )
-        )
+        needs_conflict_catalog = bool(raw) and needs_summary_catalog(self.store, backend, settings)
         prepared = []
         needs_mcp_files = False
         for a in raw:
@@ -267,11 +319,16 @@ class Service:
                 if (needs_conflict_catalog or needs_mcp_files) and not catalog_error
                 else {}
             )
-            conflict = catalog_error if needs_conflict_catalog else None
-            if needs_conflict_catalog and not catalog_error:
-                conflict = myai_conflict(settings, servers)
-                if not conflict and backend == "agy" and workspace:
-                    conflict = workspace_conflict(workspace, servers, self.store.paths.project)
+            conflict = resolve_summary_conflict(
+                self.store,
+                a,
+                settings=settings,
+                needs_catalog=needs_conflict_catalog,
+                catalog=catalog,
+                workspace=workspace,
+                catalog_error=catalog_error,
+                servers=servers,
+            )
             ft = file_tools_state(backend, native, servers, self.store.probe_result)
             entry = {
                 **a,
@@ -419,10 +476,7 @@ class Service:
                 retry_message="创建期间权限配置连续变更，未创建 Agent，请重试",
             )
             created = self.store.create(profile.name, config, source=_SOURCE.get())
-        self._publish_agent_updated(
-            {**created, "model": profile.models.get(backend)},
-            conflict=plan.conflict,
-        )
+        self._publish_agent_updated({**created, "model": profile.models.get(backend)})
         return (
             {
                 **created,
@@ -772,7 +826,7 @@ class Service:
             _restrict,
             evict_process=True,
         )
-        self._publish_agent_updated(updated_agent, conflict=public["conflict"])
+        self._publish_agent_updated(updated_agent)
         return public
 
     def hub_status(self, backend: Engine):
@@ -904,7 +958,12 @@ class Service:
         )
         return report["changed"], report["conflicts"]
 
-    async def operator(self, settings: Object | None = None):
+    async def operator(
+        self,
+        settings: Object | None = None,
+        *,
+        on_configured: Callable[[], None] | None = None,
+    ):
         # Deliberately outside OPS. The operator owns the global ceiling, never the MCP caller.
         if settings is not None:
             if self.runner.draining:
@@ -914,6 +973,10 @@ class Service:
             except ValidationError as exc:
                 raise validation(exc) from exc
             await self.runner.evict_all_idle()
+            if on_configured is not None:
+                on_configured()
+            else:
+                self.publish_project_summaries()
         catalog, catalog_error = {}, None
         try:
             catalog, _ = read_catalog(self.store.paths.project)

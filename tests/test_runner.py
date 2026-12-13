@@ -1526,6 +1526,10 @@ for raw in sys.stdin:
         )
         if mode == "hang":
             continue
+        if mode == "block_stdin":
+            (root / "blocked").touch()
+            time.sleep(30)
+            continue
         if mode == "after":
             print(
                 json.dumps({"id": req["id"], "result": {"stopReason": "end_turn"}}) + "\ninvalid",
@@ -1553,12 +1557,28 @@ for raw in sys.stdin:
             continue
         if mode == "hold":
             gate("finish")
-        notice(
-            "turn/completed",
-            tid,
-            status="completed",
-            items=[{"type": "agentMessage", "id": "m1", "phase": "final_answer", "text": "A😀B"}],
-        )
+        completed_msg = {
+            "method": "turn/completed",
+            "params": {
+                "threadId": active_tid,
+                "turn": {
+                    "id": tid,
+                    "status": "completed",
+                    "items": [
+                        {
+                            "type": "agentMessage",
+                            "id": "m1",
+                            "phase": "final_answer",
+                            "text": "A😀B",
+                        }
+                    ],
+                },
+            },
+        }
+        if mode == "after":
+            print(json.dumps(completed_msg) + "\ninvalid", flush=True)
+        else:
+            emit(completed_msg)
     elif method == "turn/interrupt":
         reply({})
         notice("turn/completed", params["turnId"], status="interrupted", items=[])
@@ -2163,3 +2183,166 @@ async def test_runner_real_chain_agy_compact_empty_ack_and_nonblocking_fixes(
         (gate_after / "close-ok").touch()
         await runner2.shutdown(grace_sec=0.2)
         store2.close()
+
+
+async def test_runner_real_chain_late_cancel_during_close_and_default_3s_notify_cap(
+    paths, tmp_path, monkeypatch
+):
+    """M1 non-blocking: real CLI close + late cancel keeps completed; default cancel notify <= 3s."""
+    import time
+
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "bin_m1"
+    bin_dir.mkdir()
+    _install_fake_cli(bin_dir, "agy")
+    _install_fake_cli(bin_dir, "codex")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+    # --- Part A: Late cancel during real Rpc.close() keeps completed for BOTH AGY and Codex ---
+    for backend in ("agy", "codex"):
+        gate_dir = tmp_path / f"gate_late_{backend}"
+        gate_dir.mkdir()
+        monkeypatch.setenv("HUB_GATE_DIR", str(gate_dir))
+        monkeypatch.setenv("HUB_CLI_MODE", "after")
+
+        store = Sessions(paths)
+        runner = Runner(EventBus())
+        try:
+            aid = store.create(
+                f"Late-{backend}",
+                {"backend": backend, "profile": {"name": "p"}, "deny_write": False},
+            )["agent_id"]
+            key = ("p1", aid)
+            d1 = await runner.dispatch_turn(key, store, aid, "hi", "send")
+            h1 = runner.slot(key).owner
+            assert h1 is not None
+            await _wait_until((gate_dir / "close").exists)
+            assert runner.slot(key).owner is h1
+            assert runner.slot(key).state == "FINALIZING"
+            assert h1.cli is not None and h1.cli.rpc.proc.returncode is None
+
+            persisted: list[str | None] = []
+            cancelled = await runner.request_cancel(
+                key,
+                persist_cancel=lambda tid, p=persisted, s=store, a=aid: (
+                    p.append(tid),
+                    s.cancel(a, tid),
+                ),
+            )
+            assert cancelled == d1["turn_id"]
+            assert persisted == []
+            assert h1.cancel_task is None
+            assert not h1.cancel_event.is_set()
+
+            (gate_dir / "close-ok").touch()
+            await asyncio.wait_for(h1.done_event.wait(), timeout=3.0)
+            await _wait_until(lambda r=runner, k=key: r.slot(k).state == "IDLE")
+
+            row = store.turn(aid, d1["turn_id"])
+            assert row["status"] == "completed"
+            assert row["answer"] == "A😀B"
+            assert row["error"] is None
+            assert h1.cli.rpc.proc.returncode is not None
+            assert runner.pooled_processes == 0
+            log_lines = (gate_dir / "cli.log").read_text(encoding="utf-8").splitlines()
+            assert not any(
+                ln.startswith(("session/cancel ", "turn/interrupt ")) for ln in log_lines
+            )
+        finally:
+            (gate_dir / "close-ok").touch()
+            await runner.shutdown(grace_sec=0.2)
+            store.close()
+
+    # --- Part B: Default Runner() (cancel_grace_sec=5.0) caps AGY notify & Codex interrupt at 3.0s ---
+    gate_blk = tmp_path / "gate_blk_3s"
+    gate_blk.mkdir()
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_blk))
+    monkeypatch.setenv("HUB_CLI_MODE", "block_stdin")
+
+    store_blk = Sessions(paths)
+    runner_blk = Runner(EventBus())  # Default CANCEL_GRACE_SEC == 5.0!
+    assert runner_blk._cancel_grace_sec == 5.0
+    try:
+        aid = store_blk.create(
+            "Block3s", {"backend": "agy", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        key = ("p1", aid)
+        d1 = await runner_blk.dispatch_turn(key, store_blk, aid, "hi", "send")
+        h1 = runner_blk.slot(key).owner
+        assert h1 is not None
+        await _wait_until(
+            lambda: (
+                (gate_blk / "blocked").exists()
+                and bool(h1.live_turn and h1.live_turn.answer == "A😀B")
+            )
+        )
+        assert h1.cli is not None
+        rpc = h1.cli.rpc
+        assert rpc.proc.stdin is not None
+        # Fill kernel pipe buffer while child sleeps without reading stdin so drain() genuinely blocks.
+        rpc.proc.stdin.write(b"\n" * (512 * 1024))
+        await _wait_until(lambda: rpc.proc.stdin.transport.get_write_buffer_size() > 0)
+
+        notify_timeouts: list[float | None] = []
+        orig_notify = rpc.notify
+
+        async def spy_notify(method: str, params: Object, *, timeout: float | None = None) -> None:
+            notify_timeouts.append(timeout)
+            await orig_notify(method, params, timeout=timeout)
+
+        rpc.notify = spy_notify  # type: ignore[method-assign]
+        t0 = time.monotonic()
+        assert await runner_blk.request_cancel(key) == d1["turn_id"]
+        await asyncio.wait_for(h1.done_event.wait(), timeout=6.0)
+        elapsed = time.monotonic() - t0
+        await _wait_until(lambda: runner_blk.slot(key).state == "IDLE")
+
+        assert len(notify_timeouts) == 1
+        assert notify_timeouts[0] is not None
+        assert 2.5 < notify_timeouts[0] <= 3.0
+        # Timed out at ~3.0s and force-killed (~3.2s), strictly faster than the 5.0s grace window!
+        assert 2.8 <= elapsed < 4.5
+        row = store_blk.turn(aid, d1["turn_id"])
+        assert row["status"] == "cancelled"
+        assert row["answer"] == "A😀B"
+        assert rpc.proc.returncode is not None
+    finally:
+        await runner_blk.shutdown(grace_sec=0.2)
+        store_blk.close()
+
+    # Codex default Runner() also caps turn/interrupt request timeout at <= 3.0s.
+    gate_cx = tmp_path / "gate_cx_3s"
+    gate_cx.mkdir()
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_cx))
+    monkeypatch.setenv("HUB_CLI_MODE", "hang")
+    store_cx = Sessions(paths)
+    runner_cx = Runner(EventBus())
+    assert runner_cx._cancel_grace_sec == 5.0
+    try:
+        aid_c = store_cx.create(
+            "Codex3s", {"backend": "codex", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        key_c = ("p1", aid_c)
+        d_c = await runner_cx.dispatch_turn(key_c, store_cx, aid_c, "hi", "send")
+        h_c = runner_cx.slot(key_c).owner
+        assert h_c is not None
+        await _wait_until(lambda: h_c.native_turn_id is not None and h_c.cli is not None)
+        rpc_c = h_c.cli.rpc  # type: ignore[union-attr]
+        interrupt_timeouts: list[float | None] = []
+        orig_req = rpc_c.request
+
+        async def spy_req(method: str, params: Object, timeout: float | None = 30, **kw):
+            if method == "turn/interrupt":
+                interrupt_timeouts.append(timeout)
+            return await orig_req(method, params, timeout=timeout, **kw)
+
+        rpc_c.request = spy_req  # type: ignore[method-assign]
+        assert await runner_cx.request_cancel(key_c) == d_c["turn_id"]
+        await asyncio.wait_for(h_c.done_event.wait(), timeout=2.0)
+        assert len(interrupt_timeouts) == 1
+        assert interrupt_timeouts[0] is not None and 2.5 < interrupt_timeouts[0] <= 3.0
+        assert store_cx.turn(aid_c, d_c["turn_id"])["status"] == "cancelled"
+    finally:
+        await runner_cx.shutdown(grace_sec=0.2)
+        store_cx.close()

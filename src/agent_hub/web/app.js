@@ -23,6 +23,7 @@ import { addProject, installDrop, projectTree } from './projects.js'
 import { imageFailed, imageGap, keepOnly, markdown, overdue } from './markdown.js'
 import { drawers } from './drawers.js'
 import { entryOf, size, traceHTML } from './trace.js'
+import { choose, forget, keepOnly as keepFolds, measure, partHTML, resize, setNewest } from './fold.js'
 
 document
   .querySelectorAll('[data-icon]')
@@ -37,6 +38,8 @@ const labels = {
   completed: '完成',
   failed: '失败',
 }
+// A session opens with its newest 20 turns; 显示更早 adds 20 at a time.
+const WINDOW = 20
 const state = {
   key: null,
   projects: [],
@@ -47,7 +50,9 @@ const state = {
   operator: null,
   session: null,
   sessions: null,
-  turns: [],
+  turns: [], // the window: the newest turns of the session, WINDOW when it opens
+  more: false, // earlier turns may exist
+  earlier: null, // loading earlier turns: { loading } while it runs, { error } when it failed
   drafts: new Map(JSON.parse(sessionStorage.getItem('agent-hub:drafts') || '[]')),
   last: new Map(),
   usage: {},
@@ -194,7 +199,8 @@ function seen(id) {
   return opened.get(id)
 }
 // Replies render as filtered Markdown. The prompt stays plain text. Each part of a turn has a
-// fixed data-part, so a live update matches parts by name, not by position.
+// fixed data-part, so a live update matches parts by name, not by position. A long prompt or
+// reply folds (fold.js).
 function turnHTML(m, a, rewindable) {
   const id = esc(m.turn_id)
   const running = m.status === 'running'
@@ -206,12 +212,28 @@ function turnHTML(m, a, rewindable) {
   const user =
     m.action === 'send'
       ? `<div class="meta" data-part="from">${sender(m)}<small>${esc(time(m.created_at))}</small>${rewind}</div>
-      <p class="q user${from ? ' ' + from : ''}" data-part="ask">${esc(m.prompt)}</p>`
+      ${partHTML(m, {
+        kind: 'ask',
+        key: m.turn_id + ':ask',
+        tag: 'p',
+        cls: 'q user' + (from ? ' ' + from : ''),
+        name: ['data-part', 'ask'],
+        inner: esc(m.prompt),
+        chars: (m.prompt || '').length,
+      })}`
       : ''
   // A failed turn keeps the answer it already wrote; the error shows below it.
   const body =
     (m.answer
-      ? `<div class="a md" data-part="answer">${markdown(m.turn_id, m.answer, running)}</div>`
+      ? partHTML(m, {
+          kind: 'answer',
+          key: m.turn_id + ':answer',
+          tag: 'div',
+          cls: 'a md',
+          name: ['data-part', 'answer'],
+          inner: markdown(m.turn_id, m.answer, running),
+          chars: m.answer.length,
+        })
       : '') +
     (m.error ? `<p class="a error" data-part="error">${esc(m.error.message || m.error)}</p>` : '') +
     (running && !m.answer && !m.error && !trace.length
@@ -240,10 +262,31 @@ function settle() {
     last.insertAdjacentHTML('beforeend', '<span class="caret" aria-hidden="true"></span>')
   }
 }
+// A reader inside a result that still shows whole keeps it whole: once it grows past the cut,
+// the lines being read would be left out.
+function hold(root) {
+  for (const box of root.querySelectorAll('.td-out[data-box]:not(.td-long)'))
+    if (!atEnd(box)) seen(box.closest('.turn').dataset.turn).full.add(box.dataset.box)
+}
+// The row above the shown turns while earlier ones exist: 显示更早的 20 轮, its load, or why it
+// failed. A view of a lost agent cannot load more.
+function earlierHTML() {
+  const s = state.earlier
+  if (s?.loading)
+    return '<div class="earlier" data-part="earlier" role="status" tabindex="-1"><span class="spin" aria-hidden="true"></span>正在加载更早的对话…</div>'
+  if (s?.error)
+    return `<div class="earlier error" data-part="earlier" role="alert">${icon('alert')}更早的对话加载失败：${esc(s.error.message)}${button('earlier', '重试', 'refresh', 'line small')}</div>`
+  return `<div class="earlier" data-part="earlier">${button('earlier', `显示更早的 ${WINDOW} 轮`, 'history', 'line small')}</div>`
+}
+const shown = () => (state.missing ? state.missing.turns : state.turns)
+const shownAgent = () => (state.missing ? state.missing.agent : current())
 function renderTurns(items, a = current()) {
+  hold(thread)
   const ids = new Set(items.map((m) => m.turn_id))
   keepOnly(ids)
+  keepFolds(ids)
   for (const id of opened.keys()) if (!ids.has(id)) opened.delete(id)
+  resize(thread.querySelector('.turn')?.clientWidth)
   if (!items.length) {
     const hint = state.missing ? '没有可显示的对话记录。' : '输入第一条消息，开始这段会话。'
     put(
@@ -253,18 +296,21 @@ function renderTurns(items, a = current()) {
     )
     return
   }
-  const html = items.map((m) => turnHTML(m, a, !state.missing)).join('')
+  setNewest(items.at(-1).turn_id)
+  const html =
+    (state.more && !state.missing ? earlierHTML() : '') +
+    items.map((m) => turnHTML(m, a, !state.missing)).join('')
   if (painted.get(thread) === html) return
   painted.set(thread, html)
   patch(thread, html, true)
 }
 const isElement = (n) => n.nodeType === Node.ELEMENT_NODE
 // Containers patched in place: turns, the trace, reply bodies, process cards, tool rows and
-// their details, down to a result box, whose unchanged text blocks stay. A kept element
-// takes the new attributes, so a focused row, card head or result box stays focused and
-// keeps its scroll.
+// their details, down to the text blocks of a result box. A kept element takes the new
+// attributes, so a focused row, card head or result box stays focused and keeps its scroll,
+// and a block that turns far keeps the height it was laid out with: the lines in view stay.
 const patched =
-  '.turn, .trace, .a.md, .proc, .proc-head, .proc-body, .tl-row, .tl-detail, .td-head, .td-k, .td-box'
+  '.turn, .trace, .a.md, .fold-bar, .proc, .proc-head, .proc-body, .tl-row, .tl-detail, .td-head, .td-k, .td-box, .td-box > pre'
 const same = (a, b) => a.tagName === b.tagName && a.matches(patched) && b.matches(patched)
 function attributes(el, from) {
   for (const { name } of [...el.attributes]) if (!from.hasAttribute(name)) el.removeAttribute(name)
@@ -309,6 +355,9 @@ function morph(into, from) {
 // one opens again. Boxes marked data-stick follow their end only in a live update
 // (`follow`); after a reader's click only a box that is new starts at its end.
 function patch(root, html, follow, self = false) {
+  // A fold bar with the focus leaves the page while its message is measured again; the
+  // focus goes to the bar that replaces it.
+  const bar = root.contains(document.activeElement) && document.activeElement.closest('.fold-bar')
   const boxes = [...root.querySelectorAll('[data-stick]')]
   const ends = new Set(follow ? boxes.filter(atEnd).map((b) => b.dataset.stick) : [])
   const open = new Set([...root.querySelectorAll('details[open]')].map((d) => d.dataset.key))
@@ -320,8 +369,34 @@ function patch(root, html, follow, self = false) {
   for (const c of root.querySelectorAll('.caret')) c.remove()
   if (self) attributes(root, from)
   morph(root, from)
+  refold(root)
+  if (bar && !bar.isConnected)
+    root.querySelector(`[data-fold-for="${CSS.escape(bar.dataset.foldFor)}"]`)?.focus({ preventScroll: true })
   settle()
   stick(root, ends, new Set(boxes.map((b) => b.dataset.stick)))
+}
+// Parts shown before their size was known are measured once; a turn with a part over its
+// limit renders again, now with the part's bar (and folded unless it stays open). The thread
+// then no longer matches the HTML it was built from, so the next render compares afresh.
+function refold(root) {
+  const { measured, turns } = measure(root)
+  if (measured) painted.delete(thread)
+  for (const id of turns) {
+    const el = thread.querySelector(`.turn[data-turn="${CSS.escape(id)}"]`)
+    const m = shown().find((t) => t.turn_id === id)
+    if (el && m) patch(el, turnHTML(m, shownAgent(), !state.missing), false, true)
+  }
+}
+// Heights change above or inside the view (a message folds): the turn at the top of the view
+// stays where it is, and a reader at the bottom stays there.
+function steady(fn) {
+  const bottom = nearBottom()
+  const edge = thread.getBoundingClientRect().top
+  const turn = [...thread.querySelectorAll('.turn')].find((t) => t.getBoundingClientRect().bottom > edge)
+  const top = turn?.getBoundingClientRect().top
+  fn()
+  if (bottom) thread.scrollTop = thread.scrollHeight
+  else if (turn?.isConnected) thread.scrollTop += turn.getBoundingClientRect().top - top
 }
 // Only the turn's own article changes, and inside it only the parts whose content changed,
 // so selections, focus, scroll positions and open details stay. While it runs, the view
@@ -330,7 +405,8 @@ function paintTurn(m, follow = true) {
   const el = thread.querySelector(`.turn[data-turn="${CSS.escape(m.turn_id)}"]`)
   if (!el) return
   const bottom = follow && nearBottom()
-  patch(el, turnHTML(m, state.missing ? state.missing.agent : current(), !state.missing), follow, true)
+  if (follow) hold(el)
+  patch(el, turnHTML(m, shownAgent(), !state.missing), follow, true)
   painted.delete(thread)
   if (bottom) thread.scrollTop = thread.scrollHeight
 }
@@ -358,7 +434,9 @@ function known(key, id) {
 // mode 'pick': the agent was chosen explicitly and must still exist.
 // mode 'list': refresh the list only.
 // `light(agent)` true: the history is already streamed, so only the list is fetched.
-async function fetchView(key, id, mode, light = () => false) {
+// `idle` (a refresh): what the page shows, as { stamp, session, from, count }. The last turn
+// alone tells whether anything changed; only then is the window fetched again.
+async function fetchView(key, id, mode, light = () => false, idle = null) {
   for (let attempt = 0; ; attempt++) {
     const agents = await listAgents(key)
     let agent = id ? agents.find((a) => a.agent_id === id) : null
@@ -366,7 +444,8 @@ async function fetchView(key, id, mode, light = () => false) {
     if (!agent) return { key, agents, agent: null, lost: mode === 'pick' && !!id }
     if (light(agent)) return { key, agents, agent, light: true }
     try {
-      return { key, agents, agent, ...(await conversation(key, agent)) }
+      if (idle && (await unchanged(key, agent, idle.stamp))) return { key, agents, agent, light: true }
+      return { key, agents, agent, ...(await conversation(key, agent, idle)) }
     } catch (e) {
       // The agent was closed or deleted between the list and its history.
       if (e.code !== 'AGENT_NOT_FOUND' || attempt) throw e
@@ -377,15 +456,53 @@ async function fetchView(key, id, mode, light = () => false) {
     }
   }
 }
-async function conversation(key, agent) {
+// What a refresh compares: the agent's state, its sessions and the last turn of the session.
+const stampOf = (a, sessions, last) =>
+  JSON.stringify([a.status, a.conflict, sessions, last?.turn_id, last?.status])
+// An idle refresh asks for the session list and the last turn without its trace.
+async function unchanged(key, agent, stamp) {
+  const params = { agent_id: agent.agent_id }
+  const quick = { ...params, session_id: agent.active_session_id, limit: 1, include_trace: false }
+  const [sessions, last] = await Promise.all([
+    call('session/list', agent.backend, params, key),
+    call('agent/messages', agent.backend, quick, key),
+  ])
+  return (
+    sessions.active_session_id === last.session_id &&
+    stampOf(agent, sessions, last.items.at(-1)) === stamp
+  )
+}
+// The turns a reply of the newest `limit` shows: back to `from` (the oldest turn shown) while
+// it is there, else the newest `count`. Earlier turns may exist when the reply left some out
+// or was full: one turn more than needed is asked for to tell.
+function frame({ session_id, items }, limit, from, count) {
+  let start = from ? items.findIndex((m) => m.turn_id === from) : -1
+  if (start < 0) start = Math.max(0, items.length - count)
+  return { session_id, items: items.slice(start), more: start > 0 || items.length === limit }
+}
+// The window of the active session: the newest WINDOW turns when the view opens; on a refresh
+// every turn still shown and any new ones, so nothing leaves the page under the reader.
+async function conversation(key, agent, idle = null) {
   let session = agent.active_session_id
   for (let tries = 0; tries < 3; tries++) {
     const params = { agent_id: agent.agent_id }
-    const [sessions, history] = await Promise.all([
+    const from = idle?.session === session ? idle.from : null
+    const count = from ? idle.count : WINDOW
+    let limit = count + (from ? 2 : 1)
+    const ask = () =>
+      call('agent/messages', agent.backend, { ...params, session_id: session, limit }, key)
+    let [sessions, history] = await Promise.all([
       call('session/list', agent.backend, params, key),
-      call('agent/messages', agent.backend, { ...params, session_id: session, limit: 10000 }, key),
+      ask(),
     ])
-    if (sessions.active_session_id === history.session_id) return { sessions, history }
+    // More new turns than room left: look further back for the oldest one shown, twice at most.
+    const found = () => history.items.some((m) => m.turn_id === from)
+    for (let i = 0; from && i < 2 && history.items.length === limit && !found(); i++) {
+      limit += WINDOW
+      history = await ask()
+    }
+    if (sessions.active_session_id === history.session_id)
+      return { sessions, history: frame(history, limit, from, count) }
     session = sessions.active_session_id
   }
   throw Error('会话正在切换，请稍后重试')
@@ -422,17 +539,13 @@ function apply(view, force, gone) {
     state.session = history.session_id
     setDraft(state.drafts.get(state.session) || '')
   }
-  const stamp = JSON.stringify([
-    a.status,
-    a.conflict,
-    sessions,
-    history.items.at(-1)?.turn_id,
-    history.items.at(-1)?.status,
-  ])
+  const stamp = stampOf(a, sessions, history.items.at(-1))
   if (force || switching || changed || stamp !== state.stamp) {
     const bottom = nearBottom()
     state.stamp = stamp
     state.turns = history.items
+    state.more = history.more
+    if (force || switching || changed) state.earlier = null
     state.sessions = sessions
     header(sessions)
     renderTurns(history.items)
@@ -451,6 +564,8 @@ function enter(key, push) {
     session: null,
     sessions: null,
     turns: [],
+    more: false,
+    earlier: null,
     stamp: null,
   })
   document.title = here().name + ' · Agent Hub'
@@ -535,7 +650,9 @@ async function poll() {
     a.active_turn_id === live.turn_id &&
     a.active_session_id === session
   try {
-    const view = await fetchView(key, id, id ? 'pick' : 'list', light)
+    const from = state.turns[0]?.turn_id ?? null
+    const idle = { stamp: state.stamp, session, from, count: state.turns.length }
+    const view = await fetchView(key, id, id ? 'pick' : 'list', light, idle)
     if (token !== nav || navigating || key !== state.key || id !== (current()?.agent_id || null))
       return
     if (seen !== edits) return void (again = true)
@@ -601,6 +718,64 @@ async function addAndOpen(path, guard = (request) => request) {
   tree.setProjects(registry.projects)
   if ($('#drawer').open) $('#drawer').close()
   await go(added.key)
+}
+// 显示更早的 20 轮. The API has no paging yet: the newest turns are fetched again, 20 more than
+// shown. Turns already shown stay as they are, and the turn at the top keeps its place on
+// screen. Refreshes that started before the reply are void: they would bring the old window.
+// Each load holds the row with its own ticket. A load whose view moved on (another agent or
+// session, a navigation, a window that no longer starts at the same turn) only gives the row
+// back. The focus returns to the row only if the reader left it there.
+async function earlier() {
+  const a = current()
+  if (navigating || state.missing || !a || state.earlier?.loading) return
+  const ticket = { loading: true },
+    token = nav,
+    key = state.key,
+    session = state.session,
+    first = state.turns[0]?.turn_id
+  const limit = state.turns.length + WINDOW + 1
+  const row = () => thread.querySelector('.earlier')
+  const focus = document.activeElement
+  const held = !focus || focus === document.body || !!row()?.contains(focus)
+  edits++
+  state.earlier = ticket
+  renderTurns(state.turns)
+  if (held) row()?.focus({ preventScroll: true })
+  let reply, error
+  try {
+    reply = await invoke('agent/messages', { session_id: session, limit })
+  } catch (e) {
+    error = e
+  }
+  // A view that changed (apply) has let go of the row already.
+  if (state.earlier !== ticket) return
+  const ours = !!row()?.contains(document.activeElement)
+  const same =
+    token === nav &&
+    !navigating &&
+    key === state.key &&
+    session === state.session &&
+    current()?.agent_id === a.agent_id
+  const anchor = thread.querySelector(`.turn[data-turn="${CSS.escape(first)}"]`)
+  const at = reply ? reply.items.findIndex((m) => m.turn_id === first) : -1
+  state.earlier = same && error ? { error } : null
+  if (same && reply && anchor && state.turns[0]?.turn_id === first && at >= 0) {
+    edits++
+    const start = Math.max(0, at - WINDOW)
+    state.more = start > 0 || reply.items.length === limit
+    const top = anchor.getBoundingClientRect().top
+    state.turns = [...reply.items.slice(start, at), ...state.turns]
+    renderTurns(state.turns)
+    thread.scrollTop += anchor.getBoundingClientRect().top - top
+  } else {
+    if (shownAgent()) renderTurns(shown(), shownAgent())
+    // The shown turns changed meanwhile (a rollback elsewhere): the next refresh brings them.
+    if (same && reply) {
+      state.stamp = null
+      refreshSoon()
+    }
+  }
+  if (ours) (row()?.querySelector('button') || thread).focus({ preventScroll: true })
 }
 async function changeSession(session_id) {
   if (navigating) return
@@ -828,6 +1003,7 @@ const actions = {
   }),
   refresh,
   rollback,
+  earlier,
   send,
   select,
   menu: () => setRail(!document.body.classList.contains('open')),
@@ -881,9 +1057,16 @@ $('#quotaPop').addEventListener('beforetoggle', (e) => {
   $('#usage').setAttribute('aria-expanded', open)
   if (open) placeUsage()
 })
+// Long messages fold by their height, which follows the width of the thread: a new width
+// measures the shown turns again.
+let measuring = 0
 window.addEventListener('resize', () => {
   if ($('#quotaPop').matches(':popover-open')) placeUsage()
   if (!phone() && document.body.classList.contains('open')) setRail(false, false)
+  clearTimeout(measuring)
+  measuring = setTimeout(() => {
+    if (shown().length && (state.missing || current())) steady(() => renderTurns(shown(), shownAgent()))
+  }, 150)
 })
 // Every history step starts a new navigation, even back to the committed project:
 // it must void any slower navigation still in flight.
@@ -894,6 +1077,8 @@ window.addEventListener('popstate', () => {
 // Trace controls: a card head opens or closes its card, a row its detail (one per turn), 显示全部
 // shows a cut part in full, the copy button copies the whole result. Only that turn repaints.
 thread.addEventListener('click', (e) => {
+  const bar = e.target.closest('[data-fold-for]')
+  if (bar) return unfold(bar)
   const control = e.target.closest('[data-trace]')
   const id = control?.closest('.turn')?.dataset.turn
   const m = id && (state.missing ? state.missing.turns : state.turns).find((t) => t.turn_id === id)
@@ -924,6 +1109,38 @@ thread.addEventListener('click', (e) => {
   if (end) box().scrollTop = box().scrollHeight
   box()?.focus()
 })
+// Open or close a long message; the bar keeps the focus. Closing keeps the bar where it was on
+// screen, opening keeps the start of the message where it was.
+function unfold(bar) {
+  const m = shown().find((t) => t.turn_id === bar.dataset.turnOf)
+  if (!m) return
+  const open = bar.getAttribute('aria-expanded') !== 'true'
+  const fixed = () => (open ? document.getElementById(bar.getAttribute('aria-controls')) : bar)
+  const top = fixed()?.getBoundingClientRect().top
+  choose(m.turn_id, bar.dataset.foldFor, open)
+  paintTurn(m, false)
+  const now = fixed()
+  if (now?.isConnected && top !== undefined) thread.scrollTop += now.getBoundingClientRect().top - top
+}
+// Moving the focus into the hidden part of a closed message (a link, a code copy button)
+// opens it.
+thread.addEventListener('focusin', (e) => {
+  const part = e.target.closest('.folded')
+  if (!part || e.target.getBoundingClientRect().bottom <= part.getBoundingClientRect().bottom) return
+  const bar = thread.querySelector(`[aria-controls="${CSS.escape(part.id)}"]`)
+  if (bar) unfold(bar)
+})
+// An image that loads makes its message taller: a message measured short is measured again
+// and folds once it passes its limit.
+thread.addEventListener(
+  'load',
+  (e) => {
+    const part = e.target.tagName === 'IMG' && e.target.closest('[data-fold]')
+    const m = part && shown().find((t) => t.turn_id === part.closest('.turn')?.dataset.turn)
+    if (m && forget(part.dataset.fold)) steady(() => paintTurn(m, false))
+  },
+  true,
+)
 // An https image that fails to load shows its address instead, now and in later repaints.
 thread.addEventListener(
   'error',

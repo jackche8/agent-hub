@@ -2316,6 +2316,8 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
                 "            emit(upd)",
                 "            wait_gate()",
                 "            sys.stdout.write(json.dumps(rpc_err) + '\\n' + json.dumps(late) + '\\n'); sys.stdout.flush()",
+                "        elif mode == 'bad_upd_then_rpc_err':",
+                "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(bad_upd) + '\\n' + json.dumps(rpc_err) + '\\n'); sys.stdout.flush()",
                 "        elif mode == 'rpc_err_then_bad_upd':",
                 "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(rpc_err) + '\\n' + json.dumps(bad_upd) + '\\n'); sys.stdout.flush()",
                 "        elif mode == 'consumer_err_then_ok_and_late':",
@@ -2365,6 +2367,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
             ("rpc_err_then_late", "CLI_RPC_ERROR"),
             ("rpc_err_then_late_split", "CLI_RPC_ERROR"),
             ("rpc_err_then_bad_upd", "CLI_RPC_ERROR"),
+            ("bad_upd_then_rpc_err", "PROTOCOL_ERROR"),
             ("consumer_err_then_ok_and_late", "PROTOCOL_ERROR"),
             ("consumer_err_then_ok_and_late_split", "PROTOCOL_ERROR"),
         ):
@@ -2430,6 +2433,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
             if method == "session/new":
                 return {"sessionId": "sid-1"}
             if method == "session/prompt":
+                self.prompt_timeout = timeout
                 self.prompt_started.set()
                 await self.release.wait()
                 if self.pre_err is not None:
@@ -2439,7 +2443,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
                 return {"stopReason": "end_turn"}
             return {}
 
-        async def notify(self, method: str, params: dict):
+        async def notify(self, method: str, params: dict, timeout: float | None = None):
             self.notifications.append((method, params))
 
     rel = asyncio.Event()
@@ -2487,6 +2491,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     rel.set()
     result = await task
     assert result == project_events([*updates, tail, usage], "end_turn")
+    assert cli.prompt_timeout is None  # #29: an AGY turn has no time limit
 
     # Pre-boundary HubError on consumer must NOT be suppressed.
     err_rel = asyncio.Event()
@@ -4921,14 +4926,16 @@ async def test_agy_consumer_error_aborts_pending_prompt_immediately(paths):
                 "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'agentCapabilities': {}}})",
                 "    elif method == 'session/new':",
                 "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's-bad'}})",
-                "    elif method == 'session/prompt':",
-                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's-bad', 'update': 'not-a-dict'}})",
-                "        # Intentionally never reply to session/prompt; keep process alive.",
+                "    elif method == 'session/prompt':\n"
+                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's-bad', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'abc'}}}})\n"
+                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's-bad', 'update': 'not-a-dict'}})\n"
+                "        # Intentionally never reply to session/prompt; keep process alive.\n",
             ]
         )
     )
 
     backend = Agy(paths, "agt-bad-upd")
+    seen_answers: list[str] = []
     async with Rpc(
         [sys.executable, str(driver)],
         str(paths.project),
@@ -4942,12 +4949,44 @@ async def test_agy_consumer_error_aborts_pending_prompt_immediately(paths):
         boundary_state = {}
         with pytest.raises(HubError) as exc_info:
             await asyncio.wait_for(
-                backend.run_turn(cli, sid, "hi", boundary_state=boundary_state),
+                backend.run_turn(
+                    cli,
+                    sid,
+                    "hi",
+                    progress=lambda ans, _tr: seen_answers.append(ans),
+                    boundary_state=boundary_state,
+                ),
                 timeout=1.5,
             )
         assert exc_info.value.code == "PROTOCOL_ERROR"
         assert "会话更新" in str(exc_info.value)
+        assert seen_answers == ["abc"]
         assert boundary_state == {"confirmed": False}
+
+    # Also verify: when BOTH consumer and prompt_task have already finished with errors in the
+    # same turn, consumer's pre-boundary error is reported first (not masked by prompt_task).
+    class _DualErrorCli:
+        def __init__(self) -> None:
+            self._events: list[object] = [
+                {
+                    "method": "session/update",
+                    "params": {"sessionId": "s-dual", "update": "not-a-dict"},
+                }
+            ]
+
+        async def event(self) -> object:
+            return self._events.pop(0)
+
+        def drain_updates(self, *, stop_at: object | None = None):
+            return iter(())
+
+        async def request(self, _method, _params, *, timeout=None, marker=None):
+            raise HubError("CLI_RPC_ERROR", "later rpc error")
+
+    with pytest.raises(HubError) as dual_exc:
+        await backend.run_turn(_DualErrorCli(), "s-dual", "hi")
+    assert dual_exc.value.code == "PROTOCOL_ERROR"
+    assert "会话更新" in str(dual_exc.value)
 
 
 def test_r7_structural_guard_no_direct_subprocess_launches_outside_subproc():
@@ -5789,3 +5828,79 @@ async def test_r11_b1_sigterm_during_spawn_registration_window_kills_upstream_an
                 os.killpg(pid, signal.SIGKILL)
             with suppress(ProcessLookupError, OSError):
                 os.kill(pid, signal.SIGKILL)
+
+
+async def test_agy_compact_has_no_time_limit(paths, monkeypatch):
+    """Decision #29 adapted to L2: ACP /compact runs with timeout=None (outlives COMMAND_TIMEOUT) while models() keeps COMMAND_TIMEOUT."""
+    import asyncio
+    import shlex
+    import stat
+    import sys
+
+    from agent_hub.logic.backends import agy as agy_module
+    from agent_hub.logic.backends.rpc import Rpc
+
+    fake_bin = paths.project / "fake-bin"
+    fake_bin.mkdir()
+    driver = fake_bin / "fake_agy.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, sys, time",
+                "if len(sys.argv) > 1 and sys.argv[1] == 'acp':",
+                "    def emit(obj):",
+                "        sys.stdout.write(json.dumps(obj) + '\\n')",
+                "        sys.stdout.flush()",
+                "    for raw in sys.stdin:",
+                "        msg = json.loads(raw); mid = msg.get('id'); m = msg.get('method')",
+                "        if m == 'initialize':",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'agentCapabilities': {}}})",
+                "        elif m == 'session/new':",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's-cmp'}})",
+                "            emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's-cmp', 'update': {'sessionUpdate': 'available_commands_update', 'availableCommands': [{'name': 'compact'}]}}})",
+                "        elif m == 'session/prompt':",
+                "            time.sleep(0.35)",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}})",
+                "else:",
+                "    time.sleep(0.35)",
+                "    print('gemini-x  Gemini X', flush=True)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    agy_exe = fake_bin / "agy"
+    agy_exe.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(driver))} "$@"\n',
+        encoding="utf-8",
+    )
+    agy_exe.chmod(agy_exe.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(agy_module, "COMMAND_TIMEOUT", 0.1)
+
+    backend = Agy(paths, "agt-compact-notime")
+    observed_timeouts: list[object] = []
+    async with Rpc(
+        [str(agy_exe), "acp", "--stdio"],
+        str(paths.project),
+        backend.env(),
+        acp=True,
+        resident=True,
+    ) as cli:
+        sid = (await cli.request("session/new", {"cwd": str(paths.project), "mcpServers": []}))[
+            "sessionId"
+        ]
+        orig_start = cli.start_request
+
+        def spy_start(method, params, timeout=30, **kw):
+            if method == "session/prompt":
+                observed_timeouts.append(timeout)
+            return orig_start(method, params, timeout=timeout, **kw)
+
+        monkeypatch.setattr(cli, "start_request", spy_start)
+        result = await asyncio.wait_for(backend.run_turn(cli, sid, "", compact=True), timeout=5)
+        assert result.status == "completed"
+        assert observed_timeouts == [None]
+
+    # models() keeps the bounded COMMAND_TIMEOUT.
+    with pytest.raises(TimeoutError):
+        await backend.models()

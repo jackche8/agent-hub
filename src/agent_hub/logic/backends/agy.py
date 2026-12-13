@@ -31,6 +31,8 @@ QUOTA = re.compile(
     r"^(.+?)\s{1,}(Five\s+Hour|Weekly)\s+Limit\s+Remaining\s+(\d{1,3})%\s*(.*)$", re.I
 )
 MODEL = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\t+|\s{2,})(.+)$")
+COMMAND_TIMEOUT = 35  # models and usage only. Compaction runs until the CLI exits (#29).
+CANCEL_TIMEOUT = 3  # A CLI that stopped reading input is killed when the connection closes.
 
 
 def parse_usage(raw: str) -> Object:
@@ -203,7 +205,9 @@ class Agy(Backend):
             )
             pgid = proc.pid
             try:
-                stdout, _ = await await_or_shutdown(asyncio.wait_for(proc.communicate(), 35))
+                stdout, _ = await await_or_shutdown(
+                    asyncio.wait_for(proc.communicate(), COMMAND_TIMEOUT)
+                )
             except asyncio.CancelledError:
                 if is_loop_shutting_down():
                     raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
@@ -402,7 +406,7 @@ class Agy(Backend):
         on_ops: Callable[[list[ProjectionOp]], None] | None = None,
         cancel_event: asyncio.Event | None = None,
         commands_timeout: float = 5.0,
-        cancel_timeout: float = 3.0,
+        cancel_timeout: float = CANCEL_TIMEOUT,
         before_send: Callable[[], None] | None = None,
         boundary_state: dict[str, bool] | None = None,
     ) -> Result:
@@ -487,12 +491,18 @@ class Agy(Backend):
                 done, _ = await asyncio.wait(
                     {prompt_task, consumer}, return_when=asyncio.FIRST_COMPLETED
                 )
-                if consumer in done and not prompt_task.done():
-                    if not consumer.cancelled() and consumer.exception() is not None:
+                # The consumer stops at the prompt reply boundary, so if it already finished with
+                # an error, that error preceded the reply and must be reported first.
+                if (
+                    consumer in done
+                    and not consumer.cancelled()
+                    and consumer.exception() is not None
+                ):
+                    if not prompt_task.done():
                         prompt_task.cancel()
                         with suppress(BaseException):
                             await prompt_task
-                        consumer.result()
+                    consumer.result()
                 reply = await prompt_task
                 await consumer
             except asyncio.CancelledError:

@@ -959,7 +959,7 @@ class Runner:
             await target.rpc.notify(
                 "session/cancel",
                 {"sessionId": target.native_session_id},
-                timeout=timeout,
+                timeout=min(3.0, timeout),
             )
             return
         if native_turn_id:

@@ -726,10 +726,17 @@ async def test_create_warns_without_file_tools(paths, monkeypatch):
             )
             assert ok["warnings"] == []
 
-        # myai_tools with only terminal_exec (no FILE_TOOLS) still warns; adding fs_read clears it.
+        # myai_tools with only terminal_exec (no FILE_TOOLS) still warns; adding fs_read clears it
+        # once discovery confirms myai_tools exposes fs_read.
+        from unittest.mock import AsyncMock
+
+        from agent_hub.biz import runtime
+
         (paths.project / ".mcp.json").write_text(
             json.dumps({"mcpServers": {"myai_tools": {"command": "unused"}}})
         )
+        probe = AsyncMock(return_value=["fs_read"])
+        monkeypatch.setattr(runtime, "discover", probe)
         no_file_mcp = await service.agent_create(
             "agy",
             permissions=Permissions(
@@ -739,6 +746,8 @@ async def test_create_warns_without_file_tools(paths, monkeypatch):
             ),
         )
         assert len(no_file_mcp["warnings"]) == 1
+        assert no_file_mcp["file_tools"] == "none"
+        probe.assert_not_awaited()
         with_file_mcp = await service.agent_create(
             "agy",
             permissions=Permissions(
@@ -748,6 +757,8 @@ async def test_create_warns_without_file_tools(paths, monkeypatch):
             ),
         )
         assert with_file_mcp["warnings"] == []
+        assert with_file_mcp["file_tools"] == "mcp_verified"
+        probe.assert_awaited_once()
 
 
 def test_preset_baselines_trimmed_and_migrated(paths, tmp_path):
@@ -1354,3 +1365,195 @@ def test_baseline_trim_transactional_race(tmp_path, monkeypatch):
             "SELECT profile FROM global_settings.preset_baselines WHERE name='coder'"
         ).fetchone()
         assert json.loads(row["profile"])["permissions"]["mcp_servers"] == []
+
+
+async def test_workspace_blocking_file_read_honors_deadline(paths, monkeypatch):
+    import subprocess
+    import threading
+    import time
+
+    from agent_hub.biz import worker
+    from agent_hub.logic import workspace
+    from agent_hub.logic.backends.base import Result
+
+    project = paths.project
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+
+    git("init")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    (project / "slow.txt").write_text("v1\n")
+    git("add", "slow.txt")
+    git("commit", "-m", "init")
+    (project / "slow.txt").write_text("v2\n")
+
+    release = threading.Event()
+    real_digest = workspace.hashlib.file_digest
+
+    def blocking_digest(fh, algo):
+        if Path(fh.name).name == "slow.txt":
+            release.wait(timeout=5.0)
+        return real_digest(fh, algo)
+
+    monkeypatch.setattr(workspace.hashlib, "file_digest", blocking_digest)
+    try:
+        # 1. Direct snapshot call honors overall deadline even when a single file read blocks.
+        t0 = time.monotonic()
+        probe = workspace.snapshot(project, budget=0.15)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"snapshot took {elapsed:.2f}s despite 0.15s budget"
+        assert probe.snapshot is None
+        assert probe.reason and "超时" in probe.reason
+
+        # 2. worker.execute honors overall deadline during before-snapshot and after-compare,
+        # preserving the turn's completed result.
+        monkeypatch.setattr(worker, "WORKSPACE_TIMEOUT", 0.15)
+        call_n = 0
+
+        class FakeDriver:
+            async def run(self, plan, previous, prompt, bind, compact=False):
+                nonlocal call_n
+                call_n += 1
+                bind(f"thr-slow-{call_n}", f"nat-{call_n}")
+                return Result("completed", f"kept-{call_n}", [], None)
+
+        monkeypatch.setattr(worker, "driver", lambda store, backend, aid: FakeDriver())
+        with closing(Sessions(paths)) as store:
+            service = Service(store)
+            rev_preset = store.save(Profile(name="reviewer"))
+            rev = await service.agent_create("codex", name="Rev", preset_id=rev_preset["preset_id"])
+            aid = rev["agent_id"]
+
+            # Block on before-snapshot (slow.txt is already dirty).
+            t1 = time.monotonic()
+            with store.write():
+                tid1 = store.reserve(aid, "p1", "send")
+            await worker.execute(store, aid, tid1)
+            elapsed1 = time.monotonic() - t1
+            assert elapsed1 < 1.0, f"worker before-snapshot took {elapsed1:.2f}s"
+            res1 = await service.agent_wait("codex", aid, tid1, timeout_sec=1)
+            assert res1["status"] == "completed" and res1["answer"] == "kept-1"
+            assert res1["workspace_changed"] is None
+            assert res1["workspace_note"] and "超时" in res1["workspace_note"]
+
+            # Clean before-snapshot, then dirty slow.txt during turn so after-compare blocks.
+            git("checkout", "--", "slow.txt")
+
+            class DirtyDriver:
+                async def run(self, plan, previous, prompt, bind, compact=False):
+                    bind("thr-slow-after", "nat-after")
+                    (project / "slow.txt").write_text("v3\n")
+                    return Result("completed", "kept-after", [], None)
+
+            monkeypatch.setattr(worker, "driver", lambda store, backend, aid: DirtyDriver())
+            t2 = time.monotonic()
+            with store.write():
+                tid2 = store.reserve(aid, "p2", "send")
+            await worker.execute(store, aid, tid2)
+            elapsed2 = time.monotonic() - t2
+            assert elapsed2 < 1.0, f"worker after-compare took {elapsed2:.2f}s"
+            res2 = await service.agent_wait("codex", aid, tid2, timeout_sec=1)
+            assert res2["status"] == "completed" and res2["answer"] == "kept-after"
+            assert res2["workspace_changed"] is None
+            assert res2["workspace_note"] and "超时" in res2["workspace_note"]
+    finally:
+        release.set()
+
+
+async def test_file_tools_states_and_normal_mode_discovery(paths, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from agent_hub.biz import jobs, runtime
+
+    (paths.project / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"myai_tools": {"command": "unused"}}})
+    )
+    probe = AsyncMock(return_value=["terminal_exec"])
+    monkeypatch.setattr(runtime, "discover", probe)
+
+    def fake_start(s, aid, prompt, action, *, source=None):
+        with s.write():
+            return s.reserve(aid, prompt, action, source=source)
+
+    monkeypatch.setattr(jobs, "start", fake_start)
+
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+
+        # 1. Normal mode: catalog has myai_tools, no native file tools, but service ONLY exposes
+        # terminal_exec -> discovery runs on create/run, warns, and reports file_tools="none".
+        no_files = await service.agent_create(
+            "agy",
+            name="TermOnly",
+            permissions=Permissions(builtins={"agy": ["search_web"]}, mcp_servers=["myai_tools"]),
+        )
+        assert no_files["file_tools"] == "none"
+        assert no_files["warnings"] and "myai_tools" in no_files["warnings"][0]
+        assert probe.await_count == 1
+
+        run_term = await service.agent_run(
+            "codex",
+            prompt="hello",
+            name="RunTermOnly",
+            permissions=Permissions(builtins={"codex": ["web_search"]}, mcp_servers=["myai_tools"]),
+            wait=False,
+        )
+        assert run_term["file_tools"] == "none"
+        assert run_term["warnings"] and "myai_tools" in run_term["warnings"][0]
+        assert probe.await_count == 2
+
+        # list/get must NOT start any MCP service and report file_tools="none".
+        assert service.agent_get("agy", no_files["agent_id"])["file_tools"] == "none"
+        assert service.agent_list("agy")["agents"][0]["file_tools"] == "none"
+        assert probe.await_count == 2
+
+        # 2. Normal mode: service actually exposes fs_read -> mcp_verified, no warnings.
+        probe.return_value = ["fs_read", "terminal_exec"]
+        verified = await service.agent_create(
+            "agy",
+            name="VerifiedMcp",
+            permissions=Permissions(builtins={"agy": ["search_web"]}, mcp_servers=["myai_tools"]),
+        )
+        assert verified["file_tools"] == "mcp_verified"
+        assert verified["warnings"] == []
+        assert probe.await_count == 3
+
+        assert service.agent_get("agy", verified["agent_id"])["file_tools"] == "mcp_verified"
+        listed_agy = {a["agent_id"]: a for a in service.agent_list("agy")["agents"]}
+        assert listed_agy[verified["agent_id"]]["file_tools"] == "mcp_verified"
+        assert probe.await_count == 3
+
+        # 3. Native file tools -> file_tools="native", never calls discover.
+        native_agent = await service.agent_create(
+            "agy",
+            name="Native",
+            permissions=Permissions(builtins={"agy": ["read_file"]}, mcp_servers=["myai_tools"]),
+        )
+        assert native_agent["file_tools"] == "native"
+        assert native_agent["warnings"] == []
+        assert probe.await_count == 3
+        assert service.agent_get("agy", native_agent["agent_id"])["file_tools"] == "native"
+
+        # 4. mcp_unverified on query when config changed and was never probed (no discover on list/get).
+        (paths.project / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"myai_tools": {"command": "unused-v2"}}})
+        )
+        assert service.agent_get("agy", verified["agent_id"])["file_tools"] == "mcp_unverified"
+        listed_after = {a["agent_id"]: a for a in service.agent_list("agy")["agents"]}
+        assert listed_after[verified["agent_id"]]["file_tools"] == "mcp_unverified"
+        assert listed_after[native_agent["agent_id"]]["file_tools"] == "native"
+        assert probe.await_count == 3
+
+        # 5. Normal mode: discover fails with MCP_CONNECT -> does NOT reject creation;
+        # warns and reports file_tools="mcp_unverified".
+        probe.side_effect = HubError("MCP_CONNECT", "myai_tools 无法获取工具")
+        unreach = await service.agent_create(
+            "agy",
+            name="Unreach",
+            permissions=Permissions(builtins={"agy": ["search_web"]}, mcp_servers=["myai_tools"]),
+        )
+        assert unreach["file_tools"] == "mcp_unverified"
+        assert unreach["warnings"] and "myai_tools" in unreach["warnings"][0]
+        assert service.agent_get("agy", unreach["agent_id"])["file_tools"] == "mcp_unverified"

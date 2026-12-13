@@ -287,3 +287,39 @@ async def test_agent_list_corrupted_mcp_config(paths):
             assert [a["agent_id"] for a in res["agents"]] == [aid]
             assert res["agents"][0]["conflict"]["code"] == "CATALOG"
             assert res["warnings"] == [res["agents"][0]["conflict"]["message"]]
+
+
+async def test_agent_get_and_mcp_status_survive_corrupt_catalog(paths):
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        agy = await service.agent_create("agy", name="Agy")
+        codex = await service.agent_create("codex", name="Codex")
+
+        for rel in (".agents/mcp_config.json", ".mcp.json"):
+            for existing in (".agents/mcp_config.json", ".mcp.json"):
+                p = paths.project / existing
+                if p.exists():
+                    p.unlink()
+            bad = paths.project / rel
+            bad.parent.mkdir(parents=True, exist_ok=True)
+            bad.write_text("{broken json")
+
+            for backend, aid in (("agy", agy["agent_id"]), ("codex", codex["agent_id"])):
+                got = service.agent_get(backend, aid)
+                assert got["agent_id"] == aid
+                assert got["conflict"]["code"] == "CATALOG"
+                assert rel in got["conflict"]["message"]
+                assert got["effective"]["conflict"] == got["conflict"]
+
+                status = service.mcp_status(backend, aid)
+                assert status["conflict"] == got["conflict"]
+
+                for action in (
+                    lambda b=backend: service.agent_create(b, name="New"),
+                    lambda b=backend, i=aid: service.agent_send(b, i, "hi"),
+                    lambda b=backend: service.agent_run(b, prompt="hi"),
+                    lambda b=backend, i=aid: service.session_compact(b, i),
+                ):
+                    with pytest.raises(HubError) as exc:
+                        await action()
+                    assert exc.value.code == "CATALOG"

@@ -2,13 +2,16 @@
 
 import asyncio
 import sys
+import threading
 from contextlib import closing
 from pathlib import Path
 
 from ..logic.common import HubError, Paths
 from ..logic.sessions import Sessions
-from ..logic.workspace import Probe, compare, snapshot
+from ..logic.workspace import BUDGET_SEC, TIMEOUT_REASON, Probe, compare, snapshot
 from .runtime import driver, plan_for, require_files
+
+WORKSPACE_TIMEOUT = BUDGET_SEC
 
 
 async def perform(store, aid, key):
@@ -16,7 +19,7 @@ async def perform(store, aid, key):
     job = store.turn(aid, key)
     session = store.session(aid, job["session_id"])
     plan = plan_for(store, agent)
-    await require_files(plan)
+    await require_files(plan, store)
     backend = driver(store, agent["backend"], aid)
 
     def bind(tid, turn):
@@ -32,16 +35,46 @@ async def cancellation(store, key):
         await asyncio.sleep(0.2)
 
 
+async def _run_bounded(func, *args, timeout: float):
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def finish(setter, value):
+        if not future.done():
+            setter(value)
+
+    def runner():
+        try:
+            value = func(*args)
+        except BaseException as exc:
+            try:
+                loop.call_soon_threadsafe(finish, future.set_exception, exc)
+            except RuntimeError:
+                pass
+        else:
+            try:
+                loop.call_soon_threadsafe(finish, future.set_result, value)
+            except RuntimeError:
+                pass
+
+    threading.Thread(target=runner, daemon=True).start()
+    return await asyncio.wait_for(future, timeout=timeout)
+
+
 async def _safe_snapshot(project: Path) -> Probe:
     try:
-        return await asyncio.to_thread(snapshot, project)
+        return await _run_bounded(snapshot, project, timeout=WORKSPACE_TIMEOUT)
+    except TimeoutError:
+        return Probe(reason=TIMEOUT_REASON)
     except Exception:
         return Probe(reason="工作区检测异常，未检测工作区变化")
 
 
 async def _safe_compare(project: Path, before: Probe) -> tuple[list[str] | None, str | None]:
     try:
-        return await asyncio.to_thread(compare, project, before)
+        return await _run_bounded(compare, project, before, timeout=WORKSPACE_TIMEOUT)
+    except TimeoutError:
+        return None, TIMEOUT_REASON
     except Exception:
         return None, "工作区检测异常，未检测工作区变化"
 

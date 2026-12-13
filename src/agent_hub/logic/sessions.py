@@ -34,6 +34,13 @@ _SCHEMA_STMTS = (
     )""",
     "CREATE UNIQUE INDEX IF NOT EXISTS one_turn ON turns(agent_id) WHERE status='running'",
     "CREATE INDEX IF NOT EXISTS history ON turns(session_id,created_at)",
+    """CREATE TABLE IF NOT EXISTS tool_probes(
+        server TEXT NOT NULL,
+        spec_digest TEXT NOT NULL,
+        has_file_tools INTEGER NOT NULL,
+        checked_at TEXT NOT NULL,
+        PRIMARY KEY (server, spec_digest)
+    )""",
 )
 _SCHEMA_OBJECTS = {
     "agents",
@@ -43,6 +50,7 @@ _SCHEMA_OBJECTS = {
     "session_owner",
     "one_turn",
     "history",
+    "tool_probes",
 }
 
 
@@ -394,4 +402,24 @@ class Sessions(Store):
         self.db.execute(
             "UPDATE agents SET config=json_set(config,'$.profile',json(?)) WHERE agent_id=?",
             (json.dumps(profile), agent_id),
+        )
+
+    def probe_result(self, server: str, digest: str) -> bool | None:
+        row = self.db.execute(
+            "SELECT has_file_tools FROM tool_probes WHERE server=? AND spec_digest=?",
+            (server, digest),
+        ).fetchone()
+        return None if row is None else bool(row["has_file_tools"])
+
+    def record_probe(self, server: str, digest: str, has_files: bool) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO tool_probes(server, spec_digest, has_file_tools, checked_at) "
+            "VALUES(?,?,?,?)",
+            (server, digest, int(has_files), now()),
+        )
+
+    def clear_probe(self, server: str, digest: str) -> None:
+        self.db.execute(
+            "DELETE FROM tool_probes WHERE server=? AND spec_digest=?",
+            (server, digest),
         )

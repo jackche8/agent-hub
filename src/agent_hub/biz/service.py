@@ -14,6 +14,7 @@ from ..logic.mcp_catalog import discover, read_catalog, workspace_conflict
 from ..logic.sessions import Sessions
 from ..logic.tool_policy import (
     BUILTINS,
+    NATIVE_FILE_TOOLS,
     SAFE,
     Effort,
     Label,
@@ -22,17 +23,18 @@ from ..logic.tool_policy import (
     Profile,
     Settings,
     Strict,
+    file_tools_state,
     mount_tools,
     mounted_servers,
     myai_conflict,
     narrow,
+    native_tools,
     permitted_servers,
-    plan_warnings,
     validate_prompt,
 )
 from . import jobs
 from .access import Access
-from .runtime import driver, plan_for, require_files
+from .runtime import driver, plan_for, require_files, verify_file_tools
 
 AgentOp = Literal[
     "list",
@@ -145,42 +147,63 @@ class Service:
     def agent_list(self, backend: Engine, include_closed: bool = False):
         raw = [a for a in self.store.agents(include_closed) if a["backend"] == backend]
         settings = self.store.settings() if raw else None
-        needs_catalog = bool(raw) and (
+        needs_conflict_catalog = bool(raw) and (
             settings.mcp_only
             or (
                 backend == "agy" and (self.store.paths.project / ".agents/mcp_config.json").exists()
             )
         )
+        prepared = []
+        needs_mcp_files = False
+        for a in raw:
+            profile = a.pop("profile")
+            acl = narrow(settings.permissions, Profile.model_validate(profile).permissions)
+            native = native_tools(backend, settings, acl, a["deny_write"])
+            if not NATIVE_FILE_TOOLS[backend].intersection(native):
+                needs_mcp_files = True
+            prepared.append((a, profile, acl, native))
         catalog, workspace, catalog_error = {}, set(), None
-        if needs_catalog:
+        if needs_conflict_catalog or needs_mcp_files:
             try:
                 catalog, workspace = read_catalog(self.store.paths.project)
             except HubError as exc:
                 catalog_error = exc.payload()
         agents = []
-        for a in raw:
-            profile = a.pop("profile")
-            conflict = catalog_error
-            if needs_catalog and not catalog_error:
-                acl = narrow(settings.permissions, Profile.model_validate(profile).permissions)
-                servers = mounted_servers(settings, acl, catalog, a["deny_write"])
+        for a, profile, acl, native in prepared:
+            servers = (
+                mounted_servers(settings, acl, catalog, a["deny_write"])
+                if (needs_conflict_catalog or needs_mcp_files) and not catalog_error
+                else {}
+            )
+            conflict = catalog_error if needs_conflict_catalog else None
+            if needs_conflict_catalog and not catalog_error:
                 conflict = myai_conflict(settings, servers)
                 if not conflict and backend == "agy" and workspace:
                     conflict = workspace_conflict(workspace, servers, self.store.paths.project)
-            agents.append({**a, "model": profile["models"].get(backend), "conflict": conflict})
+            ft = file_tools_state(backend, native, servers, self.store.probe_result)
+            agents.append(
+                {
+                    **a,
+                    "model": profile["models"].get(backend),
+                    "conflict": conflict,
+                    "file_tools": ft,
+                }
+            )
         result: Object = {"agents": agents}
-        if catalog_error:
+        if needs_conflict_catalog and catalog_error:
             result["warnings"] = [catalog_error["message"]]
         return result
 
     def agent_get(self, backend: Engine, agent_id: Label):
-        """Return agent details, effective permissions, conflict, and active session's last_turn."""
+        """Return agent details, effective permissions, conflict, file_tools, and active session's last_turn."""
         a = self.store.agent(agent_id)
-        effective = plan_for(self.store, a, enforce=False).public()
+        plan = plan_for(self.store, a, enforce=False)
+        effective = plan.public()
         return {
             **a,
             "effective": effective,
             "conflict": effective["conflict"],
+            "file_tools": plan.file_tools,
             "last_turn": self.store.last_turn(agent_id, a["active_session_id"]),
         }
 
@@ -212,11 +235,12 @@ class Service:
             "deny_write": bool(preset and preset["deny_write"]),
         }
         plan = plan_for(self.store, config)
-        await require_files(plan)
+        warnings = await verify_file_tools(self.store, plan)
         return {
             **self.store.create(profile.name, config, source=_SOURCE.get()),
             "effective": plan.public(),
-            "warnings": plan_warnings(plan),
+            "file_tools": plan.file_tools,
+            "warnings": warnings,
         }
 
     async def _dispatch_send(
@@ -232,7 +256,7 @@ class Service:
         agent = self.store.agent(agent_id)
         plan = plan_for(self.store, agent)
         if not verified:
-            await require_files(plan)
+            await require_files(plan, self.store)
         if interrupt and (key := agent["active_turn_id"]):
             self.store.cancel(agent_id, key)
             await jobs.wait_for(self.store, agent_id, key, 10)
@@ -259,7 +283,7 @@ class Service:
         turn = await self._dispatch_send(
             a["agent_id"], prompt, wait, timeout_sec, False, verified=True
         )
-        return {**turn, "warnings": a["warnings"]}
+        return {**turn, "warnings": a["warnings"], "file_tools": a["file_tools"]}
 
     async def agent_send(
         self,
@@ -313,7 +337,7 @@ class Service:
         self, backend: Engine, agent_id: Label, wait: bool = True, timeout_sec: Timeout = 120
     ):
         plan = plan_for(self.store, self.store.agent(agent_id))
-        await require_files(plan)
+        await require_files(plan, self.store)
         key = jobs.start(self.store, agent_id, "", "compact", source=_SOURCE.get())
         return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
 

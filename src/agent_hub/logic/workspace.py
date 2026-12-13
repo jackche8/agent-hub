@@ -6,6 +6,7 @@ import hashlib
 import os
 import stat
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 BUDGET_SEC = 10.0
 MAX_HASH_BYTES = 1024 * 1024
 _LS_BATCH = 200
+TIMEOUT_REASON = "工作区指纹采集超时（超过 10 秒预算），未检测工作区变化"
 
 
 class _BudgetExceeded(Exception):
@@ -152,10 +154,27 @@ def _path_digest(
     return h.hexdigest()
 
 
-def snapshot(
-    project: Path, *, budget: float = BUDGET_SEC, max_hash_bytes: int = MAX_HASH_BYTES
-) -> Probe:
-    deadline = time.monotonic() + budget
+def _run_with_budget(budget: float, func, *args, fallback):
+    if budget <= 0:
+        return fallback
+    done = threading.Event()
+    box: list = []
+
+    def runner():
+        try:
+            box.append(func(*args))
+        except Exception:
+            box.append(None)
+        finally:
+            done.set()
+
+    threading.Thread(target=runner, daemon=True).start()
+    if not done.wait(timeout=budget):
+        return fallback
+    return box[0]
+
+
+def _snapshot_sync(project: Path, deadline: float, max_hash_bytes: int) -> Probe:
     try:
         inside = _git(project, deadline, "rev-parse", "--is-inside-work-tree")
         if inside.returncode != 0:
@@ -198,13 +217,28 @@ def snapshot(
             )
         )
     except _BudgetExceeded:
-        return Probe(reason="工作区指纹采集超时（超过 10 秒预算），未检测工作区变化")
+        return Probe(reason=TIMEOUT_REASON)
     except _GitUnavailable:
         return Probe(reason="git 不可用，未检测工作区变化")
     except _RepoCorrupt:
         return Probe(reason="Git 仓库损坏或状态异常，未检测工作区变化")
     except Exception:
         return Probe(reason="工作区检测异常，未检测工作区变化")
+
+
+def snapshot(
+    project: Path, *, budget: float = BUDGET_SEC, max_hash_bytes: int = MAX_HASH_BYTES
+) -> Probe:
+    deadline = time.monotonic() + budget
+    result = _run_with_budget(
+        budget,
+        _snapshot_sync,
+        project,
+        deadline,
+        max_hash_bytes,
+        fallback=Probe(reason=TIMEOUT_REASON),
+    )
+    return result if isinstance(result, Probe) else Probe(reason="工作区检测异常，未检测工作区变化")
 
 
 def _committed_paths(
@@ -237,17 +271,15 @@ def _committed_paths(
     return [p for p in res.stdout.split(b"\0") if p]
 
 
-def compare(
-    project: Path, before: Probe | None, *, budget: float = BUDGET_SEC
+def _compare_sync(
+    project: Path, before: Probe, deadline: float, max_hash_bytes: int
 ) -> tuple[list[str] | None, str | None]:
-    if before is None or before.snapshot is None:
-        return None, (before.reason if before and before.reason else "未检测工作区变化")
-    deadline = time.monotonic() + budget
     try:
-        after_probe = snapshot(project, budget=max(0.0, deadline - time.monotonic()))
+        after_probe = _snapshot_sync(project, deadline, max_hash_bytes)
         if after_probe.snapshot is None:
             return None, after_probe.reason or "无法读取 Git 状态，未检测工作区变化"
         b, a = before.snapshot, after_probe.snapshot
+        assert b is not None
         changed_raw = {
             path for path in set(b.files) | set(a.files) if b.files.get(path) != a.files.get(path)
         }
@@ -262,10 +294,32 @@ def compare(
         suffix = f" 等共 {len(names)} 项" if len(names) > 10 else ""
         return names, f"回合期间工作区有变化：{preview}{suffix}"
     except _BudgetExceeded:
-        return None, "工作区指纹采集超时（超过 10 秒预算），未检测工作区变化"
+        return None, TIMEOUT_REASON
     except _GitUnavailable:
         return None, "git 不可用，未检测工作区变化"
     except _RepoCorrupt:
         return None, "Git 仓库损坏或状态异常，未检测工作区变化"
     except Exception:
         return None, "工作区检测异常，未检测工作区变化"
+
+
+def compare(
+    project: Path,
+    before: Probe | None,
+    *,
+    budget: float = BUDGET_SEC,
+    max_hash_bytes: int = MAX_HASH_BYTES,
+) -> tuple[list[str] | None, str | None]:
+    if before is None or before.snapshot is None:
+        return None, (before.reason if before and before.reason else "未检测工作区变化")
+    deadline = time.monotonic() + budget
+    result = _run_with_budget(
+        budget,
+        _compare_sync,
+        project,
+        before,
+        deadline,
+        max_hash_bytes,
+        fallback=(None, TIMEOUT_REASON),
+    )
+    return result if result is not None else (None, "工作区检测异常，未检测工作区变化")

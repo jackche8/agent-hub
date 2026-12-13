@@ -1,5 +1,8 @@
 """Compile immutable global → preset → agent intersections into native CLI options."""
 
+import hashlib
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
@@ -11,6 +14,7 @@ from .mcp_catalog import allowed
 type Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 type Effort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
 type Mode = Literal["append", "replace"]
+type FileToolsState = Literal["native", "mcp_verified", "mcp_unverified", "none"]
 AGY_SAFE = ["ask_question", "search_web", "update_steps", "read_url_content"]
 DELEGATION = {"define_subagent", "invoke_subagent", "manage_subagents"}
 BUILTINS = {
@@ -149,6 +153,7 @@ class Plan:
     mcp_only: bool
     custom: bool
     conflict: Object | None = None
+    file_tools: FileToolsState = "none"
 
     def public(self):
         return {
@@ -163,6 +168,7 @@ class Plan:
                 n: s["disabled_tools"] for n, s in self.servers.items() if s.get("disabled_tools")
             },
             "conflict": self.conflict,
+            "file_tools": self.file_tools,
         }
 
     def codex_params(self) -> Object:
@@ -305,17 +311,63 @@ def myai_conflict(settings: Settings, servers: Object) -> Object | None:
     return None
 
 
+def spec_digest(spec: Object) -> str:
+    return hashlib.sha256(
+        json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def configured_mcp_files(servers: Object) -> Object | None:
+    spec = servers.get("myai_tools")
+    if spec and any(allowed(spec, t) for t in FILE_TOOLS):
+        return spec
+    return None
+
+
+def file_tools_state(
+    backend: Engine,
+    native: list[str],
+    servers: Object,
+    probe: Callable[[str, str], bool | None] | None = None,
+) -> FileToolsState:
+    if NATIVE_FILE_TOOLS[backend].intersection(native):
+        return "native"
+    spec = configured_mcp_files(servers)
+    if not spec:
+        return "none"
+    verified = probe("myai_tools", spec_digest(spec)) if probe else None
+    if verified is True:
+        return "mcp_verified"
+    if verified is False:
+        return "none"
+    return "mcp_unverified"
+
+
 def has_file_tools(plan: Plan) -> bool:
-    if NATIVE_FILE_TOOLS[plan.backend].intersection(plan.native):
-        return True
-    spec = plan.servers.get("myai_tools")
-    return bool(spec and any(allowed(spec, t) for t in FILE_TOOLS))
+    return bool(
+        NATIVE_FILE_TOOLS[plan.backend].intersection(plan.native)
+        or configured_mcp_files(plan.servers)
+    )
 
 
-def plan_warnings(plan: Plan) -> list[str]:
+def plan_warnings(
+    plan: Plan, *, verified_empty: bool = False, probe_error: str | None = None
+) -> list[str]:
+    native_names = "/".join(sorted(NATIVE_FILE_TOOLS[plan.backend]))
+    if verified_empty:
+        return [
+            f"已检查 myai_tools，该 Agent 没有文件读写工具：当前有效权限未开启内置文件/命令工具（{native_names}），"
+            "且 myai_tools 实际未提供允许的文件工具。如需访问项目文件，请检查项目 .mcp.json 中 myai_tools 的配置和工具权限，"
+            "或改用带文件或终端能力的预设（如 coder、reviewer）。"
+        ]
+    if probe_error:
+        return [
+            f"按配置推断 myai_tools 可能提供文件工具，但探测失败（{probe_error}）；"
+            f"当前有效权限未开启内置文件/命令工具（{native_names}）。如需访问项目文件，"
+            "请检查项目 .mcp.json 中 myai_tools 的服务状态，或改用带文件或终端能力的预设（如 coder、reviewer）。"
+        ]
     if has_file_tools(plan):
         return []
-    native_names = "/".join(sorted(NATIVE_FILE_TOOLS[plan.backend]))
     return [
         f"按配置推断，该 Agent 没有文件读写工具：当前有效权限未开启内置文件/命令工具（{native_names}），"
         "且配置中未包含 myai_tools 的文件工具。如需访问项目文件，请改用带文件或终端能力的预设"
@@ -331,6 +383,7 @@ def compile_plan(
     *,
     deny_write: bool = False,
     strict: bool = True,
+    probe: Callable[[str, str], bool | None] | None = None,
 ) -> Plan:
     mode = profile.mode or settings.mode
     validate_prompt(backend, profile.system_prompt, mode=mode, mcp_only=settings.mcp_only)
@@ -354,4 +407,5 @@ def compile_plan(
         settings.mcp_only,
         custom,
         conflict,
+        file_tools_state(backend, native, servers, probe),
     )

@@ -14,7 +14,7 @@ import {
   time,
   title,
 } from './shared.js'
-import { installDrop } from './projects.js'
+import { installDrop, projectTree } from './projects.js'
 import { drawers } from './drawers.js'
 
 document
@@ -31,8 +31,6 @@ const labels = {
   failed: '失败',
 }
 const state = {
-  agents: [],
-  projects: [],
   current: null,
   operator: null,
   session: null,
@@ -41,12 +39,12 @@ const state = {
   usage: {},
   stamp: null,
 }
+let sidebar
 let seq = 0,
   polling = false,
   refreshing = false,
   lastRefresh = 0
 const current = () => state.current
-const byId = (id) => state.agents.find((a) => a.agent_id === id)
 const invoke = (path, params = {}) =>
   call(path, current().backend, { agent_id: current().agent_id, ...params })
 const draft = $('#draft')
@@ -61,74 +59,25 @@ function setDraft(text) {
   saveDraft()
 }
 function status(a) {
-  return `<span class="dot ${a.status}" title="${labels[a.status]}"></span>`
+  return `<span class="dot ${esc(a.status)}" title="${labels[a.status]}"></span>`
 }
-function createButton(p) {
-  return button(
-    'create',
-    '',
-    'plus',
-    'icon text create-child',
-    `data-project="${p.key}" aria-label="在 ${esc(p.name)} 新建子代理" title="新建子代理"`,
-  )
-}
-function renderProjects() {
-  const filter = $('#filter').value.trim().toLowerCase()
-  const selected = state.projects.find((p) => p.key === state.key)
-  $('#projectCount').textContent = state.projects.length
-  $('#folderName').title = selected?.folder || ''
-  $('#folderName').innerHTML =
-    icon('folder') + '<span class="ellipsis">' + esc(selected?.name || '项目已移除') + '</span>'
-  const others = state.projects.filter(
-    (p) => p.key !== state.key && [p.folder, p.name].join(' ').toLowerCase().includes(filter),
-  )
-  $('#projects').innerHTML = others
-    .map(
-      (p) =>
-        `<div class="project-node"><a class="project-row" data-project="${p.key}" href="?project=${p.key}" title="${esc(p.folder)}">${icon('chevronRight')}${icon('folder')}<span class="ellipsis">${esc(p.name)}</span></a>${createButton(p)}</div>`,
-    )
-    .join('')
-  const matches = state.agents.some((a) =>
-    [a.name, a.model, a.backend].join(' ').toLowerCase().includes(filter),
-  )
-  $('#activeProject').hidden = !!(
-    filter &&
-    !matches &&
-    !selected?.name.toLowerCase().includes(filter)
-  )
-  if ($('#activeProject').hidden && !others.length)
-    $('#projects').innerHTML = '<p class="info">没有符合的项目或 Agent</p>'
-}
-function renderList() {
-  renderProjects()
-  const search = $('#filter').value.toLowerCase().trim()
-  const filter = state.projects
-    .find((p) => p.key === state.key)
-    ?.name.toLowerCase()
-    .includes(search)
-    ? ''
-    : search
-  $('#agents').innerHTML = engines
+function agentRows(agents, filter, project) {
+  return engines
     .map((b) => {
-      const list = state.agents.filter(
+      const list = agents.filter(
         (a) => a.backend === b && [a.name, a.model, b].join(' ').toLowerCase().includes(filter),
       )
       if (!list.length) return ''
       return (
         `<div class="group"><span>${title(b)}</span><span>${list.length}</span></div>` +
         list
-          .map((a) =>
-            button(
-              'select',
-              '',
-              '',
-              'agent ' + (a.agent_id === current()?.agent_id ? 'active' : ''),
-              `data-id="${a.agent_id}"`,
-            ).replace(
-              '</button>',
-              `${logo(b)}<span class="detail"><b>${esc(a.name)}</b><small>${esc(a.model || '默认模型')} · ${labels[a.status]}</small></span>${status(a)}</button>`,
-            ),
-          )
+          .map((a) => {
+            const selected = project === state.key && a.agent_id === current()?.agent_id
+            const model = esc(a.model || '默认模型')
+            return `<button class="agent${selected ? ' active' : ''}" data-action="select" data-project="${project}" data-id="${esc(a.agent_id)}">
+              ${logo(b)}<span class="detail"><b>${esc(a.name)}</b><small>${model}${a.status ? ' · ' + labels[a.status] : ''}</small></span>
+              ${a.status ? status(a) : ''}</button>`
+          })
           .join('')
       )
     })
@@ -193,12 +142,12 @@ async function reload(id = current()?.agent_id, force = false) {
   const request = ++seq
   const results = await Promise.all(engines.map((b) => call('agent/list', b)))
   if (request !== seq) return
-  state.agents = results.flatMap((r) => r.agents)
-  const a = byId(id) || state.agents[0]
+  const agents = results.flatMap((r) => r.agents)
+  const a = agents.find((agent) => agent.agent_id === id) || agents[0]
   const changed = current()?.agent_id !== a?.agent_id
   if (changed) saveDraft()
   state.current = a
-  renderList()
+  sidebar.update(agents)
   $('#loading').hidden = true
   $('#empty').hidden = !!a
   $('#chat').hidden = !a
@@ -309,13 +258,13 @@ async function refresh() {
       renderUsage()
     }),
   )
+  $('#usage').style.minHeight = ''
   refreshing = false
 }
 async function init() {
   const registry = await post('operator/projects', {})
   state.key = projectKey || registry.default
-  state.projects = registry.projects
-  renderProjects()
+  sidebar = projectTree(registry.projects, state.key, agentRows)
   const saved = sessionStorage.getItem('agent-hub:' + state.key)
   if (saved) state.drafts = new Map(JSON.parse(saved))
   state.operator = await post('operator/settings', {})
@@ -323,9 +272,6 @@ async function init() {
   document.title = state.operator.project + ' · Agent Hub'
   refresh()
   await reload(sessionStorage.getItem('last-agent:' + state.key), true)
-  const project = state.projects.find((p) => p.key === state.key)
-  if (project && !$('#activeProject .create-child'))
-    $('#activeProject').insertAdjacentHTML('beforeend', createButton(project))
   if (location.hash === '#new-agent') {
     history.replaceState(null, '', location.pathname + location.search)
     await guarded(() => actions.create({}))
@@ -336,8 +282,16 @@ const actions = {
   refresh,
   rollback,
   send,
-  menu: () => document.body.classList.toggle('open'),
-  select: ({ id }) => {
+  menu: () => {
+    document.body.classList.toggle('open')
+    sidebar?.restoreScroll()
+  },
+  select: ({ id, project }) => {
+    if (project !== state.key) {
+      sessionStorage.setItem('last-agent:' + project, id)
+      location.assign('?project=' + project)
+      return
+    }
     document.body.classList.remove('open')
     return reload(id, true)
   },
@@ -356,10 +310,6 @@ document.addEventListener('click', (e) => {
   const fn = actions[control.dataset.action]
   if (fn) guarded(() => fn(control.dataset), control.tagName === 'BUTTON' ? control : null)
 })
-$('#filter').oninput = () => {
-  $('#activeProject details').open = true
-  renderList()
-}
 draft.oninput = () => setDraft(draft.value)
 draft.onkeydown = (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {

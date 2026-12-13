@@ -297,23 +297,20 @@ nav button:last-child svg {
 .project-node .create-child:hover {
   background: #d8e8e1;
 }
-.project-row,
-#folderName {
+.project-row {
   display: flex;
   align-items: center;
   gap: 9px;
   min-width: 0;
-}
-.project-row {
   padding: 9px 42px 9px 8px;
   min-height: 41px;
   color: #374845;
   text-decoration: none;
   border-radius: 8px;
   font-size: 13px;
-  list-style: none;
 }
-.project-row svg {
+.project-row svg,
+.branch > svg {
   width: 15px;
   height: 15px;
   flex-shrink: 0;
@@ -323,47 +320,43 @@ a.project-row:hover {
   background: #eaf0ed;
 }
 summary.project-row {
-  font-size: 14px;
   font-weight: 600;
   color: var(--teal);
   background: #ebf1ee;
 }
-summary.project-row:before {
-  content: '';
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  transform: rotate(-45deg);
-  border: solid currentColor;
-  border-width: 0 1.5px 1.5px 0;
-  margin: 0 5px 0 4px;
+.project-node summary {
+  list-style: none;
 }
-details[open] > summary.project-row:before {
-  transform: rotate(45deg);
-  margin-bottom: 3px;
+.branch > svg {
+  position: absolute;
+  left: 8px;
+  top: 13px;
 }
-#activeProject {
-  margin-bottom: 6px;
+.branch > a {
+  padding-left: 32px;
+}
+.project-node details[open] > summary > svg:first-child {
+  transform: rotate(90deg);
 }
 .project-body:not(:empty) {
   margin: 0 0 0 15px;
   border-left: 1px solid #dce5e2;
   padding: 0 0 6px 7px;
 }
-#agents .group {
+.project-body .group {
   padding-top: 10px;
 }
-#agents .agent {
+.project-body .agent {
   padding: 8px;
 }
-#agents .logo {
+.project-body .logo {
   height: 27px;
   width: 27px;
 }
-#agents .agent.active {
+.project-body .agent.active {
   background: #dbede6;
 }
-#agents .agent .detail {
+.project-body .agent .detail {
   flex: 1;
 }
 .group {

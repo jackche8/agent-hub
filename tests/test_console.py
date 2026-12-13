@@ -243,6 +243,8 @@ async def test_project_navigation(page, managed, console):
             "/api/mcp/catalog", headers={"X-Agent-Project": key}, json={"backend": "agy"}
         )
         assert not catalog.json()["servers"]
+    await page.fill("#filter", str(path))
+    await expect(page.locator("a.project-row")).to_be_hidden()
     await page.get_by_role("button", name="在 B 新建子代理").click()
     await expect(page.locator("#warning")).to_contain_text("当前项目未接入 myai_tools")
     await page.locator('#backend [value="codex"]').check()
@@ -262,6 +264,72 @@ async def test_project_navigation(page, managed, console):
     await expect(page.locator("#agents")).to_contain_text("B only")
     await expect(page.locator("#projectCount")).to_have_text("2")
     assert (path / "README.md").read_text() == "untouched"
+
+
+async def test_project_positions(page, paths, console):
+    # Keep the quota panel height deterministic while the project list scrolls.
+    await page.route(
+        "**/api/hub/usage",
+        lambda route: route.fulfill(json={"status": "error", "error": {"message": "offline"}}),
+    )
+    names = [f"Project {i:02}" for i in range(18)]
+    for name in names:
+        folder = paths.project.parent / name
+        folder.mkdir()
+        result = await page.request.post(
+            console + "/api/operator/project_add", data={"path": str(folder)}
+        )
+        assert result.ok
+        if name == "Project 16":
+            key = (await result.json())["key"]
+            agent = await page.request.post(
+                console + "/api/agent/create",
+                headers={"X-Agent-Project": key},
+                data={"backend": "agy", "params": {"name": "First agent"}},
+            )
+            assert agent.ok
+    await page.goto(console)
+    await expect(page.locator("#empty")).to_be_visible()
+    rows = page.locator("#tree .project-row")
+    order = [*reversed(names), "A"]
+    await expect(rows).to_have_text(order)
+
+    async def select(name):
+        row = rows.filter(has_text=name)
+        await row.scroll_into_view_if_needed()
+        before = await row.locator(".ellipsis").bounding_box()
+        await row.click()
+        await expect(page.locator("#folderName")).to_have_text(name)
+        await expect(page.locator("#loading")).to_be_hidden()
+        if await page.locator("#menu").is_visible():
+            await page.locator("#menu").click()
+        await expect(rows).to_have_text(order)
+        after = await row.locator(".ellipsis").bounding_box()
+        assert after["x"] == before["x"]
+        assert after["y"] == before["y"]
+
+    await select("Project 16")
+    await expect(page.locator("#chatbar")).to_contain_text("First agent")
+    await select("Project 15")
+    await expect(page.locator("#empty")).to_be_visible()
+    branch = page.locator(".project-node").filter(has_text="Project 16")
+    toggle = branch.locator("summary > svg")
+    await toggle.click()
+    await expect(branch.locator(".agent")).to_be_hidden()
+    await toggle.click()
+    await branch.get_by_role("button", name="First agent").click()
+    await expect(page.locator("#folderName")).to_have_text("Project 16")
+    await expect(page.locator("#chatbar")).to_contain_text("First agent")
+    await select("Project 03")
+    await page.fill("#filter", "Project 0")
+    await select("Project 07")
+    await expect(page.locator("#filter")).to_have_value("Project 0")
+    await page.fill("#filter", "missing-project")
+    await expect(page.get_by_text("没有符合的项目或 Agent")).to_be_visible()
+    await page.fill("#filter", "")
+    await page.set_viewport_size({"width": 375, "height": 740})
+    await page.locator("#menu").click()
+    await select("Project 01")
 
 
 async def test_native_directory_drop(page, paths, console):

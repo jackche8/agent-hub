@@ -1,4 +1,6 @@
+import json
 import os
+import re
 from pathlib import Path
 
 from conftest import ask, bridge
@@ -10,6 +12,11 @@ async def shot(page, name):
         await page.screenshot(path=Path(folder) / (name + ".png"))
 
 
+def node(page, name):
+    label = page.locator(".project-row .name").filter(has_text=re.compile(f"^{re.escape(name)}$"))
+    return page.locator("#tree .project-node").filter(has=label)
+
+
 async def test_drawers_and_mobile(page, managed, console):
     folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
     folder.mkdir(parents=True)
@@ -17,7 +24,7 @@ async def test_drawers_and_mobile(page, managed, console):
     await page.goto(console)
     await expect(page.locator("#empty")).to_be_visible()
     await shot(page, "start")
-    await page.locator('nav [data-action="settings"]').click()
+    await page.locator('.rail-head [data-action="settings"]').click()
     await page.locator("#only").check()
     await page.locator("#native summary").first.click()
     await expect(page.locator('[data-key="run_command"]')).to_be_disabled(timeout=23000)
@@ -26,7 +33,7 @@ async def test_drawers_and_mobile(page, managed, console):
     await page.locator('.tools-area [data-key="fs_delete"]').uncheck()
     await page.locator("#actions .primary").click()
     await expect(page.locator("#drawer")).not_to_be_visible()
-    await page.locator('nav [data-action="presets"]').click()
+    await page.locator('.rail-head [data-action="presets"]').click()
     await page.locator('[data-action="import"]').click()
     await expect(page.locator(".preset h3")).to_contain_text("coder")
     await page.locator('#panel [data-action="edit"]').first.click()
@@ -43,7 +50,7 @@ async def test_drawers_and_mobile(page, managed, console):
     await expect(row).to_have_count(0)
     for i, backend in enumerate(("agy", "codex")):
         if i:
-            await page.locator('nav [data-action="presets"]').click()
+            await page.locator('.rail-head [data-action="presets"]').click()
         await page.locator('.preset [data-action="create"]').click()
         await page.locator(f'#backend [value="{backend}"]').check()
         await expect(page.locator("#prompt")).to_have_value("Say hello")
@@ -53,6 +60,7 @@ async def test_drawers_and_mobile(page, managed, console):
         await page.locator("#actions .primary").click()
         await expect(page.locator("#chatbar")).to_contain_text(backend + " coder")
     await expect(page.locator(".agent")).to_have_count(2)
+    await expect(page.locator(".agent .src.console")).to_have_text(["控制台"] * 2)
     await shot(page, "conversation")
     await page.set_viewport_size({"width": 375, "height": 740})
     await page.locator("#menu").click()
@@ -98,7 +106,8 @@ async def test_create_from_project_plus(page, managed, console):
     await page.locator("#actions .primary").click()
     await expect(page.locator("#chatbar")).to_contain_text("编码员")
     await page.locator("#menu").click()
-    await expect(page.locator("#agents .group")).to_have_text("Codex1")
+    await expect(page.locator("#agents .agent")).to_have_count(1)
+    await expect(page.locator("#agents .agent")).to_contain_text("编码员")
     await expect(page.locator("#agents [data-action=create]")).to_have_count(0)
     async with bridge(managed) as client:
         (a,) = (await ask(client, "agent", "list", "codex"))["agents"]
@@ -117,7 +126,7 @@ async def test_global_role_console(page, managed, console):
     for name in ("coder", "frontend", "reviewer"):
         (folder / f"{name}.md").write_text(f"---\nname: {name}\n---\nOriginal {name}")
     await page.goto(console)
-    await page.locator('nav [data-action="presets"]').click()
+    await page.locator('.rail-head [data-action="presets"]').click()
     await page.locator('[data-action="import"]').click()
     await expect(page.locator(".preset .tag")).to_have_text(["全局"] * 3)
     frontend = page.locator(".preset").filter(has_text="前端")
@@ -163,23 +172,26 @@ async def test_rollback_in_console(page, paths, console):
             await ask(client, "agent", "cancel", backend, **args)
             await ask(client, "agent", "wait", backend, **args)
     await page.goto(console)
+    await expect(page.locator(".agent .src.mcp")).to_have_count(2)
     for i in range(2):
         await page.locator(".agent").nth(i).click()
         await expect(page.locator(".user")).to_have_count(1)
+        await expect(page.locator(".sender.mcp")).to_have_text("MCP 调用")
+        await expect(page.locator(".q.user.mcp")).to_have_count(1)
         if not i:
-            await page.locator('nav [data-action="settings"]').click()
+            await page.locator('.rail-head [data-action="settings"]').click()
             await page.locator("#only").check()
             await page.locator("#actions .primary").click()
             await page.locator('[data-action="rollback"]').click()
             await expect(page.locator("#toast")).to_contain_text("无法回退")
             await expect(page.locator(".user")).to_have_count(1)
-            await page.locator('nav [data-action="settings"]').click()
+            await page.locator('.rail-head [data-action="settings"]').click()
             await page.locator("#only").uncheck()
             await page.locator("#actions .primary").click()
         await page.locator('[data-action="rollback"]').click()
         await expect(page.locator("#draft")).to_have_value(original)
         await expect(page.locator(".user")).to_have_count(0)
-    await page.locator('nav [data-action="settings"]').click()
+    await page.locator('.rail-head [data-action="settings"]').click()
     await page.locator("#only").check()
     await expect(page.locator("#warning")).to_be_visible()
     await page.locator("#actions .primary").click()
@@ -195,14 +207,23 @@ async def test_usage_refresh(page, console):
         "request", lambda req: urls.append(req.url) if req.url.endswith("/api/hub/usage") else None
     )
     await page.goto(console)
-    await expect(page.locator("#usage")).to_contain_text("更新失败", timeout=42000)
+    codex = page.locator("#usage .qs-item").filter(has_text="Codex")
+    await expect(codex).to_contain_text("失败", timeout=42000)
     assert len(urls) == 2
     # The clean Codex home is signed out. No previous numbers may remain on failure.
-    await expect(page.locator("#usage .window").filter(has_text="Codex")).not_to_contain_text("%")
-    await expect(page.locator("#usage")).not_to_contain_text("更新中", timeout=42000)
-    await page.locator('[data-action="refresh"]').click()
-    await expect(page.locator("#usage")).not_to_contain_text("更新中", timeout=42000)
+    await expect(codex).not_to_contain_text("%")
+    await page.locator("#usage").click()
+    await expect(page.locator("#usage")).to_have_attribute("aria-expanded", "true")
+    details = page.locator("#quotaBody")
+    await expect(details.locator('[data-backend="codex"]')).to_contain_text("更新失败")
+    await expect(details.locator('[data-backend="codex"]')).not_to_contain_text("%")
+    await expect(details).not_to_contain_text("更新中", timeout=42000)
+    await page.locator('#quotaPop .qp-head [data-action="refresh"]').click()
+    await expect(details).not_to_contain_text("更新中", timeout=42000)
     assert len(urls) == 4
+    await page.keyboard.press("Escape")
+    await expect(page.locator("#quotaPop")).to_be_hidden()
+    await expect(page.locator("#usage")).to_have_attribute("aria-expanded", "false")
     async with page.expect_request("**/api/hub/usage"):
         await page.clock.fast_forward(30 * 60 * 1000)
     await page.wait_for_timeout(150)
@@ -218,15 +239,20 @@ async def test_project_navigation(page, managed, console):
     await page.goto(console)
     await expect(page.locator("#folderName")).to_have_text("A")
     await expect(page.locator("#agents .agent")).to_have_count(2)
+    await expect(page.locator("#agents .src.mcp")).to_have_count(2)
+    # The newest agent opens first.
+    await expect(page.locator("#chatbar")).to_contain_text("A Codex")
     await page.fill("#draft", "A private draft")
     await shot(page, "tree")
-    await expect(page.locator("a.project-row")).to_have_count(0)
+    await expect(page.locator("#tree .project-row")).to_have_count(1)
+    # Switching projects never reloads the page.
+    await page.evaluate("window.stay = true")
     path = managed.project.parent / "B"
     await page.locator("#rail").drop({"data": {"text/uri-list": path.as_uri()}})
 
     await expect(page.locator("#folderName")).to_have_text("B")
     await expect(page.locator("#empty")).to_be_visible()
-    assert not await page.locator(".agent").count()
+    await expect(page.locator("#agents .agent")).to_have_count(0)
     key = page.url.split("?project=")[-1]
     async with httpx.AsyncClient(base_url=console, trust_env=False) as http:
         result = await http.post(
@@ -244,35 +270,47 @@ async def test_project_navigation(page, managed, console):
         )
         assert not catalog.json()["servers"]
     await page.fill("#filter", str(path))
-    await expect(page.locator("a.project-row")).to_be_hidden()
+    await expect(page.locator("#tree .project-row .name")).to_have_text(["B"])
     await page.get_by_role("button", name="在 B 新建子代理").click()
     await expect(page.locator("#warning")).to_contain_text("当前项目未接入 myai_tools")
     await page.locator('#backend [value="codex"]').check()
     await page.fill("#name", "B only")
     await page.locator("#actions .primary").click()
     await expect(page.locator("#draft")).to_have_value("")
-    await page.locator("a.project-row").filter(has_text="A").click()
+    await expect(page.locator("#filter")).to_have_value("")
+    await page.locator("#tree .agent").filter(has_text="A Codex").click()
+    await expect(page.locator("#folderName")).to_have_text("A")
     await expect(page.locator("#draft")).to_have_value("A private draft")
     await expect(page.locator("#agents")).not_to_contain_text("B only")
+    await page.go_back()
+    await expect(page.locator("#folderName")).to_have_text("B")
+    await expect(page.locator("#chatbar")).to_contain_text("B only")
+    await page.go_forward()
+    await expect(page.locator("#folderName")).to_have_text("A")
+    await expect(page.locator("#draft")).to_have_value("A private draft")
+    assert await page.evaluate("window.stay === true")
     await shot(page, "tree-added")
-    await page.locator(".sidebar-title [data-action=addProject]").click()
+    await page.locator(".rail-head [data-action=addProject]").click()
     await page.fill("#projectPath", str(path / "README.md"))
     await page.locator("#actions .primary").click()
     await expect(page.locator("#problem")).to_contain_text("目录")
     await page.fill("#projectPath", str(path))
     await page.locator("#actions .primary").click()
+    await expect(page.locator("#folderName")).to_have_text("B")
     await expect(page.locator("#agents")).to_contain_text("B only")
     await expect(page.locator("#projectCount")).to_have_text("2")
+    assert await page.evaluate("window.stay === true")
     assert (path / "README.md").read_text() == "untouched"
 
 
-async def test_project_positions(page, paths, console):
-    # Keep the quota panel height deterministic while the project list scrolls.
+async def test_project_tree(page, paths, console):
+    # Keep the quota strip deterministic while the project list scrolls.
     await page.route(
         "**/api/hub/usage",
         lambda route: route.fulfill(json={"status": "error", "error": {"message": "offline"}}),
     )
     names = [f"Project {i:02}" for i in range(18)]
+    keys = {}
     for name in names:
         folder = paths.project.parent / name
         folder.mkdir()
@@ -280,56 +318,144 @@ async def test_project_positions(page, paths, console):
             console + "/api/operator/project_add", data={"path": str(folder)}
         )
         assert result.ok
-        if name == "Project 16":
-            key = (await result.json())["key"]
-            agent = await page.request.post(
-                console + "/api/agent/create",
-                headers={"X-Agent-Project": key},
-                data={"backend": "agy", "params": {"name": "First agent"}},
-            )
-            assert agent.ok
+        keys[name] = (await result.json())["key"]
+    for name, agent in (("Project 16", "First agent"), ("Project 03", "Hidden helper")):
+        created = await page.request.post(
+            console + "/api/agent/create",
+            headers={"X-Agent-Project": keys[name]},
+            data={"backend": "agy", "params": {"name": agent}},
+        )
+        assert created.ok
+    broken = {keys["Project 05"]}
+
+    async def agents(route):
+        if route.request.headers.get("x-agent-project") in broken:
+            await route.fulfill(json={"status": "error", "error": {"message": "列表暂不可用"}})
+        else:
+            await route.continue_()
+
+    await page.route("**/api/agent/list", agents)
     await page.goto(console)
     await expect(page.locator("#empty")).to_be_visible()
-    rows = page.locator("#tree .project-row")
+    names_shown = page.locator("#tree .project-row .name")
     order = [*reversed(names), "A"]
-    await expect(rows).to_have_text(order)
+    await expect(names_shown).to_have_text(order)
+    await page.evaluate("window.stay = true")
 
-    async def select(name):
-        row = rows.filter(has_text=name)
-        await row.scroll_into_view_if_needed()
-        before = await row.locator(".ellipsis").bounding_box()
-        await row.click()
-        await expect(page.locator("#folderName")).to_have_text(name)
-        await expect(page.locator("#loading")).to_be_hidden()
-        if await page.locator("#menu").is_visible():
-            await page.locator("#menu").click()
-        await expect(rows).to_have_text(order)
-        after = await row.locator(".ellipsis").bounding_box()
-        assert after["x"] == before["x"]
-        assert after["y"] == before["y"]
-
-    await select("Project 16")
-    await expect(page.locator("#chatbar")).to_contain_text("First agent")
-    await select("Project 15")
-    await expect(page.locator("#empty")).to_be_visible()
-    branch = page.locator(".project-node").filter(has_text="Project 16")
-    toggle = branch.locator("summary > svg")
-    await toggle.click()
-    await expect(branch.locator(".agent")).to_be_hidden()
-    await toggle.click()
-    await branch.get_by_role("button", name="First agent").click()
+    # Branches load on first expansion. Choosing an agent switches project in place.
+    first = node(page, "Project 16")
+    row = first.locator(".project-row")
+    before = await row.bounding_box()
+    await row.click()
+    await expect(row).to_have_attribute("aria-expanded", "true")
+    await first.get_by_role("button", name="First agent").click()
     await expect(page.locator("#folderName")).to_have_text("Project 16")
     await expect(page.locator("#chatbar")).to_contain_text("First agent")
-    await select("Project 03")
-    await page.fill("#filter", "Project 0")
-    await select("Project 07")
-    await expect(page.locator("#filter")).to_have_value("Project 0")
+    assert keys["Project 16"] in page.url
+    await expect(names_shown).to_have_text(order)
+    after = await row.bounding_box()
+    assert (after["x"], after["y"]) == (before["x"], before["y"])
+    await row.click()
+    await expect(first.locator(".agent")).to_have_count(0)
+    await row.click()
+    await expect(first.locator(".agent.active")).to_have_count(1)
+
+    empty = node(page, "Project 15")
+    await empty.locator(".project-row").click()
+    await expect(empty.locator(".branch-state")).to_contain_text("还没有 Agent")
+    await empty.locator(".branch-state").get_by_role("button", name="新建").click()
+    await expect(page.locator("#heading")).to_have_text("新建子代理 · Project 15")
+    await expect(page.locator("#folderName")).to_have_text("Project 15")
+    await page.keyboard.press("Escape")
+    await expect(page.locator("#empty")).to_be_visible()
+
+    failed = node(page, "Project 05")
+    await failed.locator(".project-row").click()
+    await expect(failed.locator(".branch-state.error")).to_contain_text("列表暂不可用")
+    broken.clear()
+    await failed.get_by_role("button", name="重试").click()
+    await expect(failed.locator(".branch-state")).to_contain_text("还没有 Agent")
+
+    # Search also covers projects that were never expanded.
+    await page.fill("#filter", "helper")
+    await expect(page.locator("#tree .project-node")).to_have_count(1)
+    await expect(node(page, "Project 03").locator(".agent")).to_contain_text("Hidden helper")
     await page.fill("#filter", "missing-project")
     await expect(page.get_by_text("没有符合的项目或 Agent")).to_be_visible()
     await page.fill("#filter", "")
+    await page.locator('#sources [data-source="mcp"]').click()
+    await expect(page.locator("#noMatches")).to_be_visible()
+    await page.locator('#sources [data-source="console"]').click()
+    await expect(page.locator("#tree .agent .name")).to_have_text(["First agent", "Hidden helper"])
+    await page.locator('#sources [data-source="all"]').click()
+    await expect(page.locator("#noMatches")).to_be_hidden()
+
+    # Running agents breathe. Reduced motion keeps a static highlight.
+    probe_html = '<i id="probe" class="dot running"></i>'
+    await page.evaluate("html => document.body.insertAdjacentHTML('beforeend', html)", probe_html)
+    probe = page.locator("#probe")
+    assert await probe.evaluate("el => getComputedStyle(el).animationName") == "breathe"
+    await page.emulate_media(reduced_motion="reduce")
+    assert await probe.evaluate("el => getComputedStyle(el).animationName") == "none"
+    assert await probe.evaluate("el => getComputedStyle(el).boxShadow") != "none"
+    await page.emulate_media(reduced_motion="no-preference")
+
     await page.set_viewport_size({"width": 375, "height": 740})
+    await expect(page.locator("#rail")).to_be_hidden()
     await page.locator("#menu").click()
-    await select("Project 01")
+    hidden = node(page, "Project 03")
+    await hidden.locator(".project-row").click()
+    await hidden.get_by_role("button", name="Hidden helper").click()
+    await expect(page.locator("#folderName")).to_have_text("Project 03")
+    await expect(page.locator("#rail")).to_be_hidden()
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert await page.evaluate("window.stay === true")
+
+
+async def test_lost_agent_and_conflict(page, paths, console):
+    async def api(path, backend, **params):
+        result = await page.request.post(
+            console + "/api/" + path, data={"backend": backend, "params": params}
+        )
+        assert result.ok
+        body = await result.json()
+        assert body.get("status") != "error", body
+        return body
+
+    await api("agent/create", "codex", name="Keeper")
+    gone = await api("agent/create", "codex", name="Short lived")
+    await page.goto(console)
+    await page.locator(".agent").filter(has_text="Short lived").click()
+    await expect(page.locator("#chatbar")).to_contain_text("Short lived")
+    await api("agent/delete", "codex", agent_id=gone["agent_id"])
+    banner = page.locator("#banner")
+    await expect(banner).to_contain_text("「Short lived」已关闭或删除", timeout=10000)
+    await expect(page.locator("#chatbar")).to_contain_text("已不可用")
+    await expect(page.locator("#tree .agent")).to_have_count(1)
+    await expect(page.locator("#send")).to_be_disabled()
+    # Later polls keep the notice and never pick another agent.
+    async with page.expect_request("**/api/agent/list"):
+        pass
+    await expect(page.locator(".agent.active")).to_have_count(0)
+    await expect(banner).to_contain_text("已关闭或删除")
+    await shot(page, "lost")
+    await page.locator(".agent").filter(has_text="Keeper").click()
+    await expect(banner).to_be_empty()
+    await expect(page.locator("#send")).to_be_enabled()
+
+    # A workspace server the agent excludes makes AGY unsafe to run.
+    await api("agent/create", "agy", name="Agy worker", permissions={"mcp_servers": []})
+    workspace = paths.project / ".agents/mcp_config.json"
+    workspace.parent.mkdir(exist_ok=True)
+    workspace.write_text(json.dumps({"mcpServers": {"stray": {"command": "unused"}}}))
+    await page.locator(".agent").filter(has_text="Agy worker").click()
+    await expect(banner).to_contain_text("配置冲突，暂时无法运行")
+    await expect(banner).to_contain_text("stray")
+    await expect(page.locator(".agent .conflict")).to_have_count(1)
+    await banner.get_by_role("button", name="查看详情").click()
+    await expect(page.locator(".conflict-box")).to_contain_text("stray")
+    await expect(page.locator("#panel")).to_contain_text("冲突解决前不会启动")
+    await expect(page.locator("#panel")).not_to_contain_text("已加载 MCP")
 
 
 async def test_native_directory_drop(page, paths, console):
@@ -354,7 +480,7 @@ async def test_native_directory_drop(page, paths, console):
     await drop(folder)
     await expect(page.locator("#folderName")).to_have_text(folder.name)
     await expect(page.locator("#activeProject .create-child")).to_have_count(1)
-    await expect(page.locator("#agents")).to_be_empty()
+    await expect(page.locator("#agents .agent")).to_have_count(0)
     assert not list(folder.iterdir())
     other = paths.project.parent.parent / "other" / folder.name
     other.mkdir(parents=True)

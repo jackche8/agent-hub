@@ -2,6 +2,7 @@ import {
   $,
   button,
   call,
+  dot,
   engines,
   esc,
   guarded,
@@ -11,10 +12,12 @@ import {
   option,
   post,
   projectKey,
+  setProjectKey,
+  sourceOf,
   time,
   title,
 } from './shared.js'
-import { installDrop, projectTree } from './projects.js'
+import { addProject, installDrop, projectTree } from './projects.js'
 import { drawers } from './drawers.js'
 
 document
@@ -31,15 +34,20 @@ const labels = {
   failed: '失败',
 }
 const state = {
+  key: null,
+  projects: [],
+  agents: [],
   current: null,
+  missing: null, // { agent, turns }: the selection was closed or deleted elsewhere.
   operator: null,
   session: null,
   turns: [],
-  drafts: new Map(),
+  drafts: new Map(JSON.parse(sessionStorage.getItem('agent-hub:drafts') || '[]')),
+  last: new Map(),
   usage: {},
   stamp: null,
 }
-let sidebar
+let tree
 let seq = 0,
   polling = false,
   refreshing = false,
@@ -49,67 +57,99 @@ const invoke = (path, params = {}) =>
   call(path, current().backend, { agent_id: current().agent_id, ...params })
 const draft = $('#draft')
 const thread = $('#thread')
+const phone = () => matchMedia('(max-width: 640px)').matches
+const here = () => state.projects.find((p) => p.key === state.key) || { name: state.key, folder: '' }
+const listAgents = async (key) =>
+  (await Promise.all(engines.map((b) => call('agent/list', b, {}, key)))).flatMap((r) => r.agents)
+
 function saveDraft() {
   if (state.session) state.drafts.set(state.session, draft.value)
 }
 function setDraft(text) {
   draft.value = text
   draft.style.height = 'auto'
-  draft.style.height = Math.min(draft.scrollHeight + 4, window.innerHeight * 0.3) + 'px'
+  draft.style.height = Math.min(draft.scrollHeight + 2, window.innerHeight * 0.3) + 'px'
   saveDraft()
 }
-function status(a) {
-  return `<span class="dot ${esc(a.status)}" title="${labels[a.status]}"></span>`
-}
-function agentRows(agents, filter, project) {
-  return engines
-    .map((b) => {
-      const list = agents.filter(
-        (a) => a.backend === b && [a.name, a.model, b].join(' ').toLowerCase().includes(filter),
-      )
-      if (!list.length) return ''
-      return (
-        `<div class="group"><span>${title(b)}</span><span>${list.length}</span></div>` +
-        list
-          .map((a) => {
-            const selected = project === state.key && a.agent_id === current()?.agent_id
-            const model = esc(a.model || '默认模型')
-            return `<button class="agent${selected ? ' active' : ''}" data-action="select" data-project="${project}" data-id="${esc(a.agent_id)}">
-              ${logo(b)}<span class="detail"><b>${esc(a.name)}</b><small>${model}${a.status ? ' · ' + labels[a.status] : ''}</small></span>
-              ${a.status ? status(a) : ''}</button>`
-          })
-          .join('')
-      )
-    })
-    .join('')
+const menu = () =>
+  `<button id="menu" class="icon mobile" data-action="menu" aria-label="项目与 Agent" title="项目与 Agent">${icon('menu')}</button>`
+const place = () =>
+  `<span class="proj-name" id="folderName" title="${esc(here().folder)}">${esc(here().name)}</span>`
+
+// Right side without a live agent: empty project, nothing chosen, or a lost selection (R5).
+function paint() {
+  const m = state.missing
+  $('#bottom').hidden = !m
+  if (m) {
+    const a = m.agent
+    $('#chatbar').innerHTML = `${menu()}<div class="where">${place()}<span class="slash">/</span>
+      <span class="who">${logo(a.backend)}<b title="${esc(a.name)}">${esc(a.name)}</b><span class="st">${dot('')}已不可用</span></span></div>`
+    $('#banner').innerHTML = `<div class="banner" role="alert">${icon('alert')}<div class="grow"><b>「${esc(a.name)}」已关闭或删除</b>
+      <small>已刷新 ${esc(here().name)} 的 Agent 列表。以下为最后一次加载的记录。</small></div>
+      ${button('pickOther', '选择其他 Agent', '', 'line small')}${button('create', '新建', 'plus', 'primary small')}</div>`
+    thread.classList.add('stale')
+    renderTurns(m.turns, a)
+    draft.disabled = true
+    draft.placeholder = '此 Agent 已不可用'
+    $('#send').disabled = true
+    $('#policy').disabled = true
+    return
+  }
+  thread.classList.remove('stale')
+  $('#banner').innerHTML = ''
+  $('#chatbar').innerHTML =
+    `${menu()}<div class="where">${place()}<span class="md">${esc(here().folder)}</span></div>`
+  const some = state.agents.length > 0
+  thread.innerHTML = `<div class="center" id="empty"><div class="box">${icon('folder')}
+    <h2>${some ? '选择一个 Agent' : '开始第一段对话'}</h2>
+    <p class="muted">${some ? '从项目列表选择 Agent 继续对话，或新建子代理。' : '选择 AGY 或 Codex，也可以使用角色预设。'}</p>
+    ${button('create', '新建子代理', 'plus', 'primary')}</div></div>`
 }
 function header(sessions) {
   const a = current(),
     running = a.status === 'running'
-  $('#chatbar').innerHTML = `<div class="identity">${logo(a.backend)}<div>
-    <h2>${esc(a.name)}</h2><div class="subtitle">${status(a)}${labels[a.status]} · ${title(a.backend)}<span class="ellipsis">${esc(a.model || '默认模型')}</span></div>
-    </div></div><div class="inline">
-    <select id="session" aria-label="选择会话" ${running ? 'disabled' : ''}>${sessions.items.map((s) => option(s.session_id, s.title === 'New session' ? '新会话' : s.title, state.session)).join('')}</select>
-    ${button('newSession', '', 'plus', 'line icon', 'aria-label="新建会话" title="新建会话"')}
-    ${button('details', '', 'sliders', 'line icon', 'aria-label="Agent 详情" title="Agent 详情"')}</div>`
+  $('#chatbar').innerHTML = `${menu()}<div class="where">${place()}<span class="slash">/</span>
+    <span class="who">${logo(a.backend)}<b title="${esc(a.name)}">${esc(a.name)}</b><span class="st">${dot(a.status)}${esc(labels[a.status] || a.status)}</span></span>
+    <span class="md">${title(a.backend)} · ${esc(a.model || '默认模型')}</span></div>
+    <div class="tools-r"><select id="session" aria-label="选择会话" ${running ? 'disabled' : ''}>${sessions.items.map((s) => option(s.session_id, s.title === 'New session' ? '新会话' : s.title, state.session)).join('')}</select>
+    ${button('newSession', '', 'plus', 'icon new', 'aria-label="新建会话" title="新建会话"')}
+    ${button('details', '', 'sliders', 'icon details', 'aria-label="Agent 详情" title="Agent 详情"')}</div><span class="br"></span>`
   $('#session').onchange = () => guarded(() => changeSession($('#session').value))
+  $('#banner').innerHTML = a.conflict
+    ? `<div class="banner" role="alert">${icon('alert')}<div class="grow"><b>配置冲突，暂时无法运行</b><small>${esc(a.conflict.message)}</small></div>${button('details', '查看详情', '', 'line small')}</div>`
+    : ''
   const send = $('#send')
+  send.disabled = false
   send.setAttribute('aria-label', running ? '停止运行' : '发送消息')
+  send.title = running ? '停止运行' : '发送消息'
   send.innerHTML = icon(running ? 'stop' : 'arrowUp')
   send.dataset.action = running ? 'stop' : 'send'
-  $('#policy').innerHTML = button(
-    'details',
-    state.operator?.settings.mcp_only ? '只用 MCP 工具' : '工具权限',
-    'wrench',
-  )
+  const only = !!state.operator?.settings.mcp_only
+  const policy = $('#policy')
+  policy.disabled = false
+  policy.classList.toggle('on', only)
+  policy.title = only ? '工具权限：只用 MCP 工具' : '工具权限'
+  policy.setAttribute('aria-label', policy.title)
+  draft.disabled = false
+  draft.placeholder = phone() ? '输入消息…' : '输入消息，Enter 发送，Shift + Enter 换行'
+  $('#bottom').hidden = false
 }
-function renderTurns(items) {
+// Who sent the prompt. Older turns have no source and keep a neutral label.
+function sender(m) {
+  const from = sourceOf(m)
+  if (from === 'mcp') return `<span class="sender mcp">${icon('plug')}MCP 调用</span>`
+  if (from === 'console') return `<span class="sender console">${icon('user')}你（控制台）</span>`
+  return '<span class="sender">消息</span>'
+}
+function renderTurns(items, a = current()) {
   if (!items.length) {
-    thread.innerHTML = `<div class="blank-chat">${logo(current().backend)}<h2>${esc(current().name)}</h2>
-    <p class="muted">输入第一条消息，开始这段会话。</p></div>`
+    const hint = state.missing ? '没有可显示的对话记录。' : '输入第一条消息，开始这段会话。'
+    thread.innerHTML = `<div class="center"><div class="box">${logo(a.backend)}<h2>${esc(a.name)}</h2>
+    <p class="muted">${hint}</p></div></div>`
     return
   }
   const opened = new Set([...thread.querySelectorAll('details[open]')].map((e) => e.dataset.key))
+  const live = !state.missing
   thread.innerHTML = items
     .map((m) => {
       const tools = (m.trace || [])
@@ -122,43 +162,58 @@ function renderTurns(items) {
         </summary><pre>${esc([t.arguments, t.output].filter(Boolean).join('\n\n') || '没有额外输出')}</pre></details>`
         })
         .join('')
+      const from = sourceOf(m)
+      const rewind = live
+        ? button('rollback', '回退', 'history', '', `data-id="${m.turn_id}" title="回到这条消息之前"`)
+        : ''
       const user =
         m.action === 'send'
-          ? `<article class="message user"><div class="titleline">你<small>${time(m.created_at)}</small>
-      ${button('rollback', '回退', 'history', '', `data-id="${m.turn_id}"`)}</div><p>${esc(m.prompt)}</p></article>`
+          ? `<div class="meta">${sender(m)}<small>${time(m.created_at)}</small>${rewind}</div>
+      <p class="q user${from ? ' ' + from : ''}">${esc(m.prompt)}</p>`
           : ''
-      return (
-        user +
-        `<article class="message"><div class="titleline">${logo(current().backend)}${esc(current().name)}
-      <small>${m.action === 'compact' ? '压缩会话 · ' : ''}${esc(labels[m.status])}</small>
+      return `<article class="turn">${user}<div class="meta">${logo(a.backend)}<b>${esc(a.name)}</b>
+      <small>${m.action === 'compact' ? '压缩会话 · ' : ''}${esc(labels[m.status] || m.status)}</small>
       ${m.answer ? button('copy', '复制', 'copy', '', `data-id="${m.turn_id}"`) : ''}</div>
       ${tools ? `<div class="tools">${tools}</div>` : ''}
-      <p class="${m.error ? 'error' : ''}">${esc(m.error?.message || m.answer || (m.status === 'running' ? '正在处理…' : ''))}</p></article>`
-      )
+      <p class="a${m.error ? ' error' : ''}">${esc(m.error?.message || m.answer || (m.status === 'running' ? '正在处理…' : ''))}</p></article>`
     })
     .join('')
 }
+// R5: the selected agent left the list. Keep its last view and never pick another agent.
+function lose(agent) {
+  state.missing = { agent, turns: state.turns }
+  state.current = null
+  state.session = null
+  state.stamp = null
+  state.last.delete(state.key)
+  sessionStorage.removeItem('last-agent:' + state.key)
+  tree.setCurrent(state.key, null)
+  paint()
+}
 async function reload(id = current()?.agent_id, force = false) {
   const request = ++seq
-  const results = await Promise.all(engines.map((b) => call('agent/list', b)))
+  const key = state.key
+  const agents = await listAgents(key)
   if (request !== seq) return
-  const agents = results.flatMap((r) => r.agents)
-  const a = agents.find((agent) => agent.agent_id === id) || agents[0]
-  const changed = current()?.agent_id !== a?.agent_id
-  if (changed) saveDraft()
-  state.current = a
-  sidebar.update(agents)
-  $('#loading').hidden = true
-  $('#empty').hidden = !!a
-  $('#chat').hidden = !a
+  state.agents = agents
+  tree.update(key, agents)
+  if (!id) return state.missing || paint()
+  const a = agents.find((agent) => agent.agent_id === id)
   if (!a) {
-    state.session = null
-    return
+    const known = current()?.agent_id === id ? current() : tree.find(key, id)
+    return lose(known || { agent_id: id, name: id, backend: 'agy' })
   }
+  const changed = current()?.agent_id !== a.agent_id
   if (changed) {
-    thread.innerHTML = '<p class="muted">加载对话…</p>'
-    $('#chatbar').innerHTML = ''
+    saveDraft()
+    state.session = null
+    thread.classList.remove('stale')
+    thread.innerHTML = '<p class="loading-line"><span class="spin"></span>加载对话…</p>'
   }
+  state.current = a
+  state.missing = null
+  state.last.set(key, a.agent_id)
+  tree.setCurrent(key, a.agent_id)
   const [sessions, history] = await Promise.all([
     invoke('session/list'),
     invoke('agent/messages', { session_id: a.active_session_id, limit: 10000 }),
@@ -173,11 +228,12 @@ async function reload(id = current()?.agent_id, force = false) {
   }
   const stamp = JSON.stringify([
     a.status,
+    a.conflict,
     sessions,
     history.items.at(-1)?.turn_id,
     history.items.at(-1)?.status,
   ])
-  if (force || switching || stamp !== state.stamp) {
+  if (force || switching || changed || stamp !== state.stamp) {
     const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120
     state.stamp = stamp
     state.turns = history.items
@@ -185,6 +241,50 @@ async function reload(id = current()?.agent_id, force = false) {
     renderTurns(history.items)
     if (bottom || force || switching) thread.scrollTop = thread.scrollHeight
   }
+}
+// Switch projects in place. Only the address bar and the right side change.
+async function go(key, push = true) {
+  if (key !== state.key) {
+    saveDraft()
+    if (current()) sessionStorage.setItem('last-agent:' + state.key, current().agent_id)
+    state.key = key
+    setProjectKey(key)
+    if (push) history.pushState({ project: key }, '', '?project=' + encodeURIComponent(key))
+    Object.assign(state, { agents: [], current: null, missing: null, session: null, turns: [], stamp: null })
+    tree.setCurrent(key, null)
+    $('#bottom').hidden = true
+    $('#banner').innerHTML = ''
+    $('#chatbar').innerHTML = `${menu()}<div class="where">${place()}</div>`
+    thread.classList.remove('stale')
+    thread.innerHTML = '<p class="loading-line"><span class="spin"></span>加载项目…</p>'
+    document.title = here().name + ' · Agent Hub'
+  }
+  const request = ++seq
+  const [operator, agents] = await Promise.all([post('operator/settings', {}), listAgents(key)])
+  if (request !== seq) return
+  state.operator = operator
+  state.agents = agents
+  tree.update(key, agents)
+  const want = state.last.get(key) || sessionStorage.getItem('last-agent:' + key)
+  const pick = agents.find((a) => a.agent_id === want) || tree.first(key)
+  if (pick) return reload(pick.agent_id, true)
+  paint()
+}
+async function select({ id, project }) {
+  document.body.classList.remove('open')
+  if (project !== state.key) {
+    state.last.set(project, id)
+    return go(project)
+  }
+  return reload(id, true)
+}
+async function addAndOpen(path) {
+  const added = await addProject(path)
+  const registry = await post('operator/projects', {})
+  state.projects = registry.projects
+  tree.setProjects(registry.projects)
+  if ($('#drawer').open) $('#drawer').close()
+  await go(added.key)
 }
 async function changeSession(session_id) {
   if (session_id) await invoke('session/switch', { session_id })
@@ -210,37 +310,93 @@ async function send() {
   if (session === state.session && draft.value === prompt) setDraft('')
   await reload(undefined, true)
 }
-function renderUsage() {
-  $('#usage').innerHTML = engines
-    .map((b) => {
-      const u = state.usage[b],
-        name = title(b)
-      if (!u) return `<p class="muted">${name} · 更新中…</p>`
-      if (u.error)
-        return `<div class="window"><b>${name}</b> · ${time(u.at)} 更新失败<div class="error">${esc(u.error)}</div></div>`
-      const windows = u.buckets.flatMap((group) =>
-        group.windows.map((w) => ({ ...w, name: group.name })),
-      )
-      const remaining = Math.min(...windows.map((w) => w.remaining_pct))
-      const rows = windows
-        .map((w) => {
-          const reset =
-            typeof w.resets_at === 'number'
-              ? new Date(w.resets_at * 1000).toLocaleString()
-              : w.resets_at
-          const duration =
-            w.duration_minutes === 10080
-              ? '每周'
-              : w.duration_minutes
-                ? w.duration_minutes / 60 + ' 小时'
-                : '当前周期'
-          return `<div class="window">${esc(w.name)} · ${duration}<br>已用 ${100 - w.remaining_pct}% · 剩余 ${w.remaining_pct}%<br><small>${esc(reset)}</small></div>`
-        })
-        .join('')
-      return `<details><summary><div class="quota-label">${name}<span>最低剩余 ${remaining}% ${icon('chevronDown')}</span></div>
-      <span class="bar"><i style="width:${remaining}%"></i></span><small>上次更新 ${time(u.updated_at * 1000)}</small></summary>${rows}</details>`
-    })
+
+// Quota strip: lowest 5-hour remaining per backend. A lower weekly remaining gets a flag.
+const windows = (u, minutes) =>
+  u.buckets.flatMap((g) => g.windows.filter((w) => w.duration_minutes === minutes))
+const lowest = (list) => (list.length ? Math.min(...list.map((w) => w.remaining_pct)) : null)
+const tone = (pct) => (pct == null ? '' : pct <= 0 ? 'danger' : pct < 25 ? 'warn' : '')
+const pad = (n) => String(n).padStart(2, '0')
+// AGY reports ISO text, Codex reports epoch seconds. Both render in local time.
+const toDate = (v) => (v == null || v === '' ? null : new Date(typeof v === 'number' ? v * 1000 : v))
+const day = (d) => `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+function stamp(value) {
+  const d = toDate(value)
+  if (!d || isNaN(d)) return value ? String(value) : ''
+  return (d.toDateString() === new Date().toDateString() ? '' : day(d) + ' ') + time(d)
+}
+function resets(value) {
+  const d = toDate(value)
+  if (!d || isNaN(d)) return value ? String(value) : ''
+  return `${day(d)} ${time(d)} 重置`
+}
+const period = (m) => (m === 10080 ? '每周' : m === 300 ? '5 小时' : m ? m / 60 + ' 小时' : '当前周期')
+function usageItem(b) {
+  const u = state.usage[b]
+  const name = title(b)
+  if (!u)
+    return `<span class="qs-item"><span class="qs-label">${name}<b>…</b></span><span class="bar skel"></span></span>`
+  if (u.error)
+    return `<span class="qs-item is-error"><span class="qs-label">${name}<b>失败</b></span><span class="bar"><i style="width:0"></i></span></span>`
+  const five = lowest(windows(u, 300))
+  const week = lowest(windows(u, 10080))
+  const shown = five ?? week
+  const flag =
+    week != null && five != null && week < five
+      ? `<span class="wk" title="每周剩余 ${week}%，低于 5 小时剩余">周 ${week}%</span>`
+      : ''
+  return `<span class="qs-item"><span class="qs-label">${name}<b>${shown == null ? '—' : shown + '%'}</b></span>
+    <span class="qs-bar"><span class="bar ${tone(shown)}"><i style="width:${shown ?? 0}%"></i></span>${flag}</span></span>`
+}
+function usageRows(u) {
+  return u.buckets
+    .map(
+      (g) =>
+        `<div class="qp-group">${esc(g.name)}</div>` +
+        [...g.windows]
+          .sort((x, y) => (x.duration_minutes || 0) - (y.duration_minutes || 0))
+          .map(
+            (w) =>
+              `<div class="qp-row"><span>${period(w.duration_minutes)}</span><span class="bar ${tone(w.remaining_pct)}"><i style="width:${w.remaining_pct}%"></i></span><b class="${tone(w.remaining_pct)}">${w.remaining_pct}%</b><small>${esc(resets(w.resets_at))}</small></div>`,
+          )
+          .join(''),
+    )
     .join('')
+}
+function usageDetail(b) {
+  const u = state.usage[b]
+  let meta = '更新中…',
+    body = '<div class="qp-skel"></div><div class="qp-skel"></div>'
+  if (u?.error) {
+    meta = time(u.at) + ' 更新失败'
+    body = `<div class="qp-error" role="alert">${icon('alert')}<div class="grow">更新失败<small>${esc(u.error)}</small></div>${button('refresh', '重试', 'refresh', 'small')}</div>`
+  } else if (u) {
+    meta = stamp(u.updated_at) + ' 更新'
+    body = usageRows(u)
+  }
+  return `<section class="qp-sec" data-backend="${b}"><div class="qp-sec-head">${logo(b)}${title(b)}<small>${meta}</small></div>${body}</section>`
+}
+function renderUsage() {
+  const bad = engines.some((b) => state.usage[b]?.error)
+  const card = $('#usage')
+  card.innerHTML = `${icon('barChart')}${engines.map(usageItem).join('')}<span class="${bad ? 'alert' : 'chev'}">${icon(bad ? 'alert' : 'chevronDown')}</span>`
+  const said = engines.map((b) => {
+    const u = state.usage[b]
+    if (!u) return title(b) + ' 更新中'
+    if (u.error) return title(b) + ' 更新失败'
+    const five = lowest(windows(u, 300))
+    return title(b) + (five == null ? ' 暂无 5 小时数据' : ` 5 小时剩余 ${five}%`)
+  })
+  card.setAttribute('aria-label', `额度：${said.join('，')}。查看明细`)
+  $('#quotaBody').innerHTML = engines.map(usageDetail).join('')
+}
+function placeUsage() {
+  const pop = $('#quotaPop'),
+    r = $('#usage').getBoundingClientRect()
+  const width = Math.min(360, innerWidth - 16)
+  pop.style.width = width + 'px'
+  pop.style.left = Math.max(8, Math.min(r.left, innerWidth - width - 8)) + 'px'
+  pop.style.bottom = innerHeight - r.top + 6 + 'px'
 }
 async function refresh() {
   if (refreshing) return
@@ -253,62 +409,88 @@ async function refresh() {
       try {
         state.usage[b] = await call('hub/usage', b)
       } catch (e) {
+        // A failed backend shows no stale numbers.
         state.usage[b] = { error: e.message, at: Date.now() }
       }
       renderUsage()
     }),
   )
-  $('#usage').style.minHeight = ''
   refreshing = false
 }
+
 async function init() {
   const registry = await post('operator/projects', {})
-  state.key = projectKey || registry.default
-  sidebar = projectTree(registry.projects, state.key, agentRows)
-  const saved = sessionStorage.getItem('agent-hub:' + state.key)
-  if (saved) state.drafts = new Map(JSON.parse(saved))
-  state.operator = await post('operator/settings', {})
-  $('#project').innerHTML = icon('folder') + esc(state.operator.project)
-  document.title = state.operator.project + ' · Agent Hub'
+  state.projects = registry.projects
+  tree ??= projectTree({ load: listAgents, labels })
+  tree.setProjects(registry.projects)
+  const start = registry.projects.some((p) => p.key === projectKey) ? projectKey : registry.default
+  history.replaceState({ project: start }, '')
   refresh()
-  await reload(sessionStorage.getItem('last-agent:' + state.key), true)
-  if (location.hash === '#new-agent') {
-    history.replaceState(null, '', location.pathname + location.search)
-    await guarded(() => actions.create({}))
-  }
+  await go(start, false)
 }
 const actions = {
-  ...drawers(state, reload),
+  ...drawers(state, {
+    reload,
+    go,
+    addAndOpen,
+    created: async (id) => {
+      tree.clearSearch()
+      await reload(id, true)
+    },
+    closed: () => {
+      state.current = null
+      state.session = null
+      state.stamp = null
+      tree.setCurrent(state.key, null)
+      return reload()
+    },
+  }),
   refresh,
   rollback,
   send,
-  menu: () => {
-    document.body.classList.toggle('open')
-    sidebar?.restoreScroll()
-  },
-  select: ({ id, project }) => {
-    if (project !== state.key) {
-      sessionStorage.setItem('last-agent:' + project, id)
-      location.assign('?project=' + project)
-      return
-    }
-    document.body.classList.remove('open')
-    return reload(id, true)
+  select,
+  menu: () => document.body.classList.toggle('open'),
+  pickOther: () => {
+    if (phone()) document.body.classList.add('open')
+    else $('#agents .agent')?.focus()
   },
   stop: () => invoke('agent/cancel'),
   newSession: () => changeSession(),
-  retry: init,
+  retry: () => init(),
   copy: async ({ id }) => {
-    await navigator.clipboard.writeText(state.turns.find((t) => t.turn_id === id).answer)
+    const turns = state.missing ? state.missing.turns : state.turns
+    await navigator.clipboard.writeText(turns.find((t) => t.turn_id === id).answer)
     notice('已复制')
   },
 }
-installDrop(actions.addProject)
+installDrop(actions.addProject, addAndOpen)
 document.addEventListener('click', (e) => {
   const control = e.target.closest('[data-action]')
   if (!control) return
   const fn = actions[control.dataset.action]
   if (fn) guarded(() => fn(control.dataset), control.tagName === 'BUTTON' ? control : null)
+})
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.body.classList.contains('open'))
+    document.body.classList.remove('open')
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName)
+  if (e.key === '/' && !typing && !$('#drawer').open) {
+    e.preventDefault()
+    if (phone()) document.body.classList.add('open')
+    $('#filter').focus()
+  }
+})
+$('#quotaPop').addEventListener('beforetoggle', (e) => {
+  const open = e.newState === 'open'
+  $('#usage').setAttribute('aria-expanded', open)
+  if (open) placeUsage()
+})
+window.addEventListener('resize', () => {
+  if ($('#quotaPop').matches(':popover-open')) placeUsage()
+})
+window.addEventListener('popstate', () => {
+  const key = new URLSearchParams(location.search).get('project') || history.state?.project
+  if (key && key !== state.key) guarded(() => go(key, false))
 })
 draft.oninput = () => setDraft(draft.value)
 draft.onkeydown = (e) => {
@@ -318,22 +500,21 @@ draft.onkeydown = (e) => {
   }
 }
 init().catch((e) => {
-  $('#loading').innerHTML =
-    `<div class="error">${esc(e.message)} ${button('retry', '重试', 'refresh')}</div>`
+  thread.innerHTML = `<div class="center"><div class="box error">${esc(e.message)} ${button('retry', '重试', 'refresh', 'line small')}</div></div>`
 })
 window.addEventListener('pagehide', () => {
   if (!state.key) return
   saveDraft()
   sessionStorage.setItem(
-    'agent-hub:' + state.key,
+    'agent-hub:drafts',
     JSON.stringify([...state.drafts].filter(([, v]) => v)),
   )
   if (current()) sessionStorage.setItem('last-agent:' + state.key, current().agent_id)
 })
-const period = 30 * 60 * 1000
-setInterval(refresh, period)
+const usageEvery = 30 * 60 * 1000
+setInterval(refresh, usageEvery)
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && Date.now() - lastRefresh >= period) refresh()
+  if (!document.hidden && Date.now() - lastRefresh >= usageEvery) refresh()
 })
 setInterval(async () => {
   if (!state.operator || polling || document.hidden || $('#drawer').open) return

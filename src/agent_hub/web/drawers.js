@@ -1,5 +1,4 @@
-import { $, button, call, engines, esc, logo, notice, option, post, title } from './shared.js'
-import { addProject } from './projects.js'
+import { $, button, call, engines, esc, icon, logo, notice, option, post, title } from './shared.js'
 import { empty, permissionEditor } from './permissions.js'
 
 const field = (label, html) => `<label class="field">${label}${html}</label>`
@@ -44,7 +43,8 @@ async function loadModel(backend, selected, target) {
     if (el.isConnected) notice(e.message, true)
   }
 }
-export function drawers(state, reload) {
+// hooks come from the page: it owns routing, project switching and the selection.
+export function drawers(state, { reload, go, addAndOpen, created, closed }) {
   const dialog = $('#drawer'),
     panel = $('#panel')
   let save,
@@ -163,10 +163,7 @@ export function drawers(state, reload) {
     await Promise.all(engines.map((b) => loadModel(b, p.models?.[b], '#model-' + b)))
   }
   async function create({ id, project }) {
-    if (project && project !== state.key) {
-      location.assign('?project=' + project + '#new-agent')
-      return
-    }
+    if (project && project !== state.key) await go(project)
     const [operator] = await Promise.all([post('operator/settings', {}), getPresets()])
     state.operator = operator
     const p = byId(id)
@@ -204,9 +201,7 @@ export function drawers(state, reload) {
         }
         const a = await call('agent/create', backend(), data)
         dismiss()
-        $('#filter').value = ''
-        $('#activeProject details').open = true
-        await reload(a.agent_id, true)
+        await created(a.agent_id)
         $('#draft').focus()
       },
     )
@@ -235,8 +230,11 @@ export function drawers(state, reload) {
   }
   async function details() {
     const a = state.current
+    if (!a) return
     const info = await call('agent/get', a.backend, { agent_id: a.agent_id })
     const effective = info.effective
+    // A conflict blocks the run, so the configured servers are not loaded.
+    const conflict = info.conflict || effective.conflict
     const servers = effective.mcp_servers
       .map((n) => {
         const tools = effective.mcp_tools[n]
@@ -249,7 +247,8 @@ export function drawers(state, reload) {
       `<div class="fields"><div class="inline">${logo(a.backend)}<b>${esc(a.name)}</b></div>
       <p>${title(a.backend)} · ${esc(a.model || '后端默认模型')} · ${modesLabel[effective.mode]}提示</p>
       <div class="info">当前生效的内置工具<br>${esc(effective.builtins.join('、') || '全部关闭')}</div>
-      <div><h3>已加载 MCP</h3>${servers || '<small>没有已加载的服务</small>'}</div>
+      ${conflict ? `<div class="conflict-box" role="alert">${icon('alert')}<div><b>配置冲突，Agent 暂时无法运行</b><p>${esc(conflict.message)}</p><small>${esc(conflict.code || '')}</small></div></div>` : ''}
+      <div><h3>${conflict ? 'MCP 服务（冲突解决前不会启动）' : 'MCP 服务'}</h3>${servers || '<small>没有配置 MCP 服务</small>'}</div>
       <details><summary>系统提示词</summary><p style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(info.profile.system_prompt || '使用默认提示')}</p></details>
       <details><summary>进一步缩小工具权限</summary><div id="permissions" class="section"></div>
       <p class="hint">此 Agent 只能缩小权限。如需较宽权限，请重新创建。</p>
@@ -283,7 +282,7 @@ export function drawers(state, reload) {
         <p class="hint">添加后，可以在这个项目中创建 AGY 或 Codex 子代理。MYAI 的项目登记和 MCP 配置需单独完成。</p>
       </div>`,
         button('dismiss', '取消') + submit('添加并打开'),
-        () => addProject($('#projectPath').value),
+        () => addAndOpen($('#projectPath').value),
       )
       $('#projectPath').focus()
       $('#projectPath').onkeydown = (e) => {
@@ -341,9 +340,11 @@ export function drawers(state, reload) {
       await reload()
     },
     closeAgent: async () => {
-      await call('agent/close', state.current.backend, { agent_id: state.current.agent_id })
+      const a = state.current
+      await call('agent/close', a.backend, { agent_id: a.agent_id })
       dismiss()
-      await reload()
+      notice(`已关闭「${a.name}」`)
+      await closed()
     },
   }
 }

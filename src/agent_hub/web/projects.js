@@ -1,115 +1,182 @@
-import { $, button, esc, guarded, icon, post } from './shared.js'
+import { $, dot, esc, guarded, icon, logo, post, sourceBadge, sourceOf, title } from './shared.js'
 
-export async function addProject(path) {
-  const project = await post('operator/project_add', { path })
-  location.assign('?project=' + project.key)
-}
+export const addProject = (path) => post('operator/project_add', { path })
 
-function projectNode(p, active, expanded) {
-  const arrow = icon('chevronRight')
-  const label = `${icon('folder')}<span class="ellipsis"${active ? ' id="folderName"' : ''}>${esc(p.name)}</span>`
-  const attrs = `class="project-row" data-project="${p.key}" title="${esc(p.folder)}"`
-  const link = `<a ${attrs} href="?project=${p.key}">${expanded ? '' : arrow}${label}</a>`
-  const create = button(
-    'create',
-    '',
-    'plus',
-    'icon text create-child',
-    `data-project="${p.key}" aria-label="在 ${esc(p.name)} 新建子代理" title="新建子代理"`,
-  )
-  const node = document.createElement('div')
-  node.className = 'project-node'
-  if (active) node.id = 'activeProject'
-  if (active || expanded) {
-    const header = active
-      ? `<summary ${attrs}>${arrow}${label}</summary>`
-      : `<summary class="branch">${arrow}${link}</summary>`
-    node.innerHTML = `<details open>${header}<div class="project-body"${active ? ' id="agents"' : ''}></div></details>${create}`
-  } else {
-    node.innerHTML = link + create
-  }
-  return node
-}
-
-export function projectTree(projects, key, agentRows) {
+// Sidebar tree. Each project loads its agents on first expansion. Search and the
+// source filter also load collapsed projects so matches are never hidden.
+export function projectTree({ load, labels }) {
   const tree = $('#tree')
   const list = $('#projects')
   const filter = $('#filter')
-  const saved = JSON.parse(sessionStorage.getItem('project-tree'))
-  sessionStorage.removeItem('project-tree')
-  const previous = saved?.key === key ? saved : null
-  if (previous) {
-    filter.value = previous.search
-    // Reserve the quota panel's space while loading so scrollTop isn't clamped.
-    $('#usage').style.minHeight = previous.usage + 'px'
+  let projects = []
+  let current = null
+  let selected = null
+  let source = 'all'
+  let painted = ''
+  const nodes = new Map()
+  const node = (key) => {
+    if (!nodes.has(key)) nodes.set(key, { open: false, status: 'idle', agents: [], error: '' })
+    return nodes.get(key)
   }
-  const branches = projects.map((p) => {
-    const agents = previous?.expanded[p.key] || []
-    const node = projectNode(p, p.key === key, agents.length > 0)
-    return { key: p.key, text: (p.folder + ' ' + p.name).toLowerCase(), node, agents, html: '' }
+  const newest = (a, b) => String(b.created_at || '').localeCompare(String(a.created_at || ''))
+  const pending = new Map()
+
+  function fetch(key) {
+    if (pending.has(key)) return pending.get(key)
+    const n = node(key)
+    n.status = 'loading'
+    render()
+    const job = load(key)
+      .then((agents) => {
+        n.agents = [...agents].sort(newest)
+        n.status = 'ok'
+        n.error = ''
+      })
+      .catch((e) => {
+        n.status = 'error'
+        n.error = e.message
+      })
+      .finally(() => {
+        pending.delete(key)
+        render()
+      })
+    pending.set(key, job)
+    return job
+  }
+
+  const query = () => ({ text: filter.value.trim().toLowerCase(), source })
+  const active = (q) => q.text || q.source !== 'all'
+  function view() {
+    const q = query()
+    return projects.map((p) => {
+      const n = node(p.key)
+      if (!active(q)) return { p, n, open: n.open, agents: n.agents, show: true }
+      const bySource = n.agents.filter((a) => q.source === 'all' || sourceOf(a) === q.source)
+      const nameHit = !!q.text && (p.name + ' ' + p.folder).toLowerCase().includes(q.text)
+      const hits = bySource.filter((a) =>
+        [a.name, a.model, title(a.backend)].join(' ').toLowerCase().includes(q.text),
+      )
+      const agents = nameHit ? bySource : hits
+      const waiting = n.status === 'loading' || n.status === 'idle'
+      const hit = (nameHit && (q.source === 'all' || agents.length > 0)) || hits.length > 0
+      const show = hit || waiting || n.status === 'error'
+      return { p, n, open: true, agents, hit, searching: true, show }
+    })
+  }
+
+  function agentRow(a, key) {
+    const on = key === current && a.agent_id === selected
+    const from = sourceOf(a)
+    const tip = [a.name, `${title(a.backend)} ${a.model || '默认模型'}`, labels[a.status] || a.status]
+    if (from) tip.push(from === 'mcp' ? '由 MCP 调用创建' : '在控制台创建')
+    if (a.conflict) tip.push('配置冲突：' + a.conflict.message)
+    return `<button class="agent${on ? ' active' : ''}" data-action="select" data-project="${esc(key)}" data-id="${esc(a.agent_id)}" ${on ? 'aria-current="true"' : ''} title="${esc(tip.join(' · '))}">
+      ${logo(a.backend)}<span class="name">${esc(a.name)}</span>${a.conflict ? `<span class="conflict" aria-label="配置冲突">${icon('alert')}</span>` : ''}${sourceBadge(from)}${dot(a.status, labels[a.status])}</button>`
+  }
+
+  function body(v) {
+    const { n, p } = v
+    if (n.status === 'loading' || (n.status === 'idle' && v.searching))
+      return `<div class="branch-state" role="status"><span class="spin" aria-hidden="true"></span>${v.searching ? '正在搜索此项目…' : '正在加载 Agent…'}</div>`
+    if (n.status === 'error')
+      return `<div class="branch-state error" role="alert">${icon('alert')}<div class="grow">加载失败<small>${v.searching ? '搜索结果可能不全。' : ''}${esc(n.error)}</small></div>
+        <button class="text" data-action="retryBranch" data-project="${esc(p.key)}">${icon('refresh')}重试</button></div>`
+    if (!v.agents.length && !v.searching)
+      return `<div class="branch-state"><span class="grow">还没有 Agent</span><button class="text" data-action="create" data-project="${esc(p.key)}">${icon('plus')}新建</button></div>`
+    return v.agents.map((a) => agentRow(a, p.key)).join('')
+  }
+
+  function project(v) {
+    const { p, n } = v
+    const here = p.key === current
+    const key = esc(p.key)
+    const running = n.agents.some((a) => a.status === 'running')
+    const count = n.status === 'ok' ? `<span class="count">${n.agents.length}</span>` : ''
+    return `<div class="project-node${here ? ' current' : ''}"${here ? ' id="activeProject"' : ''} data-project="${key}">
+      <button class="project-row" data-action="toggle" data-project="${key}" aria-expanded="${v.open}" title="${esc(p.folder)}">
+        <span class="chev">${icon('chevronRight')}</span><span class="name">${esc(p.name)}</span>${running && !v.open ? dot('running', '有 Agent 运行中') : ''}${count}</button>
+      <button class="icon create-child" data-action="create" data-project="${key}" aria-label="在 ${esc(p.name)} 新建子代理" title="新建子代理">${icon('plus')}</button>
+      ${v.open ? `<div class="project-body"${here ? ' id="agents"' : ''}>${body(v)}</div>` : ''}</div>`
+  }
+
+  function render() {
+    const q = query()
+    const rows = view()
+    const waiting = rows.filter((v) => v.searching && ['loading', 'idle'].includes(v.n.status)).length
+    const html =
+      (waiting
+        ? `<div class="search-status" role="status"><span class="spin" aria-hidden="true"></span>正在搜索 ${waiting} 个未加载的项目…</div>`
+        : '') + rows.filter((v) => v.show).map(project).join('')
+    $('#noMatches').hidden = !active(q) || waiting > 0 || rows.some((v) => v.hit)
+    $('#projectCount').textContent = projects.length
+    if (html === painted) return
+    // Keep keyboard focus on the same control across repaints.
+    const focus = document.activeElement?.closest?.('#projects [data-action]')
+    const mark = focus && ['action', 'project', 'id'].map((k) => CSS.escape(focus.dataset[k] || ''))
+    list.innerHTML = html
+    painted = html
+    if (mark) {
+      const [action, key, id] = mark
+      const by = `[data-action="${action}"][data-project="${key}"]${id ? `[data-id="${id}"]` : ''}`
+      list.querySelector(by)?.focus()
+    }
+  }
+
+  function search() {
+    if (active(query())) for (const p of projects) if (node(p.key).status === 'idle') fetch(p.key)
+    render()
+  }
+  let timer
+  filter.addEventListener('input', () => {
+    clearTimeout(timer)
+    timer = setTimeout(search, 150)
   })
-  const current = branches.find((p) => p.key === key)
-  $('#projectCount').textContent = branches.length
-  list.replaceChildren(...branches.map((p) => p.node))
+  $('#sources').addEventListener('click', (e) => {
+    const choice = e.target.closest('[data-source]')
+    if (!choice) return
+    source = choice.dataset.source
+    for (const el of $('#sources').children) el.setAttribute('aria-pressed', el === choice)
+    search()
+  })
+  tree.addEventListener('click', (e) => {
+    const c = e.target.closest('[data-action="toggle"], [data-action="retryBranch"]')
+    if (!c) return
+    const key = c.dataset.project
+    if (c.dataset.action === 'retryBranch') return guarded(() => fetch(key))
+    const n = node(key)
+    n.open = !n.open
+    if (n.open && n.status !== 'ok' && n.status !== 'loading') fetch(key)
+    render()
+  })
 
-  let lastSearch
-  function update(agents) {
-    if (agents && current) current.agents = agents
-    const search = filter.value.trim().toLowerCase()
-    for (const p of branches) {
-      if (p !== current && search === lastSearch) continue
-      const matches = p.text.includes(search)
-      const html = agentRows(p.agents, matches ? '' : search, p.key)
-      if (html !== p.html) {
-        p.node.querySelector('.project-body').innerHTML = html
-        p.html = html
-      }
-      p.node.hidden = !matches && !html
-    }
-    lastSearch = search
-    $('#noMatches').hidden = !!list.querySelector('.project-node:not([hidden])')
+  return {
+    setProjects(items) {
+      projects = items
+      render()
+    },
+    setCurrent(key, id = null) {
+      current = key
+      selected = id
+      if (key) node(key).open = true
+      render()
+    },
+    update(key, agents) {
+      const n = node(key)
+      n.agents = [...agents].sort(newest)
+      n.status = 'ok'
+      n.error = ''
+      render()
+    },
+    find: (key, id) => node(key).agents.find((a) => a.agent_id === id),
+    first: (key) => node(key).agents[0],
+    clearSearch() {
+      filter.value = ''
+      search()
+    },
   }
-  filter.oninput = () => {
-    if (current) current.node.querySelector('details').open = true
-    update()
-  }
-
-  // Links open a new document. Carry only the labels of open branches across the
-  // navigation. Conversations, profiles and live status stay project-specific.
-  list.onclick = (event) => {
-    const target = event.target.closest('[data-project]')?.dataset.project
-    if (!target || target === key || event.ctrlKey || event.metaKey || event.shiftKey) return
-    const expanded = {}
-    for (const p of branches) {
-      if (!p.agents.length || !p.node.querySelector('details[open]')) continue
-      expanded[p.key] = p.agents.map(({ agent_id, backend, name, model }) => ({
-        agent_id,
-        backend,
-        name,
-        model,
-      }))
-    }
-    const search = filter.value
-    const scroll = tree.scrollTop
-    const usage = $('#usage').clientHeight
-    sessionStorage.setItem(
-      'project-tree',
-      JSON.stringify({ key: target, expanded, search, scroll, usage }),
-    )
-  }
-  // On phones the tree has no layout until the menu is opened.
-  let pendingScroll = previous?.scroll
-  function restoreScroll() {
-    if (pendingScroll == null || !tree.clientHeight) return
-    tree.scrollTop = pendingScroll
-    pendingScroll = null
-  }
-  update()
-  restoreScroll()
-  return { update, restoreScroll }
 }
 
-export function installDrop(openDialog) {
+export function installDrop(openDialog, add) {
   const rail = $('#rail')
   let over = 0
   function clear() {
@@ -145,13 +212,13 @@ export function installDrop(openDialog) {
     guarded(async () => {
       if (transfer.files.length > 1 || uri.length > 1) throw Error('请一次拖入一个文件夹')
       if (entry?.isFile) throw Error('请拖入文件夹，不能使用单个文件')
-      if (path) return addProject(path)
+      if (path) return add(path)
       const name = entry?.name || file?.name
       if (!name) throw Error('请拖入本机文件夹，或点击「添加项目」填写路径')
       const metadata =
         entry?.isDirectory && file ? { size: file.size, modified: file.lastModified } : {}
       const { paths, match } = await post('operator/project_candidates', { name, ...metadata })
-      if (match) return addProject(match)
+      if (match) return add(match)
       openDialog({ name, paths })
     })
   })

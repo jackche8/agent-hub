@@ -24,13 +24,15 @@ export const button = (action, text, symbol = '', cls = '', attr = '') =>
 export const time = (date) =>
   new Date(date).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 
-export const projectKey = new URLSearchParams(location.search).get('project')
-export async function post(path, body) {
+// The page switches projects in place. Each request names its project explicitly.
+export let projectKey = new URLSearchParams(location.search).get('project')
+export const setProjectKey = (key) => (projectKey = key)
+export async function post(path, body, project = projectKey) {
   const r = await fetch('/api/' + path, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      ...(projectKey ? { 'X-Agent-Project': projectKey } : {}),
+      ...(project ? { 'X-Agent-Project': project } : {}),
     },
     body: JSON.stringify(body),
   })
@@ -38,7 +40,19 @@ export async function post(path, body) {
   if (!r.ok || result.status === 'error') throw Error(result.error?.message || '操作失败，请重试')
   return result
 }
-export const call = (path, backend = 'agy', params = {}) => post(path, { backend, params })
+export const call = (path, backend = 'agy', params = {}, project = projectKey) =>
+  post(path, { backend, params }, project)
+// Status dot. Running agents breathe; reduced motion shows a static ring.
+export const dot = (status, label = '') =>
+  `<span class="dot ${esc(status || '')}"${label ? ` title="${esc(label)}"` : ''}></span>`
+// Creation or message entry. Missing or null means older data without a recorded source.
+export const sourceOf = (item) => (item?.source === 'mcp' || item?.source === 'console' ? item.source : null)
+export const sourceBadge = (source) =>
+  source === 'mcp'
+    ? '<span class="src mcp" title="由 MCP 调用创建">MCP</span>'
+    : source === 'console'
+      ? '<span class="src console" title="在控制台创建">控制台</span>'
+      : ''
 let timer
 export function notice(message, bad = false) {
   if (bad && $('#drawer').open) {

@@ -243,20 +243,15 @@ export function projectTree({ load, labels }) {
       render()
     },
     // Open a project only when it becomes current or a new agent is chosen in it.
-    // Repeated calls from polling keep a branch the user collapsed closed.
+    // Repeated calls for the same view keep a branch the user collapsed closed.
     setCurrent(key, id = null) {
       if (key && (key !== current || (id && id !== selected))) node(key).open = true
       current = key
       selected = id
       render()
     },
-    // Loaded branches of other projects go stale; refresh the open ones quietly.
-    refreshOpen() {
-      for (const p of projects) {
-        const n = node(p.key)
-        if (p.key !== current && n.open && n.status === 'ok') fetch(p.key, true)
-      }
-    },
+    // The page keeps the lists of open branches current; a closed one loads again on opening.
+    isOpen: (key) => !!nodes.get(key)?.open,
     update(key, agents) {
       const n = node(key)
       n.agents = [...agents].sort(newestFirst)

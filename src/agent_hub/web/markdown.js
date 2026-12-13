@@ -104,10 +104,11 @@ function finish(fragment, key) {
 const cache = new Map()
 const shown = new Map()
 const pause = (length) => (length < 20000 ? 0 : Math.min(4000, length / 25))
-// The page shows older text than `text`, and a parse now would show the newest: the pause is
-// over, or the cache entry is gone (a failed image, for one).
+// `behind`: the page shows older text than `text`. `overdue`: and a parse now would show the
+// newest, since the pause is over or the cache entry is gone (a failed image, for one).
+export const behind = (key, text) => shown.has(key) && shown.get(key) !== text
 export function overdue(key, text) {
-  if (!shown.has(key) || shown.get(key) === text) return false
+  if (!behind(key, text)) return false
   const hit = cache.get(key)
   return !hit || performance.now() - hit.at >= pause(text.length)
 }

@@ -255,10 +255,32 @@ export function entryOf(m, key) {
   const keys = traceKeys(m.trace || [])
   return (m.trace || []).find((_, i) => `${m.turn_id}-${keys[i]}` === key)
 }
+// AGY L2 calls carry `at`: how many code points of the reply had arrived when the call first
+// showed (L2 contract §4). The reply is cut there, by code point, so text and calls read in
+// the order they happened: text before a call shows as a process message, the text after the
+// last call is the reply. Without `at` (Codex, older AGY turns) the whole trace shows first and
+// the whole reply after it.
+export function layout(m) {
+  const trace = m.trace || []
+  const answer = m.answer || ''
+  if (!trace.some((t) => typeof t.at === 'number')) return { trace, answer }
+  const chars = Array.from(answer)
+  const out = []
+  let cursor = 0
+  for (const t of trace) {
+    if (typeof t.at === 'number') {
+      const pos = Math.max(cursor, Math.min(t.at, chars.length))
+      if (pos > cursor) out.push({ kind: 'message', output: chars.slice(cursor, pos).join('') })
+      cursor = pos
+    }
+    out.push(t)
+  }
+  return { trace: out, answer: chars.slice(cursor).join('') }
+}
 // `view`: { cards: Map(card key → open), row: open row key or null, full: Set(row keys) }.
 // A card the reader never touched is open while it is the live end of a running turn.
-export function traceHTML(m, view) {
-  const trace = m.trace || []
+// `trace` is the turn's trace as laid out (layout()).
+export function traceHTML(m, view, trace = m.trace || []) {
   const keys = traceKeys(trace)
   const groups = []
   trace.forEach((t, i) => {

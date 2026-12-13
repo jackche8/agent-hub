@@ -20,10 +20,11 @@ import {
   title,
 } from './shared.js'
 import { addProject, installDrop, projectTree } from './projects.js'
-import { imageFailed, imageGap, keepOnly, markdown, overdue } from './markdown.js'
+import { behind, imageFailed, imageGap, keepOnly, markdown, overdue } from './markdown.js'
 import { drawers } from './drawers.js'
-import { entryOf, size, traceHTML } from './trace.js'
+import { entryOf, layout, size, traceHTML } from './trace.js'
 import { choose, forget, keepOnly as keepFolds, measure, partHTML, resize, setNewest } from './fold.js'
+import { TITLE_RETRY, begin, commit, connect, halt, queue, retry, scope } from './live.js'
 
 document
   .querySelectorAll('[data-icon]')
@@ -38,7 +39,7 @@ const labels = {
   completed: '完成',
   failed: '失败',
 }
-// A session opens with its newest 20 turns; 显示更早 adds 20 at a time.
+// A session opens with its newest 20 turns; 显示更早 adds the 20 before the oldest shown.
 const WINDOW = 20
 const state = {
   key: null,
@@ -50,20 +51,19 @@ const state = {
   operator: null,
   session: null,
   sessions: null,
-  turns: [], // the window: the newest turns of the session, WINDOW when it opens
-  more: false, // earlier turns may exist
+  turns: [], // the newest turns of the session, WINDOW when it opens, and earlier pages above
+  older: 0, // how many of `turns`, from the start, came from earlier pages
+  more: false, // earlier turns exist
   earlier: null, // loading earlier turns: { loading } while it runs, { error } when it failed
   drafts: new Map(JSON.parse(sessionStorage.getItem('agent-hub:drafts') || '[]')),
   last: new Map(),
   usage: {},
-  stamp: null,
 }
 let tree
-// `nav` counts foreground navigations. Polls read it but never change it, so a poll
-// can never void a navigation, and a navigation discards any poll still in flight.
+// `nav` counts foreground navigations. Live updates read it but never change it, so they
+// can never void a navigation.
 let nav = 0,
   navigating = false,
-  polling = false,
   refreshing = false,
   lastRefresh = 0
 const current = () => state.current
@@ -77,10 +77,6 @@ const project = (key) => state.projects.find((p) => p.key === key) || { name: ke
 const here = () => project(state.key)
 // Search and lazy branches share at most four agent list requests at a time.
 const background = limiter(4)
-const listAgents = async (key, run = (job) => job()) =>
-  (await Promise.all(engines.map((b) => run(() => call('agent/list', b, {}, key))))).flatMap(
-    (r) => r.agents,
-  )
 const painted = new WeakMap()
 function put(el, html) {
   if (painted.get(el) === html) return
@@ -200,15 +196,16 @@ function seen(id) {
 }
 // Replies render as filtered Markdown. The prompt stays plain text. Each part of a turn has a
 // fixed data-part, so a live update matches parts by name, not by position. A long prompt or
-// reply folds (fold.js).
+// reply folds (fold.js). AGY cannot roll back (decision #26), so its turns offer no 回退.
 function turnHTML(m, a, rewindable) {
   const id = esc(m.turn_id)
   const running = m.status === 'running'
-  const trace = m.trace || []
+  const { trace, answer } = layout(m)
   const from = sourceOf(m)
-  const rewind = rewindable
-    ? button('rollback', '回退', 'history', '', `data-id="${id}" title="回到这条消息之前"`)
-    : ''
+  const rewind =
+    rewindable && a.backend !== 'agy'
+      ? button('rollback', '回退', 'history', '', `data-id="${id}" title="回到这条消息之前"`)
+      : ''
   const user =
     m.action === 'send'
       ? `<div class="meta" data-part="from">${sender(m)}<small>${esc(time(m.created_at))}</small>${rewind}</div>
@@ -224,15 +221,15 @@ function turnHTML(m, a, rewindable) {
       : ''
   // A failed turn keeps the answer it already wrote; the error shows below it.
   const body =
-    (m.answer
+    (answer
       ? partHTML(m, {
           kind: 'answer',
           key: m.turn_id + ':answer',
           tag: 'div',
           cls: 'a md',
           name: ['data-part', 'answer'],
-          inner: markdown(m.turn_id, m.answer, running),
-          chars: m.answer.length,
+          inner: markdown(m.turn_id, answer, running),
+          chars: answer.length,
         })
       : '') +
     (m.error ? `<p class="a error" data-part="error">${esc(m.error.message || m.error)}</p>` : '') +
@@ -242,7 +239,7 @@ function turnHTML(m, a, rewindable) {
   return `<article class="turn${running ? ' live' : ''}" data-turn="${id}">${user}<div class="meta" data-part="by">${logo(a.backend)}<b>${esc(a.name)}</b>
       <small>${m.action === 'compact' ? '压缩会话 · ' : ''}${esc(labels[m.status] || m.status)}</small>
       ${m.answer ? button('copy', '复制', 'copy', '', `data-id="${id}"`) : ''}</div>
-      ${trace.length ? `<div class="trace" data-part="tools">${traceHTML(m, seen(m.turn_id))}</div>` : ''}${body}</article>`
+      ${trace.length ? `<div class="trace" data-part="tools">${traceHTML(m, seen(m.turn_id), trace)}</div>` : ''}${body}</article>`
 }
 const nearBottom = () => thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120
 const atEnd = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 24
@@ -302,7 +299,9 @@ function renderTurns(items, a = current()) {
     items.map((m) => turnHTML(m, a, !state.missing)).join('')
   if (painted.get(thread) === html) return
   painted.set(thread, html)
+  paintedTurns.clear()
   patch(thread, html, true)
+  fill()
 }
 const isElement = (n) => n.nodeType === Node.ELEMENT_NODE
 // Containers patched in place: turns, the trace, reply bodies, process cards, tool rows and
@@ -401,12 +400,17 @@ function steady(fn) {
 // Only the turn's own article changes, and inside it only the parts whose content changed,
 // so selections, focus, scroll positions and open details stay. While it runs, the view
 // follows new text only when the reader is at the bottom; a reader's click never moves it.
+// An event that changes nothing shown leaves the turn as it is, its caret too.
+const paintedTurns = new Map()
 function paintTurn(m, follow = true) {
   const el = thread.querySelector(`.turn[data-turn="${CSS.escape(m.turn_id)}"]`)
   if (!el) return
   const bottom = follow && nearBottom()
   if (follow) hold(el)
-  patch(el, turnHTML(m, shownAgent(), !state.missing), follow, true)
+  const html = turnHTML(m, shownAgent(), !state.missing)
+  if (paintedTurns.get(m.turn_id) === html) return
+  paintedTurns.set(m.turn_id, html)
+  patch(el, html, follow, true)
   painted.delete(thread)
   if (bottom) thread.scrollTop = thread.scrollHeight
 }
@@ -417,7 +421,6 @@ function lose(agent, turns = []) {
   state.current = null
   state.session = null
   state.sessions = null
-  state.stamp = null
   state.last.delete(state.key)
   sessionStorage.removeItem('last-agent:' + state.key)
   tree.setCurrent(state.key, null)
@@ -429,128 +432,500 @@ function known(key, id) {
   return { agent: tree.find(key, id) || { agent_id: id, name: id, backend: '' }, turns: [] }
 }
 
-// Fetch everything a view needs without touching the page.
-// mode 'enter': first visit, fall back to the newest agent.
-// mode 'pick': the agent was chosen explicitly and must still exist.
-// mode 'list': refresh the list only.
-// `light(agent)` true: the history is already streamed, so only the list is fetched.
-// `idle` (a refresh): what the page shows, as { stamp, session, from, count }. The last turn
-// alone tells whether anything changed; only then is the window fetched again.
-async function fetchView(key, id, mode, light = () => false, idle = null) {
-  for (let attempt = 0; ; attempt++) {
-    const agents = await listAgents(key)
-    let agent = id ? agents.find((a) => a.agent_id === id) : null
-    if (!agent && mode === 'enter') agent = [...agents].sort(newestFirst)[0] || null
-    if (!agent) return { key, agents, agent: null, lost: mode === 'pick' && !!id }
-    if (light(agent)) return { key, agents, agent, light: true }
-    try {
-      if (idle && (await unchanged(key, agent, idle.stamp))) return { key, agents, agent, light: true }
-      return { key, agents, agent, ...(await conversation(key, agent, idle)) }
-    } catch (e) {
-      // The agent was closed or deleted between the list and its history.
-      if (e.code !== 'AGENT_NOT_FOUND' || attempt) throw e
-      if (mode !== 'enter') {
-        const rest = agents.filter((a) => a.agent_id !== agent.agent_id)
-        return { key, agents: rest, agent: null, lost: true }
-      }
+// ---------- Live data (L2 contract §5, §6) ----------
+// One event stream. Snapshots load into scopes: the agent lists of each (project, backend) the
+// page keeps current (the current project and the open branches of the tree), and the shown
+// agent's sessions and turns. A snapshot is anchored at its sync_seq; only events after it
+// apply, and events that arrive while it loads wait for it.
+const lists = new Map()
+function listOf(key, backend) {
+  const k = key + '\0' + backend
+  if (!lists.has(k)) lists.set(k, scope({ key, backend, seq: -1, agents: null }))
+  return lists.get(k)
+}
+const conv = scope({
+  key: null,
+  id: null,
+  backend: null,
+  meta: null, // the target's name and backend, for a view lost before it loaded
+  session: null,
+  msgSeq: -1,
+  sessionSeq: -1,
+  cmdSeq: -1,
+  titleGen: 0,
+  titleTimer: null,
+})
+let stream = null
+function stopTitles() {
+  clearTimeout(conv.titleTimer)
+  conv.titleTimer = null
+}
+// The stream follows one view: the summaries of every project, and the turns and sessions of
+// `agent`. Every timer of the old stream stops. A new target clears what the conversation
+// owned; the same agent again keeps its last view until the new snapshot.
+function watch(key, agent = null) {
+  stream?.close()
+  const id = agent?.agent_id || null
+  const s = { key, id, boot: null, epoch: 0, loading: false }
+  for (const l of lists.values()) halt(l)
+  stopTitles()
+  if (conv.key !== (id && key) || conv.id !== id)
+    Object.assign(conv, { session: null, msgSeq: -1, sessionSeq: -1, cmdSeq: -1 })
+  begin(conv)
+  conv.titleGen++
+  Object.assign(conv, {
+    key: id && key,
+    id,
+    backend: agent?.backend || null,
+    meta: id ? { agent_id: id, name: agent.name || id, backend: agent.backend || '' } : null,
+    state: 'unsynced',
+    attempt: 0,
+  })
+  const url = id
+    ? `/api/events?project=${encodeURIComponent(key)}&agent_id=${encodeURIComponent(id)}`
+    : '/api/events'
+  Object.assign(s, connect(url, (type, data) => stream === s && heard(s, type, data)))
+  stream = s
+  return s
+}
+// The server restarted after the stream connected: a new stream, then new snapshots.
+const restart = () => watch(state.key, current())
+function heard(s, type, data) {
+  if (type === 'connected' || type === 'resync') {
+    if (type === 'connected') s.boot = data.boot_id
+    s.epoch++
+    // A navigation loads the view it opened the stream for, and again if it reconnected meanwhile.
+    return resync(s.loading ? s.key : null)
+  }
+  if (!s.boot || data.boot_id !== s.boot) return
+  if (type === 'agent.updated') {
+    const l = lists.get(data.project_key + '\0' + data.backend)
+    if (l?.state === 'synced') {
+      applyList(l, data)
+      showList(l.key)
+    } else if (l) queue(l, data)
+    return
+  }
+  if (data.project_key !== conv.key || data.agent_id !== conv.id) return
+  if (conv.state === 'synced') applyConv(type, data)
+  else queue(conv, { type, data })
+}
+// After a (re)connect or a resync request every kept scope loads again. Lists of closed
+// branches are dropped; a branch loads again when it opens.
+function resync(loading = null) {
+  for (const [k, l] of lists) {
+    if (l.key === loading) continue
+    if (l.key === state.key || tree.isOpen(l.key)) syncList(l)
+    else {
+      halt(l)
+      lists.delete(k)
     }
   }
+  if (!loading && conv.id) syncConversation()
 }
-// What a refresh compares: the agent's state, its sessions and the last turn of the session.
-const stampOf = (a, sessions, last) =>
-  JSON.stringify([a.status, a.conflict, sessions, last?.turn_id, last?.status])
-// An idle refresh asks for the session list and the last turn without its trace.
-async function unchanged(key, agent, stamp) {
-  const params = { agent_id: agent.agent_id }
-  const quick = { ...params, session_id: agent.active_session_id, limit: 1, include_trace: false }
-  const [sessions, last] = await Promise.all([
-    call('session/list', agent.backend, params, key),
-    call('agent/messages', agent.backend, quick, key),
-  ])
-  return (
-    sessions.active_session_id === last.session_id &&
-    stampOf(agent, sessions, last.items.at(-1)) === stamp
+
+async function syncList(l) {
+  const s = stream,
+    gen = begin(l)
+  let res
+  try {
+    res = await call('agent/list', l.backend, {}, l.key)
+  } catch (e) {
+    if (gen !== l.gen || s !== stream) return
+    if (!l.attempt && l.key === state.key) notice(e.message, true)
+    return retry(l, () => syncList(l))
+  }
+  if (gen !== l.gen || s !== stream) return
+  if (res.boot_id !== s.boot) return restart()
+  takeList(l, res)
+  showList(l.key)
+}
+// A list snapshot anchors its scope; the events that waited for it apply on top.
+function takeList(l, res) {
+  l.agents = res.agents
+  l.seq = res.sync_seq
+  const pending = commit(l)
+  if (!pending) return void syncList(l)
+  for (const e of pending) applyList(l, e)
+}
+function applyList(l, e) {
+  if (e.seq <= l.seq) return
+  l.seq = e.seq
+  const old = l.agents.find((a) => a.agent_id === e.agent_id)
+  const rest = l.agents.filter((a) => a !== old)
+  if (e.deleted || e.closed) return void (l.agents = rest)
+  const { boot_id, seq, project_key, deleted, closed, ...summary } = e
+  l.agents = [...rest, { ...old, ...summary }]
+}
+// Both lists of a project, once both are known, go to the tree; for the current project also
+// to the page.
+function showList(key) {
+  const ls = engines.map((b) => lists.get(key + '\0' + b))
+  if (ls.some((l) => !l?.agents)) return
+  const agents = ls.flatMap((l) => l.agents)
+  tree.update(key, agents)
+  if (key !== state.key) return
+  state.agents = agents
+  if (!current() && !state.missing) return paint()
+  for (const l of ls) if (current() && l.state === 'synced') track(l)
+}
+// The shown agent follows its summary: closed or deleted elsewhere it is lost, and another
+// active session loads the conversation again.
+function track(l) {
+  const a = current()
+  if (l.backend !== a.backend || conv.id !== a.agent_id) return
+  const fresh = l.agents.find((x) => x.agent_id === a.agent_id)
+  if (!fresh) return lost()
+  const head = (x) => JSON.stringify([x.status, x.conflict, x.name, x.model])
+  state.current = fresh
+  if (head(a) !== head(fresh)) header(state.sessions)
+  if (
+    conv.state === 'synced' &&
+    fresh.active_session_id !== conv.session &&
+    l.seq > Math.min(conv.sessionSeq, conv.msgSeq)
   )
+    syncConversation(fresh.active_session_id)
 }
-// The turns a reply of the newest `limit` shows: back to `from` (the oldest turn shown) while
-// it is there, else the newest `count`. Earlier turns may exist when the reply left some out
-// or was full: one turn more than needed is asked for to tell.
-function frame({ session_id, items }, limit, from, count) {
-  let start = from ? items.findIndex((m) => m.turn_id === from) : -1
-  if (start < 0) start = Math.max(0, items.length - count)
-  return { session_id, items: items.slice(start), more: start > 0 || items.length === limit }
+// The shown agent was closed or deleted, or vanished before its view loaded. Its last view
+// stays read-only, never another agent's turns, and the stream lets go of its turns.
+function lost() {
+  const owned = current()?.agent_id === conv.id ? current() : null
+  const agent = owned ||
+    conv.meta || { agent_id: conv.id || '', name: conv.id || '未知 Agent', backend: conv.backend || '' }
+  try {
+    lose(agent, owned && conv.session ? state.turns : [])
+  } finally {
+    watch(state.key, null)
+  }
 }
-// The window of the active session: the newest WINDOW turns when the view opens; on a refresh
-// every turn still shown and any new ones, so nothing leaves the page under the reader.
-async function conversation(key, agent, idle = null) {
-  let session = agent.active_session_id
+
+// Turns load as an outline, their calls without arguments and results (contract §6.2).
+const outline = (items) => {
+  for (const m of items) if (m.trace?.some((t) => t.kind !== 'message')) m.lite = true
+  return items
+}
+// The newest page of the active session and the session list. A first look at an agent names
+// no session; the server answers with the active one (contract §5.1). The page holds the newest
+// WINDOW turns, or for the same session (`keep`) as many as came after earlier pages.
+async function snapshot(key, agent, keep = null, session = null) {
+  const params = { agent_id: agent.agent_id }
+  const limit = Math.min(10000, Math.max(WINDOW, keep?.count || 0))
   for (let tries = 0; tries < 3; tries++) {
-    const params = { agent_id: agent.agent_id }
-    const from = idle?.session === session ? idle.from : null
-    const count = from ? idle.count : WINDOW
-    let limit = count + (from ? 2 : 1)
-    const ask = () =>
-      call('agent/messages', agent.backend, { ...params, session_id: session, limit }, key)
-    let [sessions, history] = await Promise.all([
+    const page = { ...params, ...(session ? { session_id: session } : {}), limit, include_trace: 'outline' }
+    const [sessions, history] = await Promise.all([
       call('session/list', agent.backend, params, key),
-      ask(),
+      call('agent/messages', agent.backend, page, key),
     ])
-    // More new turns than room left: look further back for the oldest one shown, twice at most.
-    const found = () => history.items.some((m) => m.turn_id === from)
-    for (let i = 0; from && i < 2 && history.items.length === limit && !found(); i++) {
-      limit += WINDOW
-      history = await ask()
+    if (sessions.active_session_id === history.session_id) {
+      const items = outline(history.items)
+      const shown = history.session_id === keep?.session ? items : items.slice(-WINDOW)
+      const boot = sessions.boot_id === history.boot_id ? history.boot_id : null
+      return {
+        sessions,
+        history: { ...history, items: shown, more: history.has_more || shown.length < items.length },
+        boot,
+      }
     }
-    if (sessions.active_session_id === history.session_id)
-      return { sessions, history: frame(history, limit, from, count) }
     session = sessions.active_session_id
   }
   throw Error('会话正在切换，请稍后重试')
 }
-// Commit a fetched view in one step.
-function apply(view, force, gone) {
-  state.agents = view.agents
-  tree.update(view.key, view.agents)
-  if (view.lost) return lose(gone.agent, gone.turns)
-  const a = view.agent
-  if (!a) {
-    state.current = null
-    state.session = null
-    state.sessions = null
-    state.stamp = null
-    tree.setCurrent(view.key, null)
-    return paint()
+// The conversation loads again from its newest page; pages loaded with `before` are dropped
+// (contract §6.4) and the turns after them stay.
+async function syncConversation(session = null) {
+  if (!conv.id || !conv.backend) return
+  const s = stream,
+    gen = begin(conv)
+  conv.titleGen++
+  stopTitles()
+  const owned = current()?.agent_id === conv.id && conv.session
+  const keep = owned ? { session: conv.session, count: state.turns.length - state.older } : null
+  let view
+  try {
+    view = await snapshot(conv.key, { agent_id: conv.id, backend: conv.backend }, keep, session)
+  } catch (e) {
+    if (gen !== conv.gen || s !== stream) return
+    if (e.code === 'AGENT_NOT_FOUND') return lost()
+    if (!conv.attempt) notice(e.message, true)
+    return retry(conv, () => syncConversation())
   }
-  const changed = current()?.agent_id !== a.agent_id
-  const head = (x) => JSON.stringify([x?.status, x?.conflict, x?.name, x?.model])
-  const retitle = head(current()) !== head(a)
-  state.current = a
-  state.missing = null
-  state.last.set(view.key, a.agent_id)
-  tree.setCurrent(view.key, a.agent_id)
-  if (view.light) {
-    if (retitle) header(state.sessions)
-    return
-  }
-  const { sessions, history } = view
+  if (gen !== conv.gen || s !== stream) return
+  if (view.boot !== s.boot) return restart()
+  if (!current() || current().agent_id !== conv.id) return
+  showConversation(view)
+  takeConversation(view)
+}
+function showConversation({ sessions, history }) {
   const switching = state.session !== history.session_id
   if (switching) {
     saveDraft()
     state.session = history.session_id
     setDraft(state.drafts.get(state.session) || '')
+    state.earlier = null
   }
-  const stamp = stampOf(a, sessions, history.items.at(-1))
-  if (force || switching || changed || stamp !== state.stamp) {
-    const bottom = nearBottom()
-    state.stamp = stamp
-    state.turns = history.items
-    state.more = history.more
-    if (force || switching || changed) state.earlier = null
-    state.sessions = sessions
+  const bottom = nearBottom()
+  state.sessions = sessions
+  state.turns = history.items
+  state.older = 0
+  state.more = history.more
+  header(sessions)
+  renderTurns(state.turns)
+  if (bottom || switching) thread.scrollTop = thread.scrollHeight
+}
+// The conversation snapshot anchors its scope; the events that waited for it apply on top.
+function takeConversation({ sessions, history }) {
+  conv.session = history.session_id
+  conv.sessionSeq = sessions.sync_seq
+  conv.msgSeq = history.sync_seq
+  const pending = commit(conv)
+  if (!pending) return void syncConversation()
+  const gen = conv.gen
+  for (const { type, data } of pending) {
+    if (gen !== conv.gen || conv.state !== 'synced') return
+    applyConv(type, data)
+  }
+  // A list newer than both snapshots names another active session.
+  const a = current(),
+    l = lists.get(conv.key + '\0' + conv.backend)
+  if (
+    gen === conv.gen &&
+    a?.agent_id === conv.id &&
+    l?.state === 'synced' &&
+    a.active_session_id !== conv.session &&
+    l.seq > Math.min(conv.sessionSeq, conv.msgSeq)
+  )
+    syncConversation(a.active_session_id)
+}
+function applyConv(type, e) {
+  if (type === 'session.changed') {
+    if (e.reason === 'titled') return void (e.seq > conv.sessionSeq && titles(e.seq))
+    if (e.seq > Math.min(conv.sessionSeq, conv.msgSeq)) syncConversation()
+    return
+  }
+  // Slash commands come with L3; until then their order is only kept.
+  if (type === 'agent.commands') return void (conv.cmdSeq = Math.max(conv.cmdSeq, e.seq))
+  if (e.session_id !== conv.session || e.seq <= conv.msgSeq) return
+  conv.msgSeq = e.seq
+  if (type === 'turn.started') {
+    if (!state.turns.some((t) => t.turn_id === e.turn_id)) {
+      const bottom = nearBottom()
+      const { turn_id, session_id, action, prompt, source, created_at } = e
+      state.turns.push({ turn_id, session_id, action, prompt, source, created_at, status: 'running', answer: '', trace: [] })
+      renderTurns(state.turns)
+      if (bottom) thread.scrollTop = thread.scrollHeight
+    }
+    // Compacting drops the pages loaded with `before` (contract §6.4).
+    if (e.action === 'compact') syncConversation()
+    return
+  }
+  const turn = state.turns.find((t) => t.turn_id === e.turn_id)
+  if (!turn) return void syncConversation()
+  if (type === 'turn.delta') turn.answer = (turn.answer || '') + e.delta
+  else if (type === 'turn.answer') turn.answer = e.answer
+  else if (type === 'turn.trace') {
+    turn.trace ??= []
+    if (e.index < 0 || e.deleteCount < 0 || e.index + e.deleteCount > turn.trace.length)
+      return void syncConversation()
+    turn.trace.splice(e.index, e.deleteCount, ...e.entries)
+    // Codex changes its candidate reply and the trace in one step: one event, one paint.
+    if (Object.hasOwn(e, 'answer')) turn.answer = e.answer
+  } else if (type === 'turn.finished') {
+    const { status, answer, usage, error, workspace_changed, workspace_note, finished_at } = e
+    Object.assign(turn, { status, answer, usage, error, workspace_changed, workspace_note, finished_at })
+    if (turn.action === 'compact') return void syncConversation()
+  }
+  repaint(turn)
+}
+// A titled session refreshes the session list only. A list that names another active session
+// loads the conversation instead. A failed refresh tries again, three times at most.
+async function titles(seq, attempt = 0) {
+  if (conv.state !== 'synced') return
+  const s = stream,
+    gen = conv.gen,
+    mark = ++conv.titleGen
+  stopTitles()
+  const mine = () => s === stream && gen === conv.gen && mark === conv.titleGen && conv.state === 'synced'
+  let res
+  try {
+    res = await call('session/list', conv.backend, { agent_id: conv.id }, conv.key)
+  } catch {
+    if (!mine() || attempt >= TITLE_RETRY.length) return
+    conv.titleTimer = setTimeout(() => mine() && titles(seq, attempt + 1), TITLE_RETRY[attempt])
+    return
+  }
+  if (!mine()) return
+  if (res.boot_id !== s.boot) return restart()
+  if (res.active_session_id !== conv.session) return void syncConversation(res.active_session_id)
+  conv.sessionSeq = Math.max(conv.sessionSeq, seq, res.sync_seq)
+  state.sessions = res
+  header(res)
+}
+// Live events repaint their turn, once a frame at most.
+const dirty = new Set()
+let frame = 0
+function repaint(m) {
+  dirty.add(m.turn_id)
+  frame ||= requestAnimationFrame(() => {
+    frame = 0
+    for (const id of dirty) {
+      const turn = state.missing ? null : state.turns.find((t) => t.turn_id === id)
+      if (turn) paintTurn(turn)
+    }
+    dirty.clear()
+    catchUp()
+  })
+}
+// A long reply that grows faster than it is parsed shows older text for a moment
+// (markdown.js); its newest text shows once the pause is over, even when no event follows.
+let lag = 0
+function catchUp() {
+  clearTimeout(lag)
+  const late = () =>
+    state.missing ? [] : state.turns.filter((m) => m.status === 'running' && behind(m.turn_id, layout(m).answer))
+  if (!late().length) return
+  lag = setTimeout(() => {
+    for (const m of late()) if (overdue(m.turn_id, layout(m).answer)) paintTurn(m)
+    catchUp()
+  }, 700)
+}
+// A card that shows its rows (the live card, or one the reader opened) needs its turn's whole
+// trace: it loads once, by turn (contract §6.1). Entries the stream already replaced stay.
+const filling = new Set()
+function fill() {
+  if (state.missing || !current()) return
+  for (const m of state.turns) {
+    const v = opened.get(m.turn_id)
+    const open = m.status === 'running' || (v && [...v.cards.values()].some(Boolean))
+    if (m.lite && open) whole(m.turn_id)
+  }
+}
+async function whole(id) {
+  if (filling.has(id)) return
+  filling.add(id)
+  const s = stream,
+    gen = conv.gen
+  let again = false
+  try {
+    const [full] = (await invoke('agent/messages', { session_id: state.session, turn_id: id, include_trace: true }))
+      .items
+    if (s !== stream) return
+    // A newer snapshot replaced the turn meanwhile: ask again for that one.
+    if (gen !== conv.gen) return void (again = true)
+    const m = state.turns.find((t) => t.turn_id === id)
+    if (!m?.lite) return
+    const byId = new Map((full.trace || []).filter((t) => t.id).map((t) => [t.id, t]))
+    m.trace =
+      m.status === 'running'
+        ? m.trace.map((t, i) => ('arguments' in t ? t : (t.id ? byId.get(t.id) : full.trace?.[i]) || t))
+        : full.trace || []
+    m.lite = false
+    paintTurn(m, false)
+  } catch (e) {
+    if (s === stream) notice(e.message, true)
+  } finally {
+    filling.delete(id)
+    if (again) fill()
+  }
+}
+
+// Fetch the view of a navigation without touching the page. The stream follows the target
+// first, so its snapshots are anchored in it (contract §5.2).
+// mode 'enter': first visit, fall back to the newest agent.
+// mode 'pick': the agent was chosen explicitly and must still exist.
+// mode 'list': the lists only.
+async function look(key, id, mode, mine) {
+  let renew = false
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const hint = id ? tree.find(key, id) || { agent_id: id } : null
+    const reuse = !renew && stream?.key === key && stream.id === id && stream.boot
+    const s = reuse ? stream : watch(key, hint)
+    renew = false
+    s.loading = true
+    await s.ready
+    if (!mine()) return null
+    const epoch = s.epoch,
+      ls = engines.map((b) => listOf(key, b)),
+      gens = ls.map(begin)
+    const res = await Promise.all(engines.map((b) => call('agent/list', b, {}, key)))
+    if (!mine()) return null
+    // The server restarted after the stream connected.
+    if (res.some((r) => r.boot_id !== s.boot)) {
+      renew = true
+      continue
+    }
+    const agents = res.flatMap((r) => r.agents)
+    const view = { key, agents, s, epoch, ls, gens, res }
+    let agent = id ? agents.find((a) => a.agent_id === id) : null
+    if (!agent && mode === 'enter') agent = [...agents].sort(newestFirst)[0] || null
+    if (!agent) return { ...view, agent: null, lost: mode === 'pick' && !!id }
+    // The turns of another agent need a stream of their own.
+    if (agent.agent_id !== s.id) {
+      id = agent.agent_id
+      continue
+    }
+    conv.backend = agent.backend
+    conv.meta = { agent_id: agent.agent_id, name: agent.name, backend: agent.backend }
+    try {
+      begin(conv)
+      const shot = await snapshot(key, agent)
+      if (!mine()) return null
+      if (shot.boot !== s.boot) {
+        renew = true
+        continue
+      }
+      return { ...view, agent, ...shot }
+    } catch (e) {
+      if (!mine()) return null
+      // The agent was closed or deleted between the list and its history.
+      if (e.code !== 'AGENT_NOT_FOUND') throw e
+      if (mode !== 'enter') {
+        const other = (a) => a.agent_id !== agent.agent_id
+        const rest = res.map((r) => ({ ...r, agents: r.agents.filter(other) }))
+        return { ...view, agents: agents.filter(other), res: rest, agent: null, lost: true }
+      }
+    }
+  }
+  throw Error('Agent 列表正在变化，请稍后重试')
+}
+// Commit a fetched view in one step. Then its snapshots anchor the scopes and the events that
+// waited for them apply.
+function apply(view, gone) {
+  const { key, s } = view
+  s.loading = false
+  state.agents = view.agents
+  tree.update(key, view.agents)
+  const a = view.agent
+  if (view.lost) lose(gone.agent, gone.turns)
+  else if (!a) {
+    state.current = null
+    state.session = null
+    state.sessions = null
+    tree.setCurrent(key, null)
+    paint()
+  } else {
+    state.current = a
+    state.missing = null
+    state.last.set(key, a.agent_id)
+    tree.setCurrent(key, a.agent_id)
+    const { sessions, history } = view
+    if (state.session !== history.session_id) {
+      saveDraft()
+      state.session = history.session_id
+      setDraft(state.drafts.get(state.session) || '')
+    }
+    Object.assign(state, { sessions, turns: history.items, older: 0, more: history.more, earlier: null })
     header(sessions)
     renderTurns(history.items)
-    if (bottom || force || switching) thread.scrollTop = thread.scrollHeight
+    thread.scrollTop = thread.scrollHeight
+    takeConversation(view)
   }
+  view.ls.forEach((l, i) => stream === s && view.gens[i] === l.gen && takeList(l, view.res[i]))
+  if (stream !== s) return
+  showList(key)
+  if (stream !== s) return
+  // Without a shown agent the stream needs no turns.
+  if (!current() && s.id) return void watch(key, null)
+  if (s.epoch !== view.epoch) resync()
 }
 function enter(key, push) {
   if (state.key && current()) sessionStorage.setItem('last-agent:' + state.key, current().agent_id)
@@ -564,9 +939,9 @@ function enter(key, push) {
     session: null,
     sessions: null,
     turns: [],
+    older: 0,
     more: false,
     earlier: null,
-    stamp: null,
   })
   document.title = here().name + ' · Agent Hub'
 }
@@ -589,31 +964,51 @@ function trouble(error, key, id, retry) {
     `<div class="center"><div class="box error" role="alert"><b>${esc(state.trouble.title)}</b><p>${esc(error.message)}</p>${button('retryNav', '重试', 'refresh', 'line small')}</div></div>`,
   )
 }
-// Foreground navigation. Data is fetched first and committed in one step.
+// A failed navigation keeps the view shown, and the stream goes back to it.
+function stay() {
+  if (!state.key) {
+    stream?.close()
+    stream = null
+    return
+  }
+  const id = current()?.agent_id || null
+  if (stream?.key === state.key && stream.id === id) {
+    stream.loading = false
+    return resync()
+  }
+  watch(state.key, current())
+}
+// Foreground navigation. Data is fetched first and committed in one step. `landed` settles
+// when the newest navigation ends.
+let landed = Promise.resolve()
 async function navigate(key, id = null, { mode = 'pick', push = true } = {}) {
   const token = ++nav
+  let land
+  landed = new Promise((resolve) => (land = resolve))
   saveDraft()
   setBusy(true)
   const entering = key !== state.key
   try {
     const [operator, view] = await Promise.all([
       entering || !state.operator ? post('operator/settings', {}, key) : state.operator,
-      fetchView(key, id, mode),
+      look(key, id, mode, () => token === nav),
     ])
     if (token !== nav) return false
     const gone = view.lost ? known(key, id) : null
     if (entering) enter(key, push)
     state.operator = operator
     state.trouble = null
-    apply(view, true, gone)
+    apply(view, gone)
     if (entering) closeDrawers()
     return true
   } catch (e) {
     if (token !== nav) return false
     trouble(e, key, id, () => navigate(key, id, { mode, push }))
+    stay()
     return false
   } finally {
     if (token === nav) setBusy(false)
+    land()
   }
 }
 // Entering another project closes any open drawer: drawers belong to the project
@@ -624,86 +1019,27 @@ function closeDrawers() {
   drawer.close()
   notice(`已切换到「${here().name}」，已关闭未提交的窗口`)
 }
+// A drawer opens on the view the page lands on. One asked for while a navigation runs, the
+// first one included, waits for it: on the view being replaced it could never act.
+let started = null
+async function settled() {
+  await started?.catch(() => {})
+  while (navigating) await landed
+}
 const remembered = (key) => state.last.get(key) || sessionStorage.getItem('last-agent:' + key)
 const go = (key, push = true) => navigate(key, remembered(key), { mode: 'enter', push })
 const reload = (id = current()?.agent_id) =>
   navigate(state.key, id || null, { mode: id ? 'pick' : 'list' })
-// A poll asked for while one is in flight runs right after it.
-let again = false
-const refreshSoon = () => (polling ? (again = true) : poll())
-// A local change (a sent message shown at once) voids any poll that started before it.
-let edits = 0
-async function poll() {
-  if (!state.key || navigating || polling) return
-  polling = true
-  const token = nav,
-    key = state.key,
-    id = current()?.agent_id || null,
-    session = state.session,
-    seen = edits
-  // While the shown turn runs the stream owns it, so the poll fetches the agent list only.
-  // A finished turn or a newer one brings back the full history.
-  const live = state.turns.findLast((t) => t.status === 'running')
-  const light = (a) =>
-    !!live &&
-    a.status === 'running' &&
-    a.active_turn_id === live.turn_id &&
-    a.active_session_id === session
-  try {
-    const from = state.turns[0]?.turn_id ?? null
-    const idle = { stamp: state.stamp, session, from, count: state.turns.length }
-    const view = await fetchView(key, id, id ? 'pick' : 'list', light, idle)
-    if (token !== nav || navigating || key !== state.key || id !== (current()?.agent_id || null))
-      return
-    if (seen !== edits) return void (again = true)
-    apply(view, false, view.lost ? known(key, id) : null)
-  } catch (e) {
-    notice(e.message, true)
-  } finally {
-    polling = false
-    if (again) {
-      again = false
-      poll()
-    }
-  }
-}
-// Streaming: while the shown agent runs, only its running turn is fetched, and only the
-// stream writes that turn until it ends; then the whole view refreshes once. Each request
-// belongs to the view and turn that asked. A reply, an error or the cleanup of a request
-// for another view is dropped, and such a request never holds up the new view.
-let flight = null
-const viewNow = () => [nav, state.key, state.session, current()?.agent_id].join('\n')
-const content = (t) => JSON.stringify([t.status, t.answer, t.trace, t.error])
-async function stream() {
-  const a = current()
-  const turn = state.turns.findLast((t) => t.status === 'running')
-  if (!a || a.status !== 'running' || !turn || navigating || state.missing) return
-  const view = viewNow()
-  const ticket = view + '\n' + turn.turn_id
-  if (flight === ticket) return
-  flight = ticket
-  const mine = () => !navigating && viewNow() === view
-  try {
-    const params = { agent_id: a.agent_id, turn_id: turn.turn_id }
-    const [fresh] = (await call('agent/messages', a.backend, params, state.key)).items
-    if (!mine()) return
-    const i = state.turns.findIndex((t) => t.turn_id === turn.turn_id)
-    // A finished copy from a full refresh is final.
-    if (i < 0 || state.turns[i].status !== 'running') return
-    // A long reply can show older text after a throttled parse; repaint it once it is due.
-    const changed =
-      content(state.turns[i]) !== content(fresh) || overdue(fresh.turn_id, fresh.answer || '')
-    state.turns[i] = fresh
-    if (changed) paintTurn(fresh)
-    if (fresh.status !== 'running') refreshSoon()
-  } catch (e) {
-    if (!mine()) return
-    // The turn can vanish through a rollback elsewhere; the refresh shows what is left.
-    if (e.code === 'TURN_NOT_FOUND') refreshSoon()
-    else notice(e.message, true)
-  } finally {
-    if (flight === ticket) flight = null
-  }
+// A branch of the tree loads both lists of its project; while the branch stays open (or is
+// the current project) the stream keeps them current.
+async function loadProject(key) {
+  const s = stream,
+    ls = engines.map((b) => listOf(key, b)),
+    gens = ls.map(begin)
+  const res = await Promise.all(engines.map((b) => background(() => call('agent/list', b, {}, key))))
+  const mine = (i) => s && s === stream && gens[i] === ls[i].gen && res[i].boot_id === s.boot
+  ls.forEach((l, i) => mine(i) && takeList(l, res[i]))
+  return res.flatMap((r, i) => (mine(i) ? ls[i].agents : r.agents))
 }
 async function select({ id, project }) {
   setRail(false, false)
@@ -719,61 +1055,61 @@ async function addAndOpen(path, guard = (request) => request) {
   if ($('#drawer').open) $('#drawer').close()
   await go(added.key)
 }
-// 显示更早的 20 轮. The API has no paging yet: the newest turns are fetched again, 20 more than
-// shown. Turns already shown stay as they are, and the turn at the top keeps its place on
-// screen. Refreshes that started before the reply are void: they would bring the old window.
-// Each load holds the row with its own ticket. A load whose view moved on (another agent or
-// session, a navigation, a window that no longer starts at the same turn) only gives the row
-// back. The focus returns to the row only if the reader left it there.
+// 显示更早的 20 轮: the 20 turns before the oldest shown (contract §6.1), merged above it; the
+// turn at the top keeps its place on screen. Each load holds the row with its own ticket. A
+// page belongs to the snapshot it was asked in: one that returns for another view, after the
+// conversation loaded again or with the window moved, only gives the row back. A rollback that
+// removed its first turn (TURN_NOT_FOUND) drops the earlier pages: the conversation loads again.
+// The focus returns to the row only if the reader left it there.
 async function earlier() {
   const a = current()
-  if (navigating || state.missing || !a || state.earlier?.loading) return
+  if (navigating || state.missing || !a || state.earlier?.loading || conv.state !== 'synced') return
   const ticket = { loading: true },
     token = nav,
-    key = state.key,
-    session = state.session,
+    s = stream,
+    gen = conv.gen,
+    session = conv.session,
     first = state.turns[0]?.turn_id
-  const limit = state.turns.length + WINDOW + 1
   const row = () => thread.querySelector('.earlier')
   const focus = document.activeElement
   const held = !focus || focus === document.body || !!row()?.contains(focus)
-  edits++
   state.earlier = ticket
   renderTurns(state.turns)
   if (held) row()?.focus({ preventScroll: true })
   let reply, error
   try {
-    reply = await invoke('agent/messages', { session_id: session, limit })
+    const page = { session_id: session, before: first, limit: WINDOW, include_trace: 'outline' }
+    reply = await invoke('agent/messages', page)
   } catch (e) {
     error = e
   }
-  // A view that changed (apply) has let go of the row already.
+  // A view that changed (a snapshot) has let go of the row already.
   if (state.earlier !== ticket) return
   const ours = !!row()?.contains(document.activeElement)
   const same =
     token === nav &&
     !navigating &&
-    key === state.key &&
-    session === state.session &&
-    current()?.agent_id === a.agent_id
+    s === stream &&
+    gen === conv.gen &&
+    session === conv.session &&
+    current()?.agent_id === a.agent_id &&
+    state.turns[0]?.turn_id === first
   const anchor = thread.querySelector(`.turn[data-turn="${CSS.escape(first)}"]`)
-  const at = reply ? reply.items.findIndex((m) => m.turn_id === first) : -1
-  state.earlier = same && error ? { error } : null
-  if (same && reply && anchor && state.turns[0]?.turn_id === first && at >= 0) {
-    edits++
-    const start = Math.max(0, at - WINDOW)
-    state.more = start > 0 || reply.items.length === limit
+  const gone = same && error?.code === 'TURN_NOT_FOUND'
+  state.earlier = same && error && !gone ? { error } : null
+  if (same && reply && reply.boot_id !== s.boot) restart()
+  else if (same && reply && anchor) {
+    const shown = new Set(state.turns.map((t) => t.turn_id))
+    const page = outline(reply.items).filter((m) => !shown.has(m.turn_id))
+    state.more = reply.has_more
+    state.older += page.length
     const top = anchor.getBoundingClientRect().top
-    state.turns = [...reply.items.slice(start, at), ...state.turns]
+    state.turns = [...page, ...state.turns]
     renderTurns(state.turns)
     thread.scrollTop += anchor.getBoundingClientRect().top - top
   } else {
     if (shownAgent()) renderTurns(shown(), shownAgent())
-    // The shown turns changed meanwhile (a rollback elsewhere): the next refresh brings them.
-    if (same && reply) {
-      state.stamp = null
-      refreshSoon()
-    }
+    if (gone) syncConversation()
   }
   if (ours) (row()?.querySelector('button') || thread).focus({ preventScroll: true })
 }
@@ -805,8 +1141,7 @@ async function send() {
     session = state.session
   const job = await invoke('agent/send', { prompt, wait: false })
   if (session === state.session && draft.value === prompt) setDraft('')
-  // Show the message and the running state at once, even when a poll replaced the agent
-  // record meanwhile. Polls that started earlier are void; the stream then owns the turn.
+  // Show the message and the running state at once; the stream may have shown them already.
   const ours =
     token === nav &&
     !navigating &&
@@ -814,14 +1149,12 @@ async function send() {
     session === state.session &&
     current()?.agent_id === id
   if (ours) {
-    edits++
-    const started = new Date().toISOString()
+    const at = new Date().toISOString()
     Object.assign(current(), {
       status: 'running',
       active_turn_id: job.turn_id,
-      active_started_at: started,
+      active_started_at: at,
     })
-    // A poll that finished during the send may already list the turn.
     if (!state.turns.some((t) => t.turn_id === job.turn_id))
       state.turns = [
         ...state.turns,
@@ -831,7 +1164,7 @@ async function send() {
           source: 'console',
           prompt,
           status: 'running',
-          created_at: started,
+          created_at: at,
           answer: '',
           trace: [],
         },
@@ -841,7 +1174,6 @@ async function send() {
     renderTurns(state.turns)
     thread.scrollTop = thread.scrollHeight
   }
-  refreshSoon()
 }
 // Phone layout: the rail is a drawer. The page behind it is inert while it is open.
 function setRail(open, focus = true) {
@@ -977,15 +1309,14 @@ async function refresh() {
 async function init() {
   const registry = await post('operator/projects', {})
   state.projects = registry.projects
-  tree ??= projectTree({ load: (key) => listAgents(key, background), labels })
+  tree ??= projectTree({ load: loadProject, labels })
   tree.setProjects(registry.projects)
   const start = registry.projects.some((p) => p.key === projectKey) ? projectKey : registry.default
   history.replaceState({ project: start }, '')
   refresh()
   await go(start, false)
 }
-const actions = {
-  ...drawers(state, {
+const drawn = drawers(state, {
     reload,
     go,
     addAndOpen,
@@ -1000,7 +1331,9 @@ const actions = {
     // Drawers may act only in the project and navigation they were opened for.
     token: () => nav,
     fresh: (key, token) => token === nav && !navigating && key === state.key,
-  }),
+})
+const actions = {
+  ...drawn,
   refresh,
   rollback,
   earlier,
@@ -1013,7 +1346,7 @@ const actions = {
   },
   stop: () => (navigating ? null : invoke('agent/cancel')),
   newSession: () => changeSession(),
-  retry: () => init(),
+  retry: () => (started = init()),
   retryNav: () => state.trouble?.retry(),
   copy: async ({ id }) => {
     const turns = state.missing ? state.missing.turns : state.turns
@@ -1032,12 +1365,22 @@ const actions = {
     notice('已复制代码')
   },
 }
-installDrop(actions.addProject, addAndOpen)
+installDrop(async (...args) => {
+  await settled()
+  drawn.addProject(...args)
+}, addAndOpen)
 document.addEventListener('click', (e) => {
   const control = e.target.closest('[data-action]')
   if (!control) return
-  const fn = actions[control.dataset.action]
-  if (fn) guarded(() => fn(control.dataset, control), control.tagName === 'BUTTON' ? control : null)
+  const name = control.dataset.action
+  const fn = actions[name]
+  if (!fn) return
+  // A drawer asked for from the page opens once the page lands (settled).
+  const wait = name in drawn && !control.closest('#drawer')
+  guarded(async () => {
+    if (wait) await settled()
+    await fn(control.dataset, control)
+  }, control.tagName === 'BUTTON' ? control : null)
 })
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
@@ -1093,6 +1436,7 @@ thread.addEventListener('click', (e) => {
     })
   }
   if (act === 'card') view.cards.set(key, control.getAttribute('aria-expanded') !== 'true')
+  if (act === 'card' && m.lite && !state.missing) whole(m.turn_id)
   if (act === 'row') {
     view.row = view.row === key ? null : key
     // Opening a row is the reader's choice for its card too: when the turn ends, a live card
@@ -1159,7 +1503,7 @@ draft.onkeydown = (e) => {
     if (!$('#send').disabled) guarded(send, $('#send'))
   }
 }
-init().catch((e) => {
+started = init().catch((e) => {
   put(
     thread,
     `<div class="center"><div class="box error">${esc(e.message)} ${button('retry', '重试', 'refresh', 'line small')}</div></div>`,
@@ -1179,12 +1523,3 @@ setInterval(refresh, usageEvery)
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && Date.now() - lastRefresh >= usageEvery) refresh()
 })
-setInterval(() => {
-  if (!document.hidden && !$('#drawer').open) poll()
-}, 2500)
-setInterval(() => {
-  if (!document.hidden) stream()
-}, 700)
-setInterval(() => {
-  if (!document.hidden && tree) tree.refreshOpen()
-}, 30 * 1000)

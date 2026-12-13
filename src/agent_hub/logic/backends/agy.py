@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 from collections.abc import Callable
@@ -191,12 +192,16 @@ class Agy(Backend):
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=err_file,
+                start_new_session=True,
             )
             try:
                 stdout, _ = await asyncio.wait_for(proc.communicate(), 35)
             finally:
                 if proc.returncode is None:
-                    proc.kill()
+                    with suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with suppress(ProcessLookupError):
+                        proc.kill()
                     await proc.wait()
             out_text = stdout.decode(errors="replace")
             if proc.returncode:

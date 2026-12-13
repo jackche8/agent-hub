@@ -1091,6 +1091,7 @@ from pathlib import Path
 tools = json.loads(os.environ["FAKE_MCP_TOOLS"])
 gate_dir = os.environ.get("FAKE_MCP_GATE_DIR")
 gate_name = os.environ.get("FAKE_MCP_GATE_NAME")
+seq_dir = os.environ.get("FAKE_MCP_SEQ_DIR")
 log_file = os.environ.get("FAKE_MCP_LOG")
 
 
@@ -1123,6 +1124,20 @@ for raw in sys.stdin:
             (gd / gate_name).touch()
             end = time.monotonic() + 8.0
             while not (gd / f"{gate_name}-ok").exists() and time.monotonic() < end:
+                time.sleep(0.002)
+        elif seq_dir:
+            sd = Path(seq_dir)
+            n = 1
+            while True:
+                marker = sd / f"probe-{n}"
+                try:
+                    fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    os.close(fd)
+                    break
+                except FileExistsError:
+                    n += 1
+            end = time.monotonic() + 8.0
+            while not (sd / f"probe-{n}-ok").exists() and time.monotonic() < end:
                 time.sleep(0.002)
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}), flush=True)
 """
@@ -1263,6 +1278,7 @@ def _r2_write_mcp_config(
     *,
     gate_dir: Path | None = None,
     gate_name: str | None = None,
+    seq_dir: Path | None = None,
     log_file: Path | None = None,
 ) -> None:
     import sys
@@ -1271,6 +1287,8 @@ def _r2_write_mcp_config(
     if gate_dir is not None and gate_name is not None:
         env["FAKE_MCP_GATE_DIR"] = str(gate_dir)
         env["FAKE_MCP_GATE_NAME"] = gate_name
+    if seq_dir is not None:
+        env["FAKE_MCP_SEQ_DIR"] = str(seq_dir)
     if log_file is not None:
         env["FAKE_MCP_LOG"] = str(log_file)
     cfg = {
@@ -1870,3 +1888,385 @@ async def test_r2_b6_drain_tracks_async_mutations_and_mcp_restrict_publishes_sse
         await runner.shutdown(grace_sec=0.2)
         app.state.projects.close()
         store.close()
+
+
+async def test_r3_b1_bounded_reverify_prevents_orphan_agent_and_stale_create(
+    paths, tmp_path, monkeypatch
+):
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+    from agent_hub.logic.tool_policy import Permissions, Settings
+
+    bin_dir = tmp_path / "r3_b1_bin"
+    gate_dir = tmp_path / "r3_b1_gate"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    _r2_install_cli(bin_dir, "codex")
+    mcp_script = tmp_path / "fake_mcp_r3.py"
+    mcp_script.write_text(_R2_MCP_SERVER_SCRIPT, encoding="utf-8")
+
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R2_GATE_DIR", str(gate_dir))
+    monkeypatch.setenv("R2_CLI_MODE", "normal")
+
+    store = Sessions(paths)
+    store.register(paths)
+    runner = Runner(EventBus())
+
+    async def approve(_msg: str) -> bool:
+        return True
+
+    svc = Service(store, approve, runner=runner)
+    app = http_app(svc, token="r3-tok", write_token=False)
+    seq_dir: Path | None = None
+
+    def new_seq(name: str) -> Path:
+        nonlocal seq_dir
+        seq_dir = tmp_path / f"r3_seq_{name}"
+        seq_dir.mkdir()
+        _r2_write_mcp_config(
+            paths.project,
+            mcp_script,
+            [
+                {"name": "fs_read", "inputSchema": {"type": "object"}},
+                {"name": "fs_search", "inputSchema": {"type": "object"}},
+            ],
+            seq_dir=seq_dir,
+        )
+        return seq_dir
+
+    def reset_settings() -> None:
+        store.configure(
+            Settings(
+                mcp_only=True,
+                permissions=Permissions(mcp_servers=["myai_tools"], mcp_tools={}),
+            )
+        )
+
+    async def set_operator(http: httpx.AsyncClient, mcp_servers: list[str], mcp_tools: dict):
+        resp = await http.post(
+            "/api/operator/settings",
+            json={
+                "settings": {
+                    "mcp_only": True,
+                    "permissions": {"mcp_servers": mcp_servers, "mcp_tools": mcp_tools},
+                }
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://localhost", trust_env=False
+        ) as http:
+            # --- Case 1: Reviewer repro on agent.run (narrow at probe 1, disable MCP at probe 2) ---
+            reset_settings()
+            sd = new_seq("run_disable")
+            run_task = asyncio.create_task(
+                http.post("/api/agent/run", json={"backend": "codex", "params": {"prompt": "hi"}})
+            )
+            await _r2_wait_until((sd / "probe-1").exists)
+            await set_operator(http, ["myai_tools"], {"myai_tools": ["fs_read"]})
+            (sd / "probe-1-ok").touch()
+            await _r2_wait_until((sd / "probe-2").exists)
+            await set_operator(http, [], {})
+            (sd / "probe-2-ok").touch()
+
+            resp = await asyncio.wait_for(run_task, timeout=5.0)
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "MYAI_REQUIRED"
+            listed = (await http.post("/api/agent/list", json={"backend": "codex"})).json()
+            assert listed["agents"] == []
+            assert not (gate_dir / "cli.log").exists()
+
+            # --- Case 2: Reviewer repro on agent.create (narrow at probe 1, disable MCP at probe 2) ---
+            reset_settings()
+            sd = new_seq("create_disable")
+            create_task = asyncio.create_task(
+                http.post("/api/agent/create", json={"backend": "codex", "params": {"name": "C1"}})
+            )
+            await _r2_wait_until((sd / "probe-1").exists)
+            await set_operator(http, ["myai_tools"], {"myai_tools": ["fs_read"]})
+            (sd / "probe-1-ok").touch()
+            await _r2_wait_until((sd / "probe-2").exists)
+            await set_operator(http, [], {})
+            (sd / "probe-2-ok").touch()
+
+            resp = await asyncio.wait_for(create_task, timeout=5.0)
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "MYAI_REQUIRED"
+            listed = (await http.post("/api/agent/list", json={"backend": "codex"})).json()
+            assert listed["agents"] == []
+
+            # --- Case 3: Consecutive valid changes on agent.run -> CONFIG_CHANGED (max 2 rounds, no orphan) ---
+            reset_settings()
+            sd = new_seq("run_three_valid")
+            run_task = asyncio.create_task(
+                http.post("/api/agent/run", json={"backend": "codex", "params": {"prompt": "hi"}})
+            )
+            await _r2_wait_until((sd / "probe-1").exists)
+            await set_operator(http, ["myai_tools"], {"myai_tools": ["fs_read", "fs_search"]})
+            (sd / "probe-1-ok").touch()
+            await _r2_wait_until((sd / "probe-2").exists)
+            await set_operator(http, ["myai_tools"], {"myai_tools": ["fs_read"]})
+            (sd / "probe-2-ok").touch()
+
+            resp = await asyncio.wait_for(run_task, timeout=5.0)
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "CONFIG_CHANGED"
+            assert not (sd / "probe-3").exists()
+            listed = (await http.post("/api/agent/list", json={"backend": "codex"})).json()
+            assert listed["agents"] == []
+
+            # --- Case 4: Consecutive change + drain during 2nd probe -> 503 SERVICE_DRAINING, no orphan ---
+            reset_settings()
+            sd = new_seq("run_drain")
+            run_task = asyncio.create_task(
+                http.post("/api/agent/run", json={"backend": "codex", "params": {"prompt": "hi"}})
+            )
+            await _r2_wait_until((sd / "probe-1").exists)
+            await set_operator(http, ["myai_tools"], {"myai_tools": ["fs_read", "fs_search"]})
+            (sd / "probe-1-ok").touch()
+            await _r2_wait_until((sd / "probe-2").exists)
+            await set_operator(http, ["myai_tools"], {"myai_tools": ["fs_read"]})
+            await http.post("/internal/admin/drain", headers={"X-Agent-Token": "r3-tok"})
+            (sd / "probe-2-ok").touch()
+
+            resp = await asyncio.wait_for(run_task, timeout=5.0)
+            assert resp.status_code == 503
+            assert resp.json()["error"]["code"] == "SERVICE_DRAINING"
+            listed = (await http.post("/api/agent/list", json={"backend": "codex"})).json()
+            assert listed["agents"] == []
+            await http.post("/internal/admin/resume", headers={"X-Agent-Token": "r3-tok"})
+
+            # --- Case 5: Single change then stable -> returns final effective plan ---
+            reset_settings()
+            sd = new_seq("create_stable")
+            create_task = asyncio.create_task(
+                http.post("/api/agent/create", json={"backend": "codex", "params": {"name": "S1"}})
+            )
+            await _r2_wait_until((sd / "probe-1").exists)
+            await set_operator(http, ["myai_tools"], {"myai_tools": ["fs_read"]})
+            (sd / "probe-1-ok").touch()
+            await _r2_wait_until((sd / "probe-2").exists)
+            (sd / "probe-2-ok").touch()
+
+            resp = await asyncio.wait_for(create_task, timeout=5.0)
+            assert resp.status_code == 200, resp.text
+            created = resp.json()
+            aid = created["agent_id"]
+            assert created["file_tools"] == "mcp_verified"
+            assert created["effective"]["conflict"] is None
+            assert created["effective"]["mcp_tools"]["myai_tools"] == ["fs_read"]
+            listed = (await http.post("/api/agent/list", json={"backend": "codex"})).json()
+            assert len(listed["agents"]) == 1
+            assert listed["agents"][0]["file_tools"] == "mcp_verified"
+            assert listed["agents"][0]["conflict"] is None
+
+            # --- Case 6: agent.send & session.compact share the same bounded reverify before dispatch ---
+            reset_settings()
+            sd = new_seq("send_reverify")
+            send_task = asyncio.create_task(
+                http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "prompt": "go", "wait": False},
+                    },
+                )
+            )
+            await _r2_wait_until((sd / "probe-1").exists)
+            await set_operator(http, ["myai_tools"], {"myai_tools": ["fs_read", "fs_search"]})
+            (sd / "probe-1-ok").touch()
+            await _r2_wait_until((sd / "probe-2").exists)
+            await set_operator(http, ["myai_tools"], {"myai_tools": ["fs_read"]})
+            (sd / "probe-2-ok").touch()
+
+            resp = await asyncio.wait_for(send_task, timeout=5.0)
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "CONFIG_CHANGED"
+            msgs = (
+                await http.post(
+                    "/api/agent/messages", json={"backend": "codex", "params": {"agent_id": aid}}
+                )
+            ).json()
+            assert msgs["items"] == []
+
+            reset_settings()
+            sd = new_seq("compact_reverify")
+            compact_task = asyncio.create_task(
+                http.post(
+                    "/api/session/compact",
+                    json={"backend": "codex", "params": {"agent_id": aid, "wait": False}},
+                )
+            )
+            await _r2_wait_until((sd / "probe-1").exists)
+            await set_operator(http, ["myai_tools"], {"myai_tools": ["fs_read"]})
+            (sd / "probe-1-ok").touch()
+            await _r2_wait_until((sd / "probe-2").exists)
+            await set_operator(http, [], {})
+            (sd / "probe-2-ok").touch()
+
+            resp = await asyncio.wait_for(compact_task, timeout=5.0)
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "MYAI_REQUIRED"
+            msgs = (
+                await http.post(
+                    "/api/agent/messages", json={"backend": "codex", "params": {"agent_id": aid}}
+                )
+            ).json()
+            assert msgs["items"] == []
+            assert not (gate_dir / "cli.log").exists()
+
+            # --- Case 7: Non-myai server change during probe still triggers recheck & updates returned effective ---
+            sd = tmp_path / "r3_seq_other_server"
+            sd.mkdir()
+            seq_dir = sd
+            import sys as _sys
+
+            (paths.project / ".mcp.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "myai_tools": {
+                                "command": _sys.executable,
+                                "args": ["-B", str(mcp_script)],
+                                "env": {
+                                    "FAKE_MCP_TOOLS": json.dumps(
+                                        [{"name": "fs_read", "inputSchema": {"type": "object"}}]
+                                    ),
+                                    "FAKE_MCP_SEQ_DIR": str(sd),
+                                },
+                            },
+                            "ppwiki": {
+                                "command": _sys.executable,
+                                "args": ["-B", str(mcp_script)],
+                                "env": {"FAKE_MCP_TOOLS": "[]"},
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store.configure(
+                Settings(
+                    mcp_only=True,
+                    permissions=Permissions(mcp_servers=["myai_tools", "ppwiki"], mcp_tools={}),
+                )
+            )
+            create_other = asyncio.create_task(
+                http.post("/api/agent/create", json={"backend": "codex", "params": {"name": "S2"}})
+            )
+            await _r2_wait_until((sd / "probe-1").exists)
+            await set_operator(http, ["myai_tools"], {})
+            (sd / "probe-1-ok").touch()
+            await _r2_wait_until((sd / "probe-2").exists)
+            (sd / "probe-2-ok").touch()
+            resp = await asyncio.wait_for(create_other, timeout=5.0)
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["effective"]["mcp_servers"] == ["myai_tools"]
+    finally:
+        if seq_dir is not None:
+            for n in range(1, 5):
+                (seq_dir / f"probe-{n}-ok").touch()
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()
+
+
+async def test_r3_shutdown_cancels_inflight_probes_without_blocking(paths, tmp_path, monkeypatch):
+    import sys
+    import time
+
+    from conftest import start_test_serve
+
+    bin_dir = tmp_path / "r3_probe_bin"
+    marker_dir = tmp_path / "r3_probe_markers"
+    bin_dir.mkdir()
+    marker_dir.mkdir()
+
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable} -B\n"
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R3_PROBE_DIR'])\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'models':\n"
+        "    if (md / 'fast').exists():\n"
+        "        print('gemini-4-neon-xhigh  Gemini 4 Neon', flush=True)\n"
+        "        sys.exit(0)\n"
+        "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "    with (md / 'pids.log').open('a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'{os.getpid()},{child.pid}\\n')\n"
+        "    time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R3_PROBE_DIR", str(marker_dir))
+
+    proc, port = start_test_serve(paths)
+    base = f"http://127.0.0.1:{port}"
+    token = (paths.data / "service.token").read_text(encoding="utf-8").strip()
+    pids: list[int] = []
+    try:
+        async with httpx.AsyncClient(base_url=base, trust_env=False, timeout=10.0) as http:
+            # Part A: Normal drain MUST NOT block read-only hub/models queries.
+            (marker_dir / "fast").touch()
+            drain = await http.post("/internal/admin/drain", headers={"X-Agent-Token": token})
+            assert drain.status_code == 200
+            ok_resp = await http.post("/api/hub/models", json={"backend": "agy"})
+            assert ok_resp.status_code == 200
+            assert ok_resp.json()["total"] == 1
+            resume = await http.post("/internal/admin/resume", headers={"X-Agent-Token": token})
+            assert resume.status_code == 200
+            (marker_dir / "fast").unlink()
+
+            # Part B: Two concurrent slow /api/hub/models share one CLI probe and abort cleanly on SIGTERM.
+            t1 = asyncio.create_task(http.post("/api/hub/models", json={"backend": "agy"}))
+            t2 = asyncio.create_task(http.post("/api/hub/models", json={"backend": "agy"}))
+            pid_file = marker_dir / "pids.log"
+            await _r2_wait_until(lambda: pid_file.exists() and pid_file.read_text().strip() != "")
+            lines = [ln for ln in pid_file.read_text().splitlines() if ln.strip()]
+            assert len(lines) == 1
+            for item in lines[0].split(","):
+                pids.append(int(item))
+
+            t0 = time.monotonic()
+            proc.terminate()
+            rc = await asyncio.to_thread(proc.wait, 2.0)
+            elapsed = time.monotonic() - t0
+            assert rc in (0, -15)
+            assert elapsed < 1.5, f"serve shutdown blocked for {elapsed:.2f}s"
+
+            r1, r2 = await asyncio.gather(t1, t2, return_exceptions=True)
+            for resp in (r1, r2):
+                if isinstance(resp, httpx.Response):
+                    assert resp.status_code == 503
+                    assert resp.json()["error"]["code"] == "SERVICE_DRAINING"
+                else:
+                    assert isinstance(resp, httpx.HTTPError)
+
+            def _all_dead() -> bool:
+                for p in pids:
+                    try:
+                        os.kill(p, 0)
+                        return False
+                    except ProcessLookupError:
+                        continue
+                return True
+
+            await _r2_wait_until(_all_dead, timeout=2.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for p in pids:
+            try:
+                os.kill(p, 9)
+            except ProcessLookupError:
+                pass

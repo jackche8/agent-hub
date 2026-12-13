@@ -2,6 +2,7 @@
 
 import inspect
 import time
+from collections.abc import Callable
 from contextvars import ContextVar
 from typing import Annotated, Literal, get_args
 
@@ -20,6 +21,7 @@ from ..logic.tool_policy import (
     Label,
     Mode,
     Permissions,
+    Plan,
     Profile,
     Settings,
     Strict,
@@ -109,6 +111,21 @@ class ToolPreview(Strict):
 
 def as_profile(row):
     return Profile.model_validate({k: row[k] for k in Profile.model_fields})
+
+
+def _plan_signature(plan: Plan) -> tuple:
+    return (
+        plan.backend,
+        plan.mode,
+        plan.prompt,
+        plan.model,
+        plan.effort,
+        tuple(plan.native),
+        plan.mcp_only,
+        plan.custom,
+        plan.servers,
+        plan.conflict,
+    )
 
 
 def validation(exc):
@@ -308,6 +325,49 @@ class Service:
             **self.events.sync_meta(),
         }
 
+    async def _verify_stable_plan(
+        self,
+        get_agent: Callable[[], Object],
+        *,
+        full_verify: bool,
+        verified_myai_digest: str | None = None,
+        retry_message: str,
+    ) -> tuple[Plan, list[str], str | None]:
+        """Bounded 2-round verification matching Runner.prepare_and_run_turn; zero await after final check."""
+        current_digest = verified_myai_digest
+        for attempt in range(2):
+            plan = plan_for(self.store, get_agent())
+            digest = spec_digest(plan.servers["myai_tools"]) if plan.mcp_only else None
+            warnings: list[str] = []
+            probed = False
+            if full_verify:
+                warnings = await verify_file_tools(self.store, plan)
+                current_digest = digest
+                probed = True
+            elif plan.mcp_only and digest != current_digest:
+                await require_files(plan, self.store)
+                current_digest = digest
+                probed = True
+            elif not plan.mcp_only:
+                current_digest = None
+
+            self.runner.require_not_draining()
+            if not probed:
+                return plan, warnings, current_digest
+
+            fresh_plan = plan_for(self.store, get_agent())
+            fresh_digest = (
+                spec_digest(fresh_plan.servers["myai_tools"]) if fresh_plan.mcp_only else None
+            )
+            if (
+                _plan_signature(fresh_plan) == _plan_signature(plan)
+                and fresh_digest == current_digest
+            ):
+                return plan, warnings, current_digest
+            if attempt == 1:
+                raise HubError("CONFIG_CHANGED", retry_message)
+        raise AssertionError("unreachable")
+
     async def _create_agent(
         self,
         backend: Engine,
@@ -336,19 +396,11 @@ class Service:
             "deny_write": bool(preset and preset["deny_write"]),
         }
         with self.runner.track_mutation():
-            plan = plan_for(self.store, config)
-            warnings = await verify_file_tools(self.store, plan)
-            verified_digest = spec_digest(plan.servers["myai_tools"]) if plan.mcp_only else None
-            after_plan = plan_for(self.store, config)
-            after_digest = (
-                spec_digest(after_plan.servers["myai_tools"]) if after_plan.mcp_only else None
+            plan, warnings, verified_digest = await self._verify_stable_plan(
+                lambda: config,
+                full_verify=True,
+                retry_message="创建期间权限配置连续变更，未创建 Agent，请重试",
             )
-            if after_plan.mcp_only and after_digest != verified_digest:
-                await require_files(after_plan, self.store)
-                verified_digest = after_digest
-                plan = after_plan
-                warnings = []
-            self.runner.require_not_draining()
             created = self.store.create(profile.name, config, source=_SOURCE.get())
         self._publish_agent_updated(
             {**created, "model": profile.models.get(backend)},
@@ -390,16 +442,13 @@ class Service:
         *,
         verified_myai_digest: str | None = None,
     ):
-        agent = self.store.agent(agent_id)
-        plan = plan_for(self.store, agent)
-        digest = spec_digest(plan.servers["myai_tools"]) if plan.mcp_only else None
-        if plan.mcp_only and digest != verified_myai_digest:
-            with self.runner.track_mutation():
-                await require_files(plan, self.store)
-                verified_myai_digest = digest
-                self.runner.require_not_draining()
-        elif not plan.mcp_only:
-            verified_myai_digest = None
+        with self.runner.track_mutation():
+            _, _, verified_myai_digest = await self._verify_stable_plan(
+                lambda: self.store.agent(agent_id),
+                full_verify=False,
+                verified_myai_digest=verified_myai_digest,
+                retry_message="发送前权限配置连续变更，未派发回合，请重试",
+            )
         key = self._slot_key(agent_id)
         dispatched = await self.runner.dispatch_turn(
             key,
@@ -568,14 +617,12 @@ class Service:
     async def session_compact(
         self, backend: Engine, agent_id: Label, wait: bool = True, timeout_sec: Timeout = 120
     ):
-        agent = self.store.agent(agent_id)
-        plan = plan_for(self.store, agent)
-        digest: str | None = None
-        if plan.mcp_only:
-            with self.runner.track_mutation():
-                await require_files(plan, self.store)
-                digest = spec_digest(plan.servers["myai_tools"])
-                self.runner.require_not_draining()
+        with self.runner.track_mutation():
+            _, _, digest = await self._verify_stable_plan(
+                lambda: self.store.agent(agent_id),
+                full_verify=False,
+                retry_message="压缩前权限配置连续变更，未派发回合，请重试",
+            )
         key = self._slot_key(agent_id)
         dispatched = await self.runner.dispatch_turn(
             key,

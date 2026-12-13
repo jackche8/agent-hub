@@ -6,7 +6,7 @@ import importlib.metadata
 import os
 import secrets
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -119,7 +119,9 @@ def http_app(
     auth_token = token if token is not None else secrets.token_hex(32)
     token_path = projects.start.data / "service.token"
     version = _package_version()
-    pending_usage: dict[str, asyncio.Task] = {}
+    pending_shared: dict[tuple[str, str], asyncio.Task] = {}
+    pending_probes: set[asyncio.Task] = set()
+    probes_shutting_down = False
 
     def health_payload() -> Object:
         r = projects.runner
@@ -149,21 +151,57 @@ def http_app(
             raise HubError("JSON", "请提供 JSON 对象")
         return body
 
-    async def quota(service, backend):
-        # Changing projects reloads the console. Share only in-flight quota queries,
+    async def run_shared_probe(kind: str, backend: str, factory):
+        # Changing projects reloads the console. Share only in-flight CLI catalog/quota queries,
         # never a prior result, and always read fresh data after completion.
-        task = pending_usage.get(backend)
+        if probes_shutting_down:
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+        key = (kind, backend)
+        task = pending_shared.get(key)
         if not task or task.done():
-            task = asyncio.create_task(service.call("hub", "usage", backend, source="console"))
-            pending_usage[backend] = task
+            task = asyncio.create_task(factory())
+            pending_shared[key] = task
+            pending_probes.add(task)
+
+            def _done(t: asyncio.Task, k: tuple[str, str] = key) -> None:
+                pending_probes.discard(t)
+                if pending_shared.get(k) is t:
+                    pending_shared.pop(k, None)
+                if not t.cancelled():
+                    t.exception()
+
+            task.add_done_callback(_done)
         try:
             return await asyncio.shield(task)
-        finally:
-            if task.done() and pending_usage.get(backend) is task:
-                pending_usage.pop(backend)
+        except asyncio.CancelledError:
+            if probes_shutting_down:
+                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
+            raise
 
-    def cancel_pending_usage() -> None:
-        for task in list(pending_usage.values()):
+    async def run_probe(factory):
+        if probes_shutting_down:
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+        task = asyncio.create_task(factory())
+        pending_probes.add(task)
+        task.add_done_callback(pending_probes.discard)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if probes_shutting_down:
+                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
+            raise
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(BaseException):
+                    await task
+
+    def cancel_pending_probes() -> None:
+        nonlocal probes_shutting_down
+        if probes_shutting_down:
+            return
+        probes_shutting_down = True
+        for task in list(pending_probes):
             task.cancel()
 
     @asynccontextmanager
@@ -176,8 +214,8 @@ def http_app(
             yield
         finally:
             projects.runner.begin_shutdown()
-            pending = list(pending_usage.values())
-            cancel_pending_usage()
+            pending = list(pending_probes)
+            cancel_pending_probes()
             await asyncio.gather(*pending, return_exceptions=True)
             await projects.runner.shutdown()
             projects.close()
@@ -223,9 +261,28 @@ def http_app(
             if domain not in OPS or op not in OPS[domain]:
                 raise HubError("INVALID_OPERATION", f"没有 {domain}.{op} 操作，请用 help 查找")
             service = await projects.resolve_explicit(request.headers.get("X-Agent-Project"))
-            result = await service.call(
-                domain, op, body.get("backend"), body.get("params"), source="mcp"
-            )
+            if (
+                domain == "hub"
+                and op in ("usage", "models")
+                and body.get("backend") in ("agy", "codex")
+                and not body.get("params")
+            ):
+                backend = body["backend"]
+                result = await run_shared_probe(
+                    op,
+                    backend,
+                    lambda s=service, o=op, b=backend: s.call("hub", o, b, source="mcp"),
+                )
+            elif domain == "mcp" and op == "tools":
+                result = await run_probe(
+                    lambda s=service, b=body: s.call(
+                        "mcp", "tools", b.get("backend"), b.get("params"), source="mcp"
+                    )
+                )
+            else:
+                result = await service.call(
+                    domain, op, body.get("backend"), body.get("params"), source="mcp"
+                )
             return JSONResponse(result)
         except Exception as exc:
             return JSONResponse(failure(exc), status_code=_error_status(exc))
@@ -265,17 +322,28 @@ def http_app(
             service = await projects.resolve(request.headers.get("X-Agent-Project"))
             if (
                 domain == "hub"
-                and op == "usage"
+                and op in ("usage", "models")
                 and body.get("backend") in ("agy", "codex")
                 and not body.get("params")
             ):
-                result = await quota(service, body["backend"])
+                backend = body["backend"]
+                result = await run_shared_probe(
+                    op,
+                    backend,
+                    lambda s=service, o=op, b=backend: s.call("hub", o, b, source="console"),
+                )
             elif domain == "operator" and op == "settings":
                 result = await service.operator(body.get("settings"))
             elif domain == "operator" and op.startswith("preset_"):
                 result = await service.operator_preset(op, body)
             elif domain == "operator" and op == "tools" and isinstance(body.get("server"), str):
-                result = await service.operator_preview(body)
+                result = await run_probe(lambda s=service, b=body: s.operator_preview(b))
+            elif domain == "mcp" and op == "tools":
+                result = await run_probe(
+                    lambda s=service, b=body: s.call(
+                        "mcp", "tools", b.get("backend"), b.get("params"), source="console"
+                    )
+                )
             else:
                 result = await service.call(
                     domain, op, body.get("backend"), body.get("params"), source="console"
@@ -302,6 +370,7 @@ def http_app(
     app.state.events = projects.events
     app.state.service_token = auth_token
     app.state.token_path = token_path
-    app.state.cancel_pending_usage = cancel_pending_usage
+    app.state.cancel_pending_probes = cancel_pending_probes
+    app.state.cancel_pending_usage = cancel_pending_probes
     app.add_middleware(_LocalOnlyMiddleware)
     return app

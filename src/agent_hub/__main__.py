@@ -104,7 +104,7 @@ def main(*, confirm=confirm_desktop):
                     def handle_exit(self, sig: int, frame: object) -> None:
                         def _begin() -> None:
                             runner.begin_shutdown()
-                            app.state.cancel_pending_usage()
+                            app.state.cancel_pending_probes()
 
                         try:
                             loop = asyncio.get_running_loop()

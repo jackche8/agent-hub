@@ -23,22 +23,24 @@ const domId = (key) => esc('fold:' + key.replace(/\s/g, '_'))
 
 // One message part of turn `m`. `kind`: 'answer', 'note' or 'ask'. `key` names it among all
 // parts; `name` = [attribute, value] names it among its siblings, and its bar as value/fold,
-// so a repaint keeps both in place.
+// so a repaint keeps both in place. A finished part carries its key (data-fold); one whose
+// size is not known yet also its length (data-chars), until measure() reads it.
 export function partHTML(m, { kind, key, tag, cls, name: [attr, value], inner, chars }) {
   const named = `${attr}="${esc(value)}"`
   const running = m.status === 'running'
   if (running) watched.add(m.turn_id)
+  if (running) return `<${tag} class="${cls}" ${named}>${inner}</${tag}>`
   const size = sizes.get(key)
-  if (running || (size?.chars === chars && !size.tall))
-    return `<${tag} class="${cls}" ${named}>${inner}</${tag}>`
+  const fold = `${named} data-fold="${esc(key)}"`
   if (size?.chars !== chars)
-    return `<${tag} class="${cls}" ${named} data-fold="${esc(key)}" data-chars="${chars}">${inner}</${tag}>`
+    return `<${tag} class="${cls}" ${fold} data-chars="${chars}">${inner}</${tag}>`
+  if (!size.tall) return `<${tag} class="${cls}" ${fold}>${inner}</${tag}>`
   const shut = !watched.has(m.turn_id) && (kind === 'ask' || m.turn_id !== newest)
   const open = chosen.get(key)?.open ?? !shut
   if (open) chosen.set(key, { turn: m.turn_id, open })
   const id = domId(key)
   const label = open ? '收起' : `展开全文<small>共 ${amount(chars)}</small>`
-  return `<${tag} class="${cls}${open ? '' : ' folded'}" ${named} id="${id}">${inner}</${tag}><button type="button" class="fold-bar text" ${attr}="${esc(value)}/fold" data-fold-for="${esc(key)}" data-turn-of="${esc(m.turn_id)}" aria-expanded="${open}" aria-controls="${id}">${icon('chevronDown')}${label}</button>`
+  return `<${tag} class="${cls}${open ? '' : ' folded'}" ${fold} id="${id}">${inner}</${tag}><button type="button" class="fold-bar text" ${attr}="${esc(value)}/fold" data-fold-for="${esc(key)}" data-turn-of="${esc(m.turn_id)}" aria-expanded="${open}" aria-controls="${id}">${icon('chevronDown')}${label}</button>`
 }
 
 // Sizes hold for the width of the thread they were measured in. A new width drops them, so
@@ -49,10 +51,11 @@ export function resize(at) {
   width = at
   sizes.clear()
 }
-// Measure the parts shown before their size was known, all reads in one pass. Returns the
-// turns that hold a part taller than its limit: they render again, with the bar.
+// Measure the parts shown before their size was known, all reads in one pass, and mark them
+// measured. Returns how many it measured and the turns that hold a part taller than its
+// limit: they render again, with the bar.
 export function measure(root) {
-  const parts = [...root.querySelectorAll('[data-fold]')]
+  const parts = [...root.querySelectorAll('[data-chars]')]
   const tall = parts.map((el) => {
     if (!el.matches('.q')) return el.scrollHeight > LIMIT[el.matches('.tl-note') ? 'note' : 'answer']
     const s = getComputedStyle(el)
@@ -63,9 +66,17 @@ export function measure(root) {
   parts.forEach((el, i) => {
     const turn = el.closest('[data-turn]').dataset.turn
     sizes.set(el.dataset.fold, { turn, chars: +el.dataset.chars, tall: tall[i] })
+    el.removeAttribute('data-chars')
     if (tall[i]) turns.add(turn)
   })
-  return turns
+  return { measured: parts.length, turns }
+}
+// A part measured short grew after it was measured (an image loaded): measure it again.
+// Returns whether it was short. A folded part stays folded; the reader's choice stays.
+export function forget(key) {
+  if (sizes.get(key)?.tall !== false) return false
+  sizes.delete(key)
+  return true
 }
 export const choose = (turn, key, open) => chosen.set(key, { turn, open })
 

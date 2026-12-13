@@ -2539,3 +2539,169 @@ async def test_closed_cards_hold_no_rows(page, paths, console):
         await expect(head).to_be_focused()
     finally:
         store.close()
+
+
+MEDIUM = "\n\n".join(
+    f"第 {i} 段："
+    + "这是一段中等长度的说明文字，用来检查窗口宽度变化后的折叠判断是否仍然正确。" * 2
+    for i in range(9)
+)
+
+
+async def test_fold_follows_width(page, paths, console):
+    """Untouched replies are measured again at a new width: narrower they fold, wider they open."""
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Widths"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        history(store, aid, 12, answer=MEDIUM)
+        await page.goto(console)
+        answers = page.locator("#thread .a.md[data-part=answer]")
+        await expect(answers).to_have_count(12)
+        assert (await answers.first.bounding_box())["height"] < 560
+        await expect(page.locator("#thread .fold-bar")).to_have_count(0)
+        await page.set_viewport_size({"width": 390, "height": 844})
+        await expect(page.locator("#thread .a.md.folded")).to_have_count(11)
+        await expect(page.locator("#thread .turn").last.locator(".fold-bar")).to_have_text("收起")
+        await page.set_viewport_size({"width": 1280, "height": 820})
+        await expect(page.locator("#thread .fold-bar")).to_have_count(0)
+        await expect(page.locator("#thread .a.md.folded")).to_have_count(0)
+        assert not errors
+    finally:
+        store.close()
+
+
+SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300"><rect width="600" height="300" fill="#dfe7e4"/></svg>'
+
+
+async def test_fold_after_images_load(page, paths, console):
+    """A reply measured short folds once its images load and make it pass its limit."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Pictures"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        shots = "\n\n".join(f"![截图 {i}](https://img.test/shot-{i}.svg)" for i in range(3))
+        pictured = finished(store, aid, "截图", "三张截图：\n\n" + shots)
+        finished(store, aid, "下一轮", "好")
+        requested, release = asyncio.Event(), asyncio.Event()
+        urls = set()
+
+        async def image(route):
+            urls.add(route.request.url)
+            if len(urls) == 3:
+                requested.set()
+            await release.wait()
+            await route.fulfill(body=SVG, content_type="image/svg+xml")
+
+        await page.route("https://img.test/**", image)
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{pictured}"]')
+        answer = turn.locator(".a.md")
+        await asyncio.wait_for(requested.wait(), 10)
+        assert (await answer.bounding_box())["height"] < 560
+        await expect(turn.locator(".fold-bar")).to_have_count(0)
+        release.set()
+        await expect(turn.locator('[data-part="answer/fold"]')).to_contain_text("展开全文")
+        await expect(answer).to_have_class(re.compile(r"\bfolded\b"))
+        assert (await answer.bounding_box())["height"] == 320
+    finally:
+        store.close()
+
+
+async def hold_earlier(page, fail_agent=None):
+    """Holds the 显示更早 request (limit 41) until released; requests for `fail_agent` fail."""
+    held = Reply()
+
+    async def route(r):
+        params = json.loads(r.request.post_data)["params"]
+        if params.get("agent_id") == fail_agent:
+            return await r.fulfill(json={"status": "error", "error": {"message": "暂时打不开"}})
+        if params.get("limit") == 41:
+            return await held(r)
+        await r.continue_()
+
+    await page.route("**/api/agent/messages", route)
+    return held
+
+
+async def test_earlier_after_failed_switch(page, paths, console):
+    """A load of earlier turns that outlives a failed switch gives the row back."""
+    api = await api_for(page, console)
+    other = (await api("agent/create", name="打不开"))["agent_id"]
+    aid = (await api("agent/create", name="Long"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        history(store, aid, 45)
+        await page.goto(console)
+        await page.locator(".agent").filter(has_text="Long").click()
+        turns = page.locator("#thread .turn")
+        await expect(turns).to_have_count(20)
+        held = await hold_earlier(page, fail_agent=other)
+        more = page.get_by_role("button", name="显示更早的 20 轮")
+        await more.click()
+        await held.arrived()
+        await page.locator(".agent").filter(has_text="打不开").click()
+        await expect(page.locator(".banner.error")).to_contain_text("无法打开「打不开」")
+        held.release.set()
+        await expect(page.locator(".earlier[role=status]")).to_have_count(0)
+        await expect(more).to_be_visible()
+        await expect(turns).to_have_count(20)
+    finally:
+        store.close()
+
+
+async def test_earlier_after_rollback_elsewhere(page, paths, console):
+    """A load of earlier turns whose anchor a rollback elsewhere removed merges nothing; the
+    row comes back and loads from the new window."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Long"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        ids = history(store, aid, 45)
+        await page.goto(console)
+        turns = page.locator("#thread .turn")
+        await expect(turns.first).to_have_attribute("data-turn", ids[25])
+        held = await hold_earlier(page)
+        more = page.get_by_role("button", name="显示更早的 20 轮")
+        await more.click()
+        await held.arrived()
+        # The steps of session/rollback, without a CLI to rewind: turns from ids[23] on go.
+        row = store.checkpoint(aid, ids[23])
+        store.restore(row, None)
+        store.release(aid)
+        await expect(turns.first).to_have_attribute("data-turn", ids[3])
+        held.release.set()
+        await expect(page.locator(".earlier[role=status]")).to_have_count(0)
+        await expect(page.locator("#toast.bad")).to_be_hidden()
+        await more.click()
+        await expect(turns).to_have_count(23)
+        await expect(turns.first).to_have_attribute("data-turn", ids[0])
+    finally:
+        store.close()
+
+
+async def test_earlier_keeps_typing_focus(page, paths, console):
+    """A reader who moved on to the draft keeps typing there when earlier turns arrive."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Typist"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        history(store, aid, 45)
+        await page.goto(console)
+        turns = page.locator("#thread .turn")
+        await expect(turns).to_have_count(20)
+        held = await hold_earlier(page)
+        await page.get_by_role("button", name="显示更早的 20 轮").click()
+        await held.arrived()
+        draft = page.locator("#draft")
+        await draft.click()
+        await page.keyboard.type("ab")
+        held.release.set()
+        await expect(turns).to_have_count(40)
+        await page.keyboard.type("cd")
+        await expect(draft).to_have_value("abcd")
+        await expect(draft).to_be_focused()
+    finally:
+        store.close()

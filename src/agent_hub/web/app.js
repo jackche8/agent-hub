@@ -23,7 +23,7 @@ import { addProject, installDrop, projectTree } from './projects.js'
 import { imageFailed, imageGap, keepOnly, markdown, overdue } from './markdown.js'
 import { drawers } from './drawers.js'
 import { entryOf, size, traceHTML } from './trace.js'
-import { choose, keepOnly as keepFolds, measure, partHTML, resize, setNewest } from './fold.js'
+import { choose, forget, keepOnly as keepFolds, measure, partHTML, resize, setNewest } from './fold.js'
 
 document
   .querySelectorAll('[data-icon]')
@@ -52,7 +52,7 @@ const state = {
   sessions: null,
   turns: [], // the window: the newest turns of the session, WINDOW when it opens
   more: false, // earlier turns may exist
-  earlier: null, // loading earlier turns: 'loading' or the Error it failed with
+  earlier: null, // loading earlier turns: { loading } while it runs, { error } when it failed
   drafts: new Map(JSON.parse(sessionStorage.getItem('agent-hub:drafts') || '[]')),
   last: new Map(),
   usage: {},
@@ -272,10 +272,10 @@ function hold(root) {
 // failed. A view of a lost agent cannot load more.
 function earlierHTML() {
   const s = state.earlier
-  if (s === 'loading')
-    return '<div class="earlier" data-part="earlier" role="status"><span class="spin" aria-hidden="true"></span>正在加载更早的对话…</div>'
-  if (s)
-    return `<div class="earlier error" data-part="earlier" role="alert">${icon('alert')}更早的对话加载失败：${esc(s.message)}${button('earlier', '重试', 'refresh', 'line small')}</div>`
+  if (s?.loading)
+    return '<div class="earlier" data-part="earlier" role="status" tabindex="-1"><span class="spin" aria-hidden="true"></span>正在加载更早的对话…</div>'
+  if (s?.error)
+    return `<div class="earlier error" data-part="earlier" role="alert">${icon('alert')}更早的对话加载失败：${esc(s.error.message)}${button('earlier', '重试', 'refresh', 'line small')}</div>`
   return `<div class="earlier" data-part="earlier">${button('earlier', `显示更早的 ${WINDOW} 轮`, 'history', 'line small')}</div>`
 }
 const shown = () => (state.missing ? state.missing.turns : state.turns)
@@ -371,13 +371,27 @@ function patch(root, html, follow, self = false) {
   stick(root, ends, new Set(boxes.map((b) => b.dataset.stick)))
 }
 // Parts shown before their size was known are measured once; a turn with a part over its
-// limit renders again, now with the part's bar (and folded unless it stays open).
+// limit renders again, now with the part's bar (and folded unless it stays open). The thread
+// then no longer matches the HTML it was built from, so the next render compares afresh.
 function refold(root) {
-  for (const id of measure(root)) {
+  const { measured, turns } = measure(root)
+  if (measured) painted.delete(thread)
+  for (const id of turns) {
     const el = thread.querySelector(`.turn[data-turn="${CSS.escape(id)}"]`)
     const m = shown().find((t) => t.turn_id === id)
     if (el && m) patch(el, turnHTML(m, shownAgent(), !state.missing), false, true)
   }
+}
+// Heights change above or inside the view (a message folds): the turn at the top of the view
+// stays where it is, and a reader at the bottom stays there.
+function steady(fn) {
+  const bottom = nearBottom()
+  const edge = thread.getBoundingClientRect().top
+  const turn = [...thread.querySelectorAll('.turn')].find((t) => t.getBoundingClientRect().bottom > edge)
+  const top = turn?.getBoundingClientRect().top
+  fn()
+  if (bottom) thread.scrollTop = thread.scrollHeight
+  else if (turn?.isConnected) thread.scrollTop += turn.getBoundingClientRect().top - top
 }
 // Only the turn's own article changes, and inside it only the parts whose content changed,
 // so selections, focus, scroll positions and open details stay. While it runs, the view
@@ -703,50 +717,60 @@ async function addAndOpen(path, guard = (request) => request) {
 // 显示更早的 20 轮. The API has no paging yet: the newest turns are fetched again, 20 more than
 // shown. Turns already shown stay as they are, and the turn at the top keeps its place on
 // screen. Refreshes that started before the reply are void: they would bring the old window.
+// Each load holds the row with its own ticket. A load whose view moved on (another agent or
+// session, a navigation, a window that no longer starts at the same turn) only gives the row
+// back. The focus returns to the row only if the reader left it there.
 async function earlier() {
   const a = current()
-  if (navigating || state.missing || !a || state.earlier === 'loading') return
-  const token = nav,
+  if (navigating || state.missing || !a || state.earlier?.loading) return
+  const ticket = { loading: true },
+    token = nav,
     key = state.key,
     session = state.session,
     first = state.turns[0]?.turn_id
   const limit = state.turns.length + WINDOW + 1
-  const ours = () =>
+  const row = () => thread.querySelector('.earlier')
+  const focus = document.activeElement
+  const held = !focus || focus === document.body || !!row()?.contains(focus)
+  edits++
+  state.earlier = ticket
+  renderTurns(state.turns)
+  if (held) row()?.focus({ preventScroll: true })
+  let reply, error
+  try {
+    reply = await invoke('agent/messages', { session_id: session, limit })
+  } catch (e) {
+    error = e
+  }
+  // A view that changed (apply) has let go of the row already.
+  if (state.earlier !== ticket) return
+  const ours = !!row()?.contains(document.activeElement)
+  const same =
     token === nav &&
     !navigating &&
     key === state.key &&
     session === state.session &&
     current()?.agent_id === a.agent_id
-  edits++
-  state.earlier = 'loading'
-  renderTurns(state.turns)
-  let reply
-  try {
-    reply = await invoke('agent/messages', { session_id: session, limit })
-  } catch (e) {
-    if (!ours()) return
-    state.earlier = e
-    renderTurns(state.turns)
-    return thread.querySelector('[data-action="earlier"]')?.focus({ preventScroll: true })
-  }
-  if (!ours()) return
-  edits++
-  state.earlier = null
-  const at = reply.items.findIndex((m) => m.turn_id === first)
-  if (at < 0) {
-    // The shown turns changed meanwhile (a rollback elsewhere): the next refresh shows them.
-    state.stamp = null
-    renderTurns(state.turns)
-    return refreshSoon()
-  }
-  const start = Math.max(0, at - WINDOW)
-  state.more = start > 0 || reply.items.length === limit
   const anchor = thread.querySelector(`.turn[data-turn="${CSS.escape(first)}"]`)
-  const top = anchor.getBoundingClientRect().top
-  state.turns = [...reply.items.slice(start, at), ...state.turns]
-  renderTurns(state.turns)
-  thread.scrollTop += anchor.getBoundingClientRect().top - top
-  ;(thread.querySelector('[data-action="earlier"]') || thread).focus({ preventScroll: true })
+  const at = reply ? reply.items.findIndex((m) => m.turn_id === first) : -1
+  state.earlier = same && error ? { error } : null
+  if (same && reply && anchor && state.turns[0]?.turn_id === first && at >= 0) {
+    edits++
+    const start = Math.max(0, at - WINDOW)
+    state.more = start > 0 || reply.items.length === limit
+    const top = anchor.getBoundingClientRect().top
+    state.turns = [...reply.items.slice(start, at), ...state.turns]
+    renderTurns(state.turns)
+    thread.scrollTop += anchor.getBoundingClientRect().top - top
+  } else {
+    if (shownAgent()) renderTurns(shown(), shownAgent())
+    // The shown turns changed meanwhile (a rollback elsewhere): the next refresh brings them.
+    if (same && reply) {
+      state.stamp = null
+      refreshSoon()
+    }
+  }
+  if (ours) (row()?.querySelector('button') || thread).focus({ preventScroll: true })
 }
 async function changeSession(session_id) {
   if (navigating) return
@@ -1036,7 +1060,7 @@ window.addEventListener('resize', () => {
   if (!phone() && document.body.classList.contains('open')) setRail(false, false)
   clearTimeout(measuring)
   measuring = setTimeout(() => {
-    if (shown().length && (state.missing || current())) renderTurns(shown(), shownAgent())
+    if (shown().length && (state.missing || current())) steady(() => renderTurns(shown(), shownAgent()))
   }, 150)
 })
 // Every history step starts a new navigation, even back to the committed project:
@@ -1087,10 +1111,11 @@ function unfold(bar) {
   if (!m) return
   const open = bar.getAttribute('aria-expanded') !== 'true'
   const fixed = () => (open ? document.getElementById(bar.getAttribute('aria-controls')) : bar)
-  const top = fixed().getBoundingClientRect().top
+  const top = fixed()?.getBoundingClientRect().top
   choose(m.turn_id, bar.dataset.foldFor, open)
   paintTurn(m, false)
-  thread.scrollTop += fixed().getBoundingClientRect().top - top
+  const now = fixed()
+  if (now?.isConnected && top !== undefined) thread.scrollTop += now.getBoundingClientRect().top - top
 }
 // Moving the focus into the hidden part of a closed message (a link, a code copy button)
 // opens it.
@@ -1100,6 +1125,17 @@ thread.addEventListener('focusin', (e) => {
   const bar = thread.querySelector(`[aria-controls="${CSS.escape(part.id)}"]`)
   if (bar) unfold(bar)
 })
+// An image that loads makes its message taller: a message measured short is measured again
+// and folds once it passes its limit.
+thread.addEventListener(
+  'load',
+  (e) => {
+    const part = e.target.tagName === 'IMG' && e.target.closest('[data-fold]')
+    const m = part && shown().find((t) => t.turn_id === part.closest('.turn')?.dataset.turn)
+    if (m && forget(part.dataset.fold)) steady(() => paintTurn(m, false))
+  },
+  true,
+)
 // An https image that fails to load shows its address instead, now and in later repaints.
 thread.addEventListener(
   'error',

@@ -81,8 +81,8 @@ CASES = {
     ),
     "test_stale_create": (
         "web/drawers.js",
-        "if (!current(t)) return stale(t)\n        const a = await ask(",
-        "if (false) return stale(t)\n        const a = await ask(",
+        "if (!current(t)) stale(t)\n        const a = await ask(",
+        "if (false) stale(t)\n        const a = await ask(",
     ),
     "test_stale_presets": (
         "web/app.js",
@@ -93,6 +93,11 @@ CASES = {
         "web/drawers.js",
         "    !!t &&\n    t === shown &&\n",
         "    !!t &&\n",
+    ),
+    "test_late_view_reply": (
+        "web/drawers.js",
+        "(shown = { key: state.key,",
+        "(shown = (dialog.open && shown) || { key: state.key,",
     ),
     "test_stale_details": (
         "web/drawers.js",

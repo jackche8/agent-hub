@@ -948,6 +948,60 @@ async def test_late_drawer_reply(page, paths, console):
     await expect(page.locator("#problem")).to_be_hidden()
     listed = await race.api("hub/preset_list", project=race.other)
     assert [(p["name"], p["description"]) for p in listed["presets"]] == [("P role", "")]
+    # So does a failed add-project request whose drawer was closed and replaced.
+    await page.keyboard.press("Escape")
+    added = Reply(fail="路径不可用")
+    await page.route("**/api/operator/project_add", added)
+    await page.locator('.rail-head [data-action="addProject"]').click()
+    await page.fill("#projectPath", str(paths.project.parent / "Q"))
+    await page.locator("#actions .primary").click()
+    await added.arrived()
+    await page.keyboard.press("Escape")
+    await page.locator('.rail-head [data-action="settings"]').click()
+    await expect(heading).to_have_text("全局设置")
+    async with page.expect_response("**/api/operator/project_add"):
+        added.release.set()
+    await page.evaluate("fetch('/app.css').then((r) => r.ok)")
+    await expect(heading).to_have_text("全局设置")
+    await expect(page.locator("#problem")).to_be_hidden()
+
+
+async def test_late_view_reply(page, paths, console):
+    api = await api_for(page, console)
+    for name in ("Role A", "Role B"):
+        await api("hub/preset_create", profile={"name": name})
+    await page.goto(console)
+    await expect(page.locator("#folderName")).to_have_text("A")
+    saved = Reply()
+    await page.route("**/api/hub/preset_update", saved)
+    heading, description = page.locator("#heading"), page.locator("#description")
+
+    def row(name):
+        return page.locator("#panel .preset").filter(has_text=name)
+
+    await page.locator('.rail-head [data-action="presets"]').click()
+    await row("Role A").locator('[data-action="edit"]').click()
+    await description.fill("A saved")
+    await page.locator("#actions .primary").click()
+    await saved.arrived()
+    # Back to the list and on to B while A's reply is still out.
+    await page.locator('#actions [data-action="presets"]').click()
+    await row("Role B").locator('[data-action="edit"]').click()
+    await expect(page.locator("#name")).to_have_value("Role B")
+    await description.fill("B typing")
+    async with page.expect_response("**/api/hub/preset_update"):
+        saved.release.set()
+    await page.evaluate("fetch('/app.css').then((r) => r.ok)")
+    # A's late reply belongs to a view that is gone: B's form and its input stay.
+    await expect(heading).to_have_text("编辑预设")
+    await expect(page.locator("#name")).to_have_value("Role B")
+    await expect(description).to_have_value("B typing")
+    await expect(page.locator("#problem")).to_be_hidden()
+    listed = await api("hub/preset_list")
+    assert sorted((p["name"], p["description"]) for p in listed["presets"]) == [
+        ("Role A", "A saved"),
+        ("Role B", ""),
+    ]
 
 
 async def test_native_directory_drop(page, paths, console):

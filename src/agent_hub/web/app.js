@@ -419,14 +419,13 @@ async function select({ id, project }) {
   setRail(false, false)
   return navigate(project, id, { mode: 'pick' })
 }
-// `still` tells whether the add drawer that asked is still current. A late reply only
-// refreshes the project list; it closes no newer drawer and opens nothing.
-async function addAndOpen(path, still = () => true) {
-  const added = await addProject(path)
-  const registry = await post('operator/projects', {})
+// `guard` wraps each request for the add drawer that asked. A late reply for a closed or
+// replaced drawer is dropped before it changes the project list or reports an error.
+async function addAndOpen(path, guard = (request) => request) {
+  const added = await guard(addProject(path))
+  const registry = await guard(post('operator/projects', {}))
   state.projects = registry.projects
   tree.setProjects(registry.projects)
-  if (!still()) return
   if ($('#drawer').open) $('#drawer').close()
   await go(added.key)
 }

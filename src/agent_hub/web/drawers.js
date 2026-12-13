@@ -62,14 +62,16 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     panel = $('#panel')
   let save,
     presets = [],
-    shown = null // The drawer instance on screen or being opened.
+    shown = null, // The newest view: the only one that may open, act or take a reply.
+    view = null // The view whose content is on screen.
   const moved = '项目已切换，请重新打开这个窗口',
     switched = 'Agent 已切换，请重新打开详情'
-  // Every opening is a new instance, bound to the project, navigation and (for details) agent
-  // it started with. It takes over a drawer that is already open.
-  const claim = (agent = null) =>
+  // Every view is a new instance: each list, edit form, create form, settings, details and
+  // add-project page. It keeps the project, navigation and (for details) agent it started
+  // with, and replaces the view before it, so requests from that view are stale.
+  const enter = (agent = null) =>
     (shown = { key: state.key, at: token(), agent, opened: dialog.open })
-  // An instance stays current while it is the one shown, the user has not closed it, and its
+  // A view stays current while it is the newest, the user has not closed the drawer, and its
   // project, navigation and agent still hold.
   const current = (t) =>
     !!t &&
@@ -77,16 +79,18 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     (!t.opened || dialog.open) &&
     fresh(t.key, t.at) &&
     (!t.agent || state.current?.agent_id === t.agent.agent_id)
-  // Before a request: the instance on screen that outlived its project closes with a message.
-  // A committed navigation closes drawers itself and already says so.
+  // Before a request: the view on screen that outlived its project closes with a message.
+  // Any other stale view is dropped silently; a committed navigation already said so.
   function stale(t, message = moved) {
-    if (t !== shown || !dialog.open) return
-    shown = null
-    dismiss()
-    throw Error(message)
+    if (t && t === shown && dialog.open) {
+      shown = null
+      dismiss()
+      throw Error(message)
+    }
+    throw dropped
   }
-  // After a request: a reply for an instance that is no longer current is dropped, success or
-  // failure. It changes no shared state, closes no newer drawer and starts no navigation.
+  // After a request: a reply for a view that is no longer current is dropped, success or
+  // failure. It changes no shared state, opens or closes no view and starts no navigation.
   async function ask(t, request) {
     let reply
     try {
@@ -98,8 +102,9 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     if (!current(t)) throw dropped
     return reply
   }
-  function open(heading, html, actions = '', onSave = null) {
-    shown.opened = true
+  function open(t, heading, html, actions = '', onSave = null) {
+    t.opened = true
+    view = t
     $('#heading').textContent = heading
     panel.innerHTML = html
     panel.scrollTop = 0
@@ -118,10 +123,11 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       .map((p) => option(p.preset_id, roleTitle(p) + (p.scope === 'global' ? '（全局）' : ''), id))
       .join('')
   async function settings() {
-    const t = claim()
+    const t = enter()
     state.operator = await ask(t, post('operator/settings', {}, t.key))
     const data = state.operator.settings
     open(
+      t,
       '全局设置',
       `<div class="fields">
       <label class="switch"><span><b>只用 MCP 工具</b><br><small>文件与命令交给项目的 myai_tools。保留网页搜索与必要交互。</small></span>
@@ -130,7 +136,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       ${mode(data.mode, false)}${detailsHint}</div>`,
       button('dismiss', '取消') + submit('保存设置'),
       async () => {
-        if (!current(t)) return stale(t)
+        if (!current(t)) stale(t)
         state.operator = await ask(
           t,
           post(
@@ -155,12 +161,9 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     $('#only').onchange = paint
     paint()
   }
-  // Opened from the rail, the presets drawer is a new instance. Its later steps (edit, save,
-  // delete, import, back) stay in that instance.
-  const presetsHere = () => list(claim())
-  async function list(t) {
-    if (!current(t)) return stale(t)
-    open('角色预设', '正在获取预设…')
+  async function list() {
+    const t = enter()
+    open(t, '角色预设', '正在获取预设…')
     presets = await ask(t, presetsOf(t.key))
     const rows = presets
       .map((p) => {
@@ -173,6 +176,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       })
       .join('')
     open(
+      t,
       '角色预设',
       `<div class="inline between">${button('import', '导入 Claude Code', 'upload', 'line small')}${button('edit', '添加预设', 'plus', 'primary small')}</div>
       <p class="hint" style="margin:13px 0">编码员、前端和审查员由所有项目共用。导入会保留这三个角色的模型、推理强度、提示模式和工具权限。项目自建预设不变。</p>
@@ -180,11 +184,11 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     )
   }
   async function edit({ id }) {
-    const t = shown
-    if (!current(t)) return stale(t)
+    const t = enter()
     const p = byId(id) || {}
     const shared = p.scope === 'global'
     open(
+      t,
       shared ? '编辑全局预设 · ' + p.label : id ? '编辑预设' : '添加预设',
       `<div class="fields">
       ${shared ? '<p class="info">保存后，所有项目新建的 Agent 使用新配置。已建 Agent 保持不变。修改只保存在 Hub，不会回写 Claude Code。</p>' : ''}
@@ -196,7 +200,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       <div class="pair">${engines.map((b) => field(title(b) + ' 模型', `<select id="model-${b}"></select>`)).join('')}</div>
       ${p.note ? `<div class="info">${esc(p.note)}</div>` : ''}
       <div id="permissions"></div></div>`,
-      button('backToPresets', '返回') + submit(shared ? '保存全局预设' : '保存预设'),
+      button('presets', '返回') + submit(shared ? '保存全局预设' : '保存预设'),
       async () => {
         const models = Object.fromEntries(
           engines.map((b) => [b, $('#model-' + b).value]).filter(([, v]) => v),
@@ -211,10 +215,10 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
           permissions: read(),
         }
         const data = id ? { profile, preset_id: id } : { profile }
-        if (!current(t)) return stale(t)
+        if (!current(t)) stale(t)
         if (shared) await ask(t, post('operator/preset_update', data, t.key))
         else await ask(t, call(id ? 'hub/preset_update' : 'hub/preset_create', 'codex', data, t.key))
-        await list(t)
+        await list()
       },
     )
     $('#name').readOnly = shared
@@ -227,7 +231,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
   async function create({ id, project }) {
     if (project && project !== state.key && !(await go(project))) return
     // The drawer belongs to this project and navigation. It never creates elsewhere.
-    const t = claim()
+    const t = enter()
     const [operator, roles] = await ask(
       t,
       Promise.all([post('operator/settings', {}, t.key), presetsOf(t.key)]),
@@ -237,6 +241,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     const p = byId(id)
     const backend = () => $('#backend input:checked').value
     open(
+      t,
       '新建子代理 · ' + operator.project,
       `<div class="fields">
       <div id="backend" class="pair" role="radiogroup" aria-label="后端">
@@ -267,7 +272,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
           effort: override('#effort', role?.effort) || null,
           permissions: read(),
         }
-        if (!current(t)) return stale(t)
+        if (!current(t)) stale(t)
         const a = await ask(t, call('agent/create', backend(), data, t.key))
         dismiss()
         await created(t.key, a.agent_id)
@@ -301,7 +306,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     const a = state.current
     if (!a) return
     // The selection may change while details load. A stale answer never opens the drawer.
-    const t = claim(a)
+    const t = enter(a)
     const info = await ask(t, call('agent/get', a.backend, { agent_id: a.agent_id }, t.key))
     const effective = info.effective
     // A conflict blocks the run, so the configured servers are not loaded.
@@ -314,6 +319,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       })
       .join('')
     open(
+      t,
       'Agent 详情',
       `<div class="fields"><div class="inline">${logo(a.backend)}<b>${esc(a.name)}</b></div>
       <p>${title(a.backend)} · ${esc(a.model || '后端默认模型')} · ${modesLabel[effective.mode]}提示</p>
@@ -333,7 +339,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       preset: { ...info.profile, deny_write: info.deny_write },
     })
     save = async () => {
-      if (!current(t)) return stale(t, switched)
+      if (!current(t)) stale(t, switched)
       await ask(t, call('mcp/restrict', a.backend, { agent_id: a.agent_id, permissions: read() }, t.key))
       await details()
     }
@@ -341,11 +347,12 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
   return {
     dismiss,
     addProject: ({ name = '', paths = [] } = {}) => {
-      const t = claim()
+      const t = enter()
       const hint = name
         ? '浏览器只提供了文件夹名「' + name + '」，请确认本机路径。'
         : '使用已有的本机文件夹。项目数据保存在 Agent Hub，原目录保持不变。'
       open(
+        t,
         '添加项目',
         `<div class="fields">
         <p class="info">${esc(hint)}</p>
@@ -355,7 +362,10 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
         <p class="hint">添加后，可以在这个项目中创建 AGY 或 Codex 子代理。MYAI 的项目登记和 MCP 配置需单独完成。</p>
       </div>`,
         button('dismiss', '取消') + submit('添加并打开'),
-        () => addAndOpen($('#projectPath').value, () => current(t)),
+        async () => {
+          if (!current(t)) stale(t)
+          await addAndOpen($('#projectPath').value, (request) => ask(t, request))
+        },
       )
       $('#projectPath').focus()
       $('#projectPath').onkeydown = (e) => {
@@ -363,20 +373,21 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       }
     },
     pickProject: async () => {
-      const result = await ask(shown, post('operator/project_pick', {}))
+      const t = view
+      if (!current(t)) stale(t)
+      const result = await ask(t, post('operator/project_pick', {}))
       if (result.path) $('#projectPath').value = result.path
     },
     settings,
-    presets: presetsHere,
-    backToPresets: () => list(shown),
+    presets: () => list(),
     create,
     edit,
     details,
     submit: () => save(),
     restrict: () => save(),
     importForCreate: async () => {
-      const t = shown
-      if (!current(t)) return stale(t)
+      const t = view
+      if (!current(t)) stale(t)
       const control = $('[data-action="importForCreate"]')
       await ask(t, importRoles(t.key))
       presets = await ask(t, presetsOf(t.key))
@@ -386,41 +397,41 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       $('#preset').focus()
     },
     import: async () => {
-      const t = shown
-      if (!current(t)) return stale(t)
+      const t = view
+      if (!current(t)) stale(t)
       if (
         presets.some((p) => p.scope === 'global') &&
         !confirm('用 Claude Code 的描述与系统提示词更新全局预设？所有项目都会同步，已建 Agent 不变。')
       ) return
       const result = await ask(t, importRoles(t.key))
-      await list(t)
+      await list()
       panel.insertAdjacentHTML(
         'afterbegin',
         `<p class="info">已同步 ${result.presets.length} 个预设，保留 ${result.skipped.length} 个同名自定义预设。</p>`,
       )
     },
     remove: async ({ id }) => {
-      const t = shown
-      if (!current(t)) return stale(t)
+      const t = view
+      if (!current(t)) stale(t)
       const p = byId(id)
       const shared = p.scope === 'global'
       const target = shared ? '从所有项目删除全局预设' : '删除本项目预设'
       if (!confirm(`${target}「${p.label}」？已创建的 Agent 会保留。`)) return
       if (shared) await ask(t, post('operator/preset_delete', { preset_id: id }, t.key))
       else await ask(t, call('hub/preset_delete', 'agy', { preset_id: id }, t.key))
-      await list(t)
+      await list()
     },
     compact: async () => {
-      const t = shown
-      if (!current(t)) return stale(t, switched)
+      const t = view
+      if (!current(t)) stale(t, switched)
       const { key, agent } = t
       await ask(t, call('session/compact', agent.backend, { agent_id: agent.agent_id, wait: false }, key))
       dismiss()
       await reload()
     },
     closeAgent: async () => {
-      const t = shown
-      if (!current(t)) return stale(t, switched)
+      const t = view
+      if (!current(t)) stale(t, switched)
       const { key, agent } = t
       await ask(t, call('agent/close', agent.backend, { agent_id: agent.agent_id }, key))
       dismiss()

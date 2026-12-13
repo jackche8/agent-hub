@@ -88,14 +88,28 @@ assert item.deleted_by=="agent-hub"
         )
         second = await send(draft)
         assert discarded in second["answer"]
-        await expect(page.locator('.user [data-action="rollback"]')).to_have_count(2, timeout=15000)
-        await page.locator('.user [data-action="rollback"]').last.click()
-        await expect(page.locator("#draft")).to_have_value(draft, timeout=45000)
-        await expect(page.locator(".message.user")).to_have_count(1)
-        final = await send(
-            "No tools. Repeat the exact first word, and any second word I asked you to remember. If absent use NONE."
-        )
-        assert token in final["answer"] and discarded not in final["answer"]
+        if backend == "codex":
+            await expect(page.locator('.user [data-action="rollback"]')).to_have_count(
+                2, timeout=15000
+            )
+            await page.locator('.user [data-action="rollback"]').last.click()
+            await expect(page.locator("#draft")).to_have_value(draft, timeout=45000)
+            await expect(page.locator(".message.user")).to_have_count(1)
+            final = await send(
+                "No tools. Repeat the exact first word, and any second word I asked you to remember. If absent use NONE."
+            )
+            assert token in final["answer"] and discarded not in final["answer"]
+        else:
+            rejected = await client.call_tool(
+                "session",
+                {
+                    "op": "rollback",
+                    "backend": backend,
+                    "params": {"agent_id": aid, "turn_id": second["turn_id"]},
+                },
+            )
+            assert rejected.isError
+            assert rejected.structuredContent["error"]["code"] == "ROLLBACK_UNAVAILABLE"
         assert "fs_delete" in trace and "fs_write" in trace and "ppwiki" in trace
         assert any(
             t["tool"] == "webSearch" or t["tool"].endswith(" on Web") or "search_web" in t["tool"]

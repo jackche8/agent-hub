@@ -11,10 +11,10 @@ Agent Hub is a local web console and MCP server for AGY and Codex. Manage projec
 ```bash
 uv sync --frozen
 PROJECT="$PWD"
-.venv/bin/agent-hub serve --project "$PROJECT" --port 4320
+.venv/bin/agent-hub serve --project "$PROJECT" --port 4320 --idle-minutes 5
 ```
 
-打开 [本机控制台](http://localhost:4320/)。只监听本机，请勿转发到公共网络。旧 AGY Hub 的 4319 端口已保留。
+打开 [本机控制台](http://localhost:4320/)。只监听本机，请勿转发到公共网络。旧 AGY Hub 的 4319 端口已保留。`serve` 统一管理所有常驻 CLI 进程：`--idle-minutes` 控制空闲回收分钟数（默认 `5`，设为 `0` 表示从不回收；回收后下次发消息自动接回原原生会话，决策 #28）。各会话中的 `agent-hub mcp` 为 stdio 转发薄壳，服务未运行时默认自动执行 `systemctl --user start agent-hub.service` 并重试（可加 `--no-autostart` 关闭）。
 
 首次登记项目需要 `DISPLAY` 或 `WAYLAND_DISPLAY`，确认框最多等 60 秒，启动器等待时间要超过 60 秒。
 
@@ -125,20 +125,37 @@ AGY 1.5.30 可能绕过私有配置中的 disabled 同名占位，直接启动�
 
 可先用 `hub.preset_list` 找到 `preset_id` 放入 params。`agent.list` 与 `agent.get` 会带出该 Agent 全部会话最新结束时间 `last_finished_at` 与当前运行回合开始时间 `active_started_at`（UTC ISO 或 null）；`agent.get` 另返回当前生效权限、`conflict` 及当前活跃会话的最后一个回合 `last_turn`（不含 `prompt` 与 `trace`）。运行中回合的回答文字与工具调用会持续写入，可通过 `agent.messages` 传 `turn_id` 读取当前进展（Codex 出现新候选消息取代前文时，前文会按发生顺序以 `kind="message"` 记入 `trace`；有原生标识的 `trace` 条目带稳定字符串字段 `id`，无原生标识时省略该键）；`agent.wait` 仍在回合结束后返回最终结果，之后用 `agent.send` 传 agent_id 和 prompt 续聊。使用 `session.rollback` 传 agent_id 与指定用户消息的 turn_id，返回原文 draft。运行中请先停止。回退只改会话上下文，已完成的文件改动不会复原。
 
-AGY 每次续聊先从前一个原生会话分叉，回退时验证旧会话可恢复。Codex 使用 thread/fork 的 beforeTurnId。首轮回退重设为空白会话。后端不支持时显示错误，保留原历史。网页打开时查询额度，每 30 分钟和按下刷新时重新查询。失败时该后端只显示错误。展开额度可查看各周期用量。
+每个 AGY Agent 对应一个原生会话，不再逐轮分叉，也不支持 `session.rollback`（返回 `ROLLBACK_UNAVAILABLE`；仍可新建或切换会话）。Codex 使用 `thread/fork` 的 `beforeTurnId` 回退，首轮回退重设为空白会话，后端不支持时显示错误并保留原历史。
+
+AGY 有两种不同的压缩机制，请勿混淆：
+- **磁盘缩容 `agy conversations compact`**：仅对离线历史存储做磁盘级压缩，不改变运行中的模型上下文窗口；
+- **原生上下文压缩 ACP `/compact`（`session.compact`）**：在运行中的 ACP 会话内压缩上下文。在当前实测版本（AGY 1.5.30）下，通过 `--agent` 启动的自定义角色命令列表不含 `compact`，结构化 `session.compact` 会显式返回 `COMPACT_UNAVAILABLE`；但当上下文达到上限时，AGY 底层仍会自动触发 `CHECKPOINT` 压缩（AGY 1.5.30 实测观测约 500K token）。
+
+网页打开时查询额度，每 30 分钟和按下刷新时重新查询。失败时该后端只显示错误。展开额度可查看各周期用量。
 
 ## 开发与发布
 
-本机的 `.venv` 是生产环境：控制台、各会话的 `agent-hub mcp` 和每个回合的 worker 都从这里加载代码，装的是某个提交的固定副本，不随源码改动。开发和测试用可编辑安装的 `.venv-dev`，改源码不会影响正在跑的 Agent。
+本机的 `.venv` 是生产环境：常驻控制台服务（`agent-hub.service`）与各会话的 `agent-hub mcp` 薄壳都从这里加载代码，装的是某个提交的固定副本，不随源码改动。所有 CLI 子进程均由常驻服务统一管理。开发和测试用可编辑安装的 `.venv-dev`，改源码不会影响正在跑的 Agent。
 
 ```bash
 uv venv --python 3.12 .venv-dev && uv pip install --python .venv-dev/bin/python -e . --group dev   # 首次
-.venv-dev/bin/python scripts/release.py            # 把已提交的 HEAD 装进 .venv，新回合立即生效
-.venv-dev/bin/python scripts/release.py --restart  # 没有回合在跑时顺带重启控制台
-.venv-dev/bin/python scripts/release.py <提交>     # 回滚到指定提交
+.venv-dev/bin/python scripts/release.py --dry-run            # 预览发布计划、健康状态与识别到的进程，不发信号、不安装
+.venv-dev/bin/python scripts/release.py --restart            # 常规 L2 发布：排空 -> 等空闲 -> 安装 -> 重启并验 /api/health
+.venv-dev/bin/python scripts/release.py                      # 仅排空并安装，完成后自动 resume（不重启）
+.venv-dev/bin/python scripts/release.py <提交> --restart     # 发布或回滚到指定提交
+.venv-dev/bin/python scripts/release.py --migrate-l1 --dry-run  # 首次从旧 worker 架构（如 bb094ae）升级前预览
+.venv-dev/bin/python scripts/release.py --migrate-l1 --restart  # 首次升级维护窗口（等待旧 worker 退出，或加 --force 强制收敛）
 ```
 
-发布记录写在 `.venv/agent-hub-release`。已启动的 MCP 进程要等所属会话重启才换新版本。
+**常规 L2 发布**：`release.py` 自动调用 `POST /internal/admin/drain`，默认轮询 `/api/health` 直至 `active_ops == 0 && pending_finishes == 0` 后再安装并重启（失败、超时、Ctrl-C 或未带 `--restart` 时自动 `POST /internal/admin/resume`）。若存在未落盘终态（`pending_finishes > 0`），默认拒绝重启；仅显式传 `--force` 才会在打印醒目告警后继续。
+
+**首次从旧 worker 架构升级（`--migrate-l1`）**：
+1. 校验 4320 端口监听进程与 `systemctl --user show -p MainPID` 及生产 `.venv` 命令行归属一致，否则拒绝执行；
+2. 先安装新提交到 `.venv`，让 `biz/worker.py` 迁移桩立即生效（新派发的旧回合直接报 `UPGRADE_REQUIRED`）；
+3. 递归遍历 `/proc/*/stat` 识别归属当前数据目录的存量旧 worker、全部后代及其各自独立进程组（含两层 `start_new_session` 的 CLI）并记录 `(pid, starttime, cmdline)` 指纹：默认等待归零（步骤 3A），`--force` 核验指纹后逐一 `SIGTERM`（5s）→ `SIGKILL`（步骤 3B）并全量复查，残留任一则拒绝重启；
+4. 重启 `agent-hub.service` 并校验 `/api/health`；升级后须刷新浏览器控制台并重连所有已打开的旧 MCP 会话。
+
+发布记录写在 `.venv/agent-hub-release`。已启动的旧 MCP 进程在重连后切换至新版本薄壳。
 
 ## 验证与分层
 
@@ -150,10 +167,10 @@ uv venv --python 3.12 .venv-dev && uv pip install --python .venv-dev/bin/python 
 单一入口限制 300 秒。需要本机两个 CLI、Chrome 或 Playwright Chromium，以及可读取的 MYAI 源代码与其虚拟环境。测试默认使用 `/data/projects/MYAI`，可用 MYAI_APP_ROOT 指定。测试在系统临时目录创建独立登记库、项目、回收站和 CLI 设置。--live 会使用已登录的模型与 Claude 的 coder 预设，每个后端一个主场景。--mutations 不运行 live 测试，在临时副本故意改坏规则，检查相对应的测试确实失败。
 
 ```text
-web/  控制台  ── HTTP ──┐
-MCP 客户端 ──── stdio ──┴─→ biz/transport → biz/service → biz/jobs、worker
-                                      ↓
-                           logic/ 权限、目录、预设、SQLite
-                                      ↓
-                           logic/backends/ AGY ACP、Codex App Server
+web/  控制台  ── HTTP/SSE ──┐
+MCP 客户端 ── stdio 薄壳 ───┴─→ biz/transport → biz/service → biz/runner、events
+                                           ↓
+                                logic/ 权限、目录、预设、SQLite、subproc
+                                           ↓
+                                logic/backends/ AGY ACP、Codex App Server
 ```

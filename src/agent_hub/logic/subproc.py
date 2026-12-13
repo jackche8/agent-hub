@@ -23,6 +23,10 @@ import anyio.abc
 _ACTIVE_CLEANUPS: set[asyncio.Task[None]] = set()
 _PGID_LOCK = threading.Lock()
 _OWNED_PGIDS: set[int] = set()
+_ORIG_CREATE_SUBPROCESS_EXEC = asyncio.create_subprocess_exec
+_PROC_TRANSPORTS: WeakKeyDictionary[asyncio.subprocess.Process, asyncio.SubprocessTransport] = (
+    WeakKeyDictionary()
+)
 _LOOP_SHUTDOWN_DEADLINES: WeakKeyDictionary[asyncio.AbstractEventLoop, float] = WeakKeyDictionary()
 _LOOP_REAP_DEADLINES: WeakKeyDictionary[asyncio.AbstractEventLoop, float] = WeakKeyDictionary()
 _LOOP_SHUTDOWN_EVENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event] = (
@@ -187,17 +191,34 @@ async def spawn_async(
     limit: int | None = None,
 ) -> asyncio.subprocess.Process:
     """Unified async subprocess launcher: starts a new session and registers PGID ownership."""
-    kwargs: dict[str, Any] = {
-        "stdin": stdin,
-        "stdout": stdout,
-        "stderr": stderr,
-        "cwd": cwd,
-        "env": env,
-        "start_new_session": True,
-    }
-    if limit is not None:
-        kwargs["limit"] = limit
-    proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+    if asyncio.create_subprocess_exec is not _ORIG_CREATE_SUBPROCESS_EXEC:
+        kwargs: dict[str, Any] = {
+            "stdin": stdin,
+            "stdout": stdout,
+            "stderr": stderr,
+            "cwd": cwd,
+            "env": env,
+            "start_new_session": True,
+        }
+        if limit is not None:
+            kwargs["limit"] = limit
+        proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+        register_owned_pgid(proc.pid)
+        return proc
+    loop = asyncio.get_running_loop()
+    buf_limit = 64 * 1024 if limit is None else limit
+    transport, protocol = await loop.subprocess_exec(
+        lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=buf_limit, loop=loop),
+        *args,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+    )
+    proc = asyncio.subprocess.Process(transport, protocol, loop)
+    _PROC_TRANSPORTS[proc] = transport
     register_owned_pgid(proc.pid)
     return proc
 
@@ -224,6 +245,7 @@ async def spawn_transport(
         start_new_session=True,
     )
     proc = asyncio.subprocess.Process(transport, protocol, loop)
+    _PROC_TRANSPORTS[proc] = transport
     register_owned_pgid(proc.pid)
     return transport, protocol, proc
 
@@ -259,9 +281,13 @@ async def spawn_anyio_process(
     stderr: Any = subprocess.DEVNULL,
     cwd: Any = None,
     env: Any = None,
+    join_parent_group: bool = False,
 ) -> anyio.abc.Process:
-    """Unified anyio.open_process launcher: starts a new session and registers PGID ownership.
+    """Unified anyio.open_process launcher.
 
+    By default starts a new session (`start_new_session=True`) and registers PGID ownership.
+    When `join_parent_group=True` (used by filter_mcp for its upstream), the child stays in the
+    caller's process group so outer process-group termination reaps both proxy and upstream.
     anyio's Process.wait() watches protocol.exited directly (independent of stdout/stderr pipe EOF).
     """
     proc = await anyio.open_process(
@@ -271,17 +297,18 @@ async def spawn_anyio_process(
         stderr=stderr,
         cwd=cwd,
         env=env,
-        start_new_session=True,
+        start_new_session=not join_parent_group,
     )
-    register_owned_pgid(proc.pid)
+    if not join_parent_group:
+        register_owned_pgid(proc.pid)
     return proc
 
 
 def close_process_pipes(
     proc: asyncio.subprocess.Process, *, fds: tuple[int, ...] = (0, 1, 2)
 ) -> None:
-    """Close underlying asyncio pipe transports so BaseSubprocessTransport._wait() never hangs on paused pipes."""
-    transport = getattr(proc, "_transport", None)
+    """Close registered asyncio pipe transports so BaseSubprocessTransport._wait() never hangs on paused pipes."""
+    transport = _PROC_TRANSPORTS.get(proc)
     if transport is None:
         return
     for fd in fds:
@@ -518,8 +545,13 @@ async def close_owned_anyio_process(
     eof_grace: float = 2.0,
     term_grace: float = 2.0,
     immediate_kill: bool = False,
+    owned_group: bool = True,
 ) -> None:
-    """Converge an owned anyio Process and its process group using SDK grace normally and shutdown deadline on stop."""
+    """Converge an anyio Process (and its owned process group when owned_group=True).
+
+    Normal close uses SDK grace; service shutdown tightens to shared shutdown/reap deadlines.
+    When owned_group=False (child joined parent's PGID), only the child process itself is signaled.
+    """
     loop = asyncio.get_running_loop()
     pgid = proc.pid
     try:
@@ -531,16 +563,18 @@ async def close_owned_anyio_process(
         if proc.returncode is None:
             if immediate_kill:
                 kill_sent = True
-                signal_owned_pgid(pgid, signal.SIGKILL)
+                if owned_group:
+                    signal_owned_pgid(pgid, signal.SIGKILL)
                 with suppress(ProcessLookupError, OSError):
                     proc.kill()
                 await proc.wait()
-                await converge_process_group(
-                    pgid,
-                    deadline=loop.time(),
-                    reap_deadline=get_loop_reap_deadline(loop),
-                    kill_sent=True,
-                )
+                if owned_group:
+                    await converge_process_group(
+                        pgid,
+                        deadline=loop.time(),
+                        reap_deadline=get_loop_reap_deadline(loop),
+                        kill_sent=True,
+                    )
                 return
             if eof_grace > 0:
                 await _wait_anyio_exit_until(proc, loop.time() + eof_grace, share_of_shutdown=0.5)
@@ -548,26 +582,36 @@ async def close_owned_anyio_process(
                 sd = get_loop_shutdown_deadline(loop)
                 if sd is None or loop.time() < sd:
                     term_sent = True
-                    if signal_owned_pgid(pgid, signal.SIGTERM):
+                    if owned_group:
+                        signaled = signal_owned_pgid(pgid, signal.SIGTERM)
+                    else:
+                        signaled = False
+                        with suppress(ProcessLookupError, OSError):
+                            proc.terminate()
+                            signaled = True
+                    if signaled:
                         await _wait_anyio_exit_until(
                             proc, loop.time() + term_grace, share_of_shutdown=1.0
                         )
             if proc.returncode is None:
                 kill_sent = True
-                signal_owned_pgid(pgid, signal.SIGKILL)
+                if owned_group:
+                    signal_owned_pgid(pgid, signal.SIGKILL)
                 with suppress(ProcessLookupError, OSError):
                     proc.kill()
                 await proc.wait()
-        sd = get_loop_shutdown_deadline(loop)
-        group_deadline = (
-            min(loop.time() + term_grace, sd) if sd is not None else loop.time() + term_grace
-        )
-        await converge_process_group(
-            pgid,
-            deadline=group_deadline,
-            reap_deadline=get_loop_reap_deadline(loop),
-            term_sent=term_sent,
-            kill_sent=kill_sent,
-        )
+        if owned_group:
+            sd = get_loop_shutdown_deadline(loop)
+            group_deadline = (
+                min(loop.time() + term_grace, sd) if sd is not None else loop.time() + term_grace
+            )
+            await converge_process_group(
+                pgid,
+                deadline=group_deadline,
+                reap_deadline=get_loop_reap_deadline(loop),
+                term_sent=term_sent,
+                kill_sent=kill_sent,
+            )
     finally:
-        release_owned_pgid(pgid)
+        if owned_group:
+            release_owned_pgid(pgid)

@@ -5208,14 +5208,31 @@ async def test_r8_owned_stdio_client_matches_sdk_differential(scenario, tmp_path
 
 
 async def test_r8_close_owned_process_with_300kb_paused_stdout_does_not_hang():
-    """R8 B1 unit proof: asyncio.subprocess.Process with 196KB+ paused stdout must not deadlock proc.wait()."""
+    """R8 B1 + R9 public-API proof: paused 196KB+ stdout never deadlocks proc.wait(), without touching _transport."""
+    import ast
     import asyncio
+    import inspect
     import os
     import sys
     import time
     from contextlib import suppress
 
-    from agent_hub.logic.subproc import close_owned_process, owned_pgids_snapshot, spawn_async
+    from agent_hub.logic.subproc import (
+        _PROC_TRANSPORTS,
+        close_owned_process,
+        close_process_pipes,
+        owned_pgids_snapshot,
+        spawn_async,
+    )
+
+    fn_ast = ast.parse(inspect.getsource(close_process_pipes))
+    for node in ast.walk(fn_ast):
+        if isinstance(node, ast.Attribute):
+            assert node.attr != "_transport", (
+                "close_process_pipes must use public SubprocessTransport"
+            )
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert node.value != "_transport", "close_process_pipes must not getattr(_transport)"
 
     code = (
         "import signal, sys, time\n"
@@ -5238,6 +5255,7 @@ async def test_r8_close_owned_process_with_300kb_paused_stdout_does_not_hang():
     )
     pgid = proc.pid
     try:
+        assert proc in _PROC_TRANSPORTS
         assert proc.stdout is not None
         deadline = time.monotonic() + 3.0
         while len(proc.stdout._buffer) < 131072 and time.monotonic() < deadline:  # type: ignore[attr-defined]
@@ -5263,3 +5281,171 @@ async def test_r8_close_owned_process_with_300kb_paused_stdout_does_not_hang():
                     proc.stdout._transport.close()  # type: ignore[attr-defined]
             with suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=1.0)
+
+
+async def test_r9_filter_proxy_cleans_up_stubborn_upstream_across_sdk_hub_and_sigterm(tmp_path):
+    """R9 B1: real filter_mcp + stubborn upstream (no exit on EOF, ignores SIGTERM) leaves 0 orphans across SDK, Hub, and direct SIGTERM."""
+    import asyncio
+    import json
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    from contextlib import suppress
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from agent_hub.logic.mcp_catalog import discover, list_tools
+    from agent_hub.logic.subproc import (
+        owned_pgids_snapshot,
+        release_owned_pgid,
+        spawn_anyio_process,
+    )
+
+    upstream_py = tmp_path / "r9_stubborn_upstream.py"
+    upstream_py.write_text(
+        "import json, os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R9_DIR'])\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "info = {'pid': os.getpid(), 'ppid': os.getppid(), 'pgid': os.getpgrp()}\n"
+        "(md / 'upstream.json').write_text(json.dumps(info), encoding='utf-8')\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw); mid = req.get('id'); m = req.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'protocolVersion': '2024-11-05',\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'stubborn', 'version': '1'},\n"
+        "        }})\n"
+        "    elif m == 'tools/list':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [\n"
+        "            {'name': 'ok_tool', 'inputSchema': {'type': 'object'}},\n"
+        "            {'name': 'blocked_tool', 'inputSchema': {'type': 'object'}},\n"
+        "        ]}})\n"
+        "(md / 'eof-seen').touch()\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def _proxy_spec(tag: str) -> tuple[dict, Path]:
+        md = tmp_path / f"r9_{tag}"
+        md.mkdir()
+        cfg = md / "filter.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "command": sys.executable,
+                    "args": ["-B", str(upstream_py)],
+                    "env": {"R9_DIR": str(md)},
+                    "enabled_tools": ["ok_tool"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        py_path = os.environ.get("PYTHONPATH")
+        if py_path:
+            # Respect PYTHONPATH during isolated mutation runs (where -I would bypass it).
+            return {
+                "command": sys.executable,
+                "args": ["-B", "-m", "agent_hub.logic.filter_mcp", str(cfg)],
+                "env": {"PYTHONPATH": py_path},
+            }, md
+        return {
+            "command": sys.executable,
+            "args": ["-I", "-m", "agent_hub.logic.filter_mcp", str(cfg)],
+        }, md
+
+    created_pids: list[int] = []
+    try:
+        # Path 1: MCP SDK 1.30.0 stdio_client starts filter_mcp.
+        sdk_spec, sdk_md = _proxy_spec("sdk")
+        t_close_start = 0.0
+        with open(os.devnull, "w", encoding="utf-8") as errlog:
+            async with stdio_client(StdioServerParameters(**sdk_spec), errlog=errlog) as (r, w):
+                async with ClientSession(r, w) as session:
+                    await session.initialize()
+                    tools = sorted(t.name for t in await list_tools(session, {}))
+                    assert tools == ["ok_tool"]
+                    sdk_info = json.loads((sdk_md / "upstream.json").read_text(encoding="utf-8"))
+                    created_pids.extend([sdk_info["ppid"], sdk_info["pid"]])
+                    assert sdk_info["pgid"] == sdk_info["ppid"], (
+                        f"SDK path: upstream must join filter_mcp PGID: {sdk_info}"
+                    )
+                    t_close_start = time.monotonic()
+        sdk_close_dt = time.monotonic() - t_close_start
+        assert sdk_close_dt < 1.8, f"SDK proxy close took {sdk_close_dt:.3f}s"
+        assert not _pid_alive(sdk_info["ppid"]), f"SDK proxy pid {sdk_info['ppid']} leaked"
+        assert not _pid_alive(sdk_info["pid"]), f"SDK upstream pid {sdk_info['pid']} orphaned"
+
+        # Path 2: Hub discover() / owned_stdio_client starts filter_mcp.
+        hub_spec, hub_md = _proxy_spec("hub")
+        t0 = time.monotonic()
+        hub_tools = await discover("filtered", hub_spec)
+        hub_dt = time.monotonic() - t0
+        assert hub_tools == ["ok_tool"]
+        hub_info = json.loads((hub_md / "upstream.json").read_text(encoding="utf-8"))
+        created_pids.extend([hub_info["ppid"], hub_info["pid"]])
+        assert hub_info["pgid"] == hub_info["ppid"], (
+            f"Hub path: upstream must join filter_mcp PGID: {hub_info}"
+        )
+        assert hub_dt < 2.2, f"Hub discover+close took {hub_dt:.3f}s"
+        assert not _pid_alive(hub_info["ppid"]), f"Hub proxy pid {hub_info['ppid']} leaked"
+        assert not _pid_alive(hub_info["pid"]), f"Hub upstream pid {hub_info['pid']} orphaned"
+        assert hub_info["ppid"] not in owned_pgids_snapshot()
+        assert hub_info["pid"] not in owned_pgids_snapshot()
+
+        # Path 3: Direct SIGTERM to filter_mcp while stdin stays open must reap stubborn upstream promptly.
+        sig_spec, sig_md = _proxy_spec("sigterm")
+        env = {**os.environ, **(sig_spec.get("env") or {})}
+        proc = await spawn_anyio_process(
+            [sig_spec["command"], *sig_spec["args"]],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        created_pids.append(proc.pid)
+        try:
+            deadline = time.monotonic() + 5.0
+            while not (sig_md / "upstream.json").exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert (sig_md / "upstream.json").exists(), "upstream did not start"
+            sig_info = json.loads((sig_md / "upstream.json").read_text(encoding="utf-8"))
+            created_pids.append(sig_info["pid"])
+            assert sig_info["ppid"] == proc.pid
+            assert sig_info["pgid"] == proc.pid
+
+            t_sig = time.monotonic()
+            os.kill(proc.pid, signal.SIGTERM)
+            await asyncio.wait_for(proc.wait(), timeout=1.5)
+            sig_dt = time.monotonic() - t_sig
+            assert sig_dt < 1.0, f"filter_mcp SIGTERM cleanup took {sig_dt:.3f}s"
+            assert not _pid_alive(sig_info["pid"]), (
+                f"upstream pid {sig_info['pid']} survived filter_mcp SIGTERM"
+            )
+        finally:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+            await proc.aclose()
+            release_owned_pgid(proc.pid)
+        assert proc.pid not in owned_pgids_snapshot()
+    finally:
+        for pid in created_pids:
+            with suppress(ProcessLookupError, OSError):
+                os.kill(pid, signal.SIGKILL)

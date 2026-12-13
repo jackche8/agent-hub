@@ -165,10 +165,20 @@ def _stdio_env(extra: dict[str, str] | None) -> dict[str, str]:
 
 
 @asynccontextmanager
-async def owned_stdio_client(spec: Object):
-    """MCP stdio transport mirroring SDK 1.30.0 stdio_client, differing only in:
-    1. Launching/registering the process group via logic.subproc.spawn_anyio_process;
-    2. Tightening cleanup to the shared shutdown/reap deadlines during service shutdown.
+async def owned_stdio_client(
+    spec: Object,
+    *,
+    join_parent_group: bool = False,
+    eof_grace: float = PROCESS_TERMINATION_TIMEOUT,
+    term_grace: float = PROCESS_TERMINATION_TIMEOUT,
+):
+    """MCP stdio transport mirroring SDK 1.30.0 stdio_client, with three deliberate differences:
+    1. Process launch flows through logic.subproc.spawn_anyio_process (new session + PGID ownership
+       by default; join_parent_group=True keeps filter_mcp's upstream inside the proxy's PGID).
+    2. Cleanup uses logic.subproc.close_owned_anyio_process, tightening EOF/TERM grace to shared
+       shutdown/reap deadlines on service stop (and allowing shorter budgets for filter_mcp).
+    3. Once closing=True (after exiting yield), stdout_reader actively discards late messages/bytes
+       to drain stdout and suppresses post-close read/parse/write exceptions so shutdown never stalls.
     """
     read_stream_writer: MemoryObjectSendStream[SessionMessage | Exception]
     read_stream: MemoryObjectReceiveStream[SessionMessage | Exception]
@@ -191,6 +201,7 @@ async def owned_stdio_client(spec: Object):
             stderr=subprocess.DEVNULL,
             env=env,
             cwd=cwd,
+            join_parent_group=join_parent_group,
         )
     except OSError:
         with anyio.CancelScope(shield=True):
@@ -283,9 +294,10 @@ async def owned_stdio_client(spec: Object):
                 cleanup = track_cleanup(
                     close_owned_anyio_process(
                         process,
-                        eof_grace=PROCESS_TERMINATION_TIMEOUT,
-                        term_grace=PROCESS_TERMINATION_TIMEOUT,
+                        eof_grace=eof_grace,
+                        term_grace=term_grace,
                         immediate_kill=transport_failed,
+                        owned_group=not join_parent_group,
                     )
                 )
                 try:
@@ -299,10 +311,23 @@ async def owned_stdio_client(spec: Object):
 
 
 @asynccontextmanager
-async def connect(spec: Object):
+async def connect(
+    spec: Object,
+    *,
+    join_parent_group: bool = False,
+    eof_grace: float = PROCESS_TERMINATION_TIMEOUT,
+    term_grace: float = PROCESS_TERMINATION_TIMEOUT,
+):
     async with AsyncExitStack() as stack:
         if "command" in spec:
-            read, write = await stack.enter_async_context(owned_stdio_client(spec))
+            read, write = await stack.enter_async_context(
+                owned_stdio_client(
+                    spec,
+                    join_parent_group=join_parent_group,
+                    eof_grace=eof_grace,
+                    term_grace=term_grace,
+                )
+            )
         else:
             http = await stack.enter_async_context(httpx.AsyncClient(headers=spec["http_headers"]))
             read, write, _ = await stack.enter_async_context(

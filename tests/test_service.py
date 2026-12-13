@@ -3811,3 +3811,146 @@ async def test_r8_b1_large_300kb_stdout_shutdown_releases_serve_lock(paths, tmp_
                     fn(p, 9)
                 except ProcessLookupError:
                     pass
+
+
+async def test_r9_b1_filter_proxy_hub_shutdown_leaves_no_orphan_upstream(paths, tmp_path):
+    """R9 B1: Hub SIGTERM shutdown while discovering through filter_mcp + stubborn upstream reaps both processes."""
+    import fcntl
+    import sys
+    import time
+
+    from conftest import start_test_serve
+
+    from agent_hub.logic.sessions import Sessions
+
+    md = tmp_path / "r9_svc"
+    md.mkdir()
+
+    stubborn_up = tmp_path / "r9_svc_upstream.py"
+    stubborn_up.write_text(
+        "import json, os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R9_SVC_DIR'])\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw); mid = req.get('id'); m = req.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'protocolVersion': '2024-11-05',\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'r9-stubborn', 'version': '1'},\n"
+        "        }})\n"
+        "    elif m == 'tools/list':\n"
+        "        if not (md / 'arm-block').exists():\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [\n"
+        "                {'name': 'fs_read', 'inputSchema': {'type': 'object'}},\n"
+        "                {'name': 'blocked_tool', 'inputSchema': {'type': 'object'}},\n"
+        "            ]}})\n"
+        "            continue\n"
+        "        info = {'pid': os.getpid(), 'ppid': os.getppid(), 'pgid': os.getpgrp()}\n"
+        "        (md / 'upstream.json').write_text(json.dumps(info), encoding='utf-8')\n"
+        "        sys.stdin.read()\n"
+        "        time.sleep(60)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    filter_cfg = md / "filter.json"
+    filter_cfg.write_text(
+        json.dumps(
+            {
+                "command": sys.executable,
+                "args": ["-B", str(stubborn_up)],
+                "env": {"R9_SVC_DIR": str(md)},
+                "enabled_tools": ["fs_read"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Launch real agent_hub.logic.filter_mcp.serve() via a wrapper script so read_catalog's
+    # recursive-manager check (which filters args starting with "agent_hub.") does not skip the entry.
+    proxy_entry_py = tmp_path / "r9_proxy_entry.py"
+    proxy_entry_py.write_text(
+        "import asyncio, sys\n"
+        "from pathlib import Path\n"
+        "from agent_hub.logic.filter_mcp import serve\n"
+        "asyncio.run(serve(Path(sys.argv[1])))\n",
+        encoding="utf-8",
+    )
+    py_path = os.environ.get("PYTHONPATH")
+    proxy_entry: dict = {
+        "command": sys.executable,
+        "args": [
+            "-B" if py_path else "-I",
+            str(proxy_entry_py),
+            str(filter_cfg),
+        ],
+    }
+    if py_path:
+        proxy_entry["env"] = {"PYTHONPATH": py_path}
+
+    (paths.project / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"myai_tools": proxy_entry}}),
+        encoding="utf-8",
+    )
+
+    proc, port = start_test_serve(paths)
+    tracked_pids: list[int] = []
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=15.0
+        ) as http:
+            s_resp = await http.post(
+                "/api/operator/settings", json={"settings": {"mcp_only": True}}
+            )
+            assert s_resp.status_code == 200, s_resp.text
+
+            (md / "arm-block").touch()
+            create_task = asyncio.create_task(
+                http.post(
+                    "/api/agent/create", json={"backend": "agy", "params": {"name": "R9Orphan"}}
+                )
+            )
+            await _r2_wait_until(lambda: (md / "upstream.json").exists(), timeout=5.0)
+            info = json.loads((md / "upstream.json").read_text(encoding="utf-8"))
+            tracked_pids.extend([info["ppid"], info["pid"]])
+            assert info["pgid"] == info["ppid"], f"upstream must share proxy PGID: {info}"
+
+            t0 = time.monotonic()
+            proc.terminate()
+            rc = await asyncio.to_thread(proc.wait, 5.5)
+            elapsed = time.monotonic() - t0
+            assert rc in (0, -15)
+            assert elapsed < 3.9, f"R9 B1 filter-proxy Hub shutdown took {elapsed:.3f}s"
+
+            resp = await create_task
+            assert resp.status_code == 503
+            assert resp.json()["error"]["code"] == "SERVICE_DRAINING"
+            assert not _r4_pid_or_pgid_alive(info["ppid"]), f"proxy pid {info['ppid']} leaked"
+            assert not _r4_pid_or_pgid_alive(info["pid"]), f"upstream pid {info['pid']} orphaned"
+
+        lock_fd = os.open(paths.data / "serve.lock", os.O_RDWR)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+        check = Sessions(paths)
+        try:
+            assert check.agents(include_closed=True) == []
+        finally:
+            check.close()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for p in tracked_pids:
+            for fn in (os.killpg, os.kill):
+                try:
+                    fn(p, 9)
+                except ProcessLookupError:
+                    pass

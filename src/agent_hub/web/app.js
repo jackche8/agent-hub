@@ -20,7 +20,7 @@ import {
   title,
 } from './shared.js'
 import { addProject, installDrop, projectTree } from './projects.js'
-import { imageFailed, imageGap, keepOnly, markdown } from './markdown.js'
+import { imageFailed, imageGap, keepOnly, markdown, overdue } from './markdown.js'
 import { drawers } from './drawers.js'
 
 document
@@ -186,13 +186,11 @@ function sender(m) {
   return '<span class="sender">消息</span>'
 }
 // One trace entry. A replaced candidate message (kind "message") is text the agent wrote on
-// the way, shown as a step rather than as a tool call. `n` counts entries of the same kind:
-// tool calls are only appended and messages are inserted in time order, so the key of an
-// entry stays the same while the trace grows.
-function traceHTML(m, t, n) {
-  const kind = t.kind === 'message' ? 'm' : 't'
-  const key = esc(`${m.turn_id}-${kind}${n}`)
-  if (kind === 'm') {
+// the way, shown as a step rather than as a tool call. `self` names the entry within its turn
+// (see traceKeys), so its open state follows the entry while the trace changes.
+function traceHTML(m, t, self) {
+  const key = esc(`${m.turn_id}-${self}`)
+  if (t.kind === 'message') {
     // The summary is the first line as plain words, without Markdown marks.
     const line = String(t.output || '').split('\n').find((l) => l.trim()) || ''
     const words = line
@@ -200,7 +198,7 @@ function traceHTML(m, t, n) {
       .replace(/\*\*|__|`|~~/g, '')
     return `<details class="step" data-key="${key}"><summary class="step-title">${icon('chevronRight')}
       <span>${esc(words)}</span><small>过程消息</small></summary>
-      <div class="a md">${markdown(`${m.turn_id}#m${n}`, t.output || '')}</div></details>`
+      <div class="a md">${markdown(`${m.turn_id}#${self}`, t.output || '')}</div></details>`
   }
   const bad = ['error', 'failed'].includes(t.status)
   const run = t.status === 'running'
@@ -209,32 +207,44 @@ function traceHTML(m, t, n) {
     <small class="${bad ? 'error' : run ? 'run' : ''}">${run ? dot('running') : ''}${esc(labels[t.status] || t.status)}</small>${icon('chevronDown')}
     </summary><pre>${esc([t.arguments, t.output].filter(Boolean).join('\n\n') || '没有额外输出')}</pre></details>`
 }
-// Replies render as filtered Markdown. The prompt stays plain text.
+// Trace entries carry an id that stays the same for the whole turn (Codex item id, AGY
+// toolCallId), named per kind: "t:<id>" for tool calls, "m:<id>" for messages. Older data has
+// no id and falls back to the position among id-less entries of the same kind ("t0", "m0").
+function traceKeys(trace) {
+  const count = { m: 0, t: 0 }
+  return trace.map((t) => {
+    const kind = t.kind === 'message' ? 'm' : 't'
+    return typeof t.id === 'string' && t.id ? `${kind}:${t.id}` : kind + count[kind]++
+  })
+}
+// Replies render as filtered Markdown. The prompt stays plain text. Each part of a turn has a
+// fixed data-part, so a live update matches parts by name, not by position.
 function turnHTML(m, a, rewindable) {
   const id = esc(m.turn_id)
   const running = m.status === 'running'
-  const count = { message: 0, tool: 0 }
-  const tools = (m.trace || [])
-    .map((t) => traceHTML(m, t, count[t.kind === 'message' ? 'message' : 'tool']++))
-    .join('')
+  const trace = m.trace || []
+  const keys = traceKeys(trace)
+  const tools = trace.map((t, i) => traceHTML(m, t, keys[i])).join('')
   const from = sourceOf(m)
   const rewind = rewindable
     ? button('rollback', '回退', 'history', '', `data-id="${id}" title="回到这条消息之前"`)
     : ''
   const user =
     m.action === 'send'
-      ? `<div class="meta">${sender(m)}<small>${esc(time(m.created_at))}</small>${rewind}</div>
-      <p class="q user${from ? ' ' + from : ''}">${esc(m.prompt)}</p>`
+      ? `<div class="meta" data-part="from">${sender(m)}<small>${esc(time(m.created_at))}</small>${rewind}</div>
+      <p class="q user${from ? ' ' + from : ''}" data-part="ask">${esc(m.prompt)}</p>`
       : ''
   // A failed turn keeps the answer it already wrote; the error shows below it.
   const body =
-    (m.answer ? `<div class="a md">${markdown(m.turn_id, m.answer, running)}</div>` : '') +
-    (m.error ? `<p class="a error">${esc(m.error.message || m.error)}</p>` : '') +
-    (running && !m.answer && !m.error ? '<p class="a pending">正在处理…</p>' : '')
-  return `<article class="turn${running ? ' live' : ''}" data-turn="${id}">${user}<div class="meta">${logo(a.backend)}<b>${esc(a.name)}</b>
+    (m.answer
+      ? `<div class="a md" data-part="answer">${markdown(m.turn_id, m.answer, running)}</div>`
+      : '') +
+    (m.error ? `<p class="a error" data-part="error">${esc(m.error.message || m.error)}</p>` : '') +
+    (running && !m.answer && !m.error ? '<p class="a pending" data-part="pending">正在处理…</p>' : '')
+  return `<article class="turn${running ? ' live' : ''}" data-turn="${id}">${user}<div class="meta" data-part="by">${logo(a.backend)}<b>${esc(a.name)}</b>
       <small>${m.action === 'compact' ? '压缩会话 · ' : ''}${esc(labels[m.status] || m.status)}</small>
       ${m.answer ? button('copy', '复制', 'copy', '', `data-id="${id}"`) : ''}</div>
-      ${tools ? `<div class="tools">${tools}</div>` : ''}${body}</article>`
+      ${tools ? `<div class="tools" data-part="tools">${tools}</div>` : ''}${body}</article>`
 }
 const openKeys = () =>
   new Set([...thread.querySelectorAll('details[open]')].map((e) => e.dataset.key))
@@ -246,11 +256,13 @@ function settle(opened) {
   for (const body of thread.querySelectorAll('.turn.live > .a.md, .turn.live > .a.pending')) {
     if (body.querySelector('.caret')) continue
     const blocks = [...body.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, th, td, pre > code')]
-    const last = blocks.filter((b) => !b.querySelector('p, li, td, pre')).at(-1) || body
+    const loose = body.lastChild?.nodeType === Node.TEXT_NODE && body.lastChild.data.trim()
+    const last = (!loose && blocks.filter((b) => !b.querySelector('p, li, td, pre')).at(-1)) || body
     last.insertAdjacentHTML('beforeend', '<span class="caret" aria-hidden="true"></span>')
   }
 }
 function renderTurns(items, a = current()) {
+  keepOnly(new Set(items.map((m) => m.turn_id)))
   if (!items.length) {
     const hint = state.missing ? '没有可显示的对话记录。' : '输入第一条消息，开始这段会话。'
     put(
@@ -261,37 +273,44 @@ function renderTurns(items, a = current()) {
     return
   }
   const opened = openKeys()
-  keepOnly(new Set(items.map((m) => m.turn_id)))
   put(thread, items.map((m) => turnHTML(m, a, !state.missing)).join(''))
   settle(opened)
 }
-// A shown element as it was rendered, without the cursor and the reader's open state.
-function rendered(el) {
-  const copy = el.cloneNode(true)
+const isElement = (n) => n.nodeType === Node.ELEMENT_NODE
+// A node's markup; for a shown element, without the cursor and the reader's open state.
+const markup = (n) => (isElement(n) ? n.outerHTML : n.nodeName + n.data)
+function rendered(n) {
+  if (!isElement(n)) return markup(n)
+  const copy = n.cloneNode(true)
   for (const c of copy.querySelectorAll('.caret')) c.remove()
   for (const d of [copy, ...copy.querySelectorAll('details')])
     if (d.tagName === 'DETAILS') d.removeAttribute('open')
   return copy.outerHTML
 }
-// Bring `into` to the children of `from`, keeping every unchanged child in place. Children
-// with a data-key match by key, others by position; trace lists and reply bodies are
-// patched one level down, so a growing reply keeps its earlier paragraphs.
+const same = (a, b) => a.tagName === b.tagName && a.className === b.className
+// Trace entries match by data-key, parts of a turn by data-part, everything else in order.
+const named = (n) => (isElement(n) && (n.dataset.key || n.dataset.part)) || ''
+// Bring `into` to the child nodes of `from`, text included, keeping every unchanged node in
+// place. Changed text is updated in place; trace lists and reply bodies are patched one
+// level down, so a growing reply keeps its earlier paragraphs.
 function morph(into, from) {
-  const old = [...into.children]
-  const byKey = new Map(old.filter((c) => c.dataset.key).map((c) => [c.dataset.key, c]))
-  const next = [...from.children]
+  const old = [...into.childNodes]
+  const byName = new Map(old.filter(named).map((n) => [named(n), n]))
+  const loose = old.filter((n) => !named(n))
+  const next = [...from.childNodes]
+  let l = 0
   next.forEach((node, i) => {
-    let keep = node.dataset.key ? byKey.get(node.dataset.key) : old[i]
-    if (keep && (keep.dataset.key || '') !== (node.dataset.key || '')) keep = null
-    if (keep && rendered(keep) !== node.outerHTML) {
-      const nested = keep.tagName === node.tagName && keep.className === node.className
-      if (nested && node.matches('.tools, .a.md')) morph(keep, node)
+    let keep = named(node) ? byName.get(named(node)) : loose[l++]
+    if (keep && keep.nodeType !== node.nodeType) keep = null
+    else if (keep && rendered(keep) !== markup(node)) {
+      if (!isElement(keep)) keep.data = node.data
+      else if (same(keep, node) && node.matches('.tools, .a.md')) morph(keep, node)
       else keep = null
     }
     const want = keep || node
-    if (into.children[i] !== want) into.insertBefore(want, into.children[i] || null)
+    if (into.childNodes[i] !== want) into.insertBefore(want, into.childNodes[i] || null)
   })
-  while (into.children.length > next.length) into.lastElementChild.remove()
+  while (into.childNodes.length > next.length) into.lastChild.remove()
 }
 // While a turn runs only its own article changes, and inside it only the parts whose content
 // changed, so selections, focus and open details stay. The view follows new text only when
@@ -550,7 +569,9 @@ async function stream() {
     const i = state.turns.findIndex((t) => t.turn_id === turn.turn_id)
     // A finished copy from a full refresh is final.
     if (i < 0 || state.turns[i].status !== 'running') return
-    const changed = content(state.turns[i]) !== content(fresh)
+    // A long reply can show older text after a throttled parse; repaint it once it is due.
+    const changed =
+      content(state.turns[i]) !== content(fresh) || overdue(fresh.turn_id, fresh.answer || '')
     state.turns[i] = fresh
     if (changed) paintTurn(fresh)
     if (fresh.status !== 'running') refreshSoon()

@@ -98,9 +98,14 @@ function finish(fragment, key) {
 }
 
 // Parsing is cached per key. While a reply of 20 000 characters or more is still growing it
-// is re-parsed at most once per (length / 25) ms, that is every 0.8 to 4 seconds.
+// is re-parsed at most once per (length / 25) ms, that is every 0.8 to 4 seconds. Until then
+// the older HTML is returned; `overdue` tells the caller when to paint the newest text.
 const cache = new Map()
 const pause = (length) => (length < 20000 ? 0 : Math.min(4000, length / 25))
+export function overdue(key, text) {
+  const hit = cache.get(key)
+  return !!hit && hit.text !== text && performance.now() - hit.at >= pause(text.length)
+}
 export function markdown(key, text, live = false) {
   const hit = cache.get(key)
   if (hit?.text === text) return hit.html

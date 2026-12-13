@@ -1285,8 +1285,8 @@ async def test_streaming_turn(page, paths, console):
         assert await page.evaluate(held, live) == [True, "第一段", True, True]
         await requests(page, live, 2)
         assert await page.evaluate(held, live) == [True, "第一段", True, True]
-        # A message inserted before the open tool call: the call stays open, the message closed.
-        # The reply grows below the selected paragraph, which stays as it is.
+        # Older data without entry ids: a message inserted before the open tool call leaves the
+        # call open and the message closed. The reply grows below the selected paragraph.
         step = {**STEP, "arguments": "", "output": "换个思路"}
         finished_call = {**running, "status": "completed", "output": "2: b"}
         store.progress(live, answer=first + "\n\n- 第二段", trace=[step, finished_call])
@@ -1470,5 +1470,95 @@ async def test_stream_ownership(page, paths, console):
         await requests(page, live[second], 1)
         await expect(page.locator("#problem")).to_be_hidden()
         await expect(page.locator("#toast")).not_to_contain_text("旧请求失败")
+    finally:
+        store.close()
+
+
+async def test_live_patching(page, paths, console):
+    """Live updates of a running turn: loose reply text, parts matched by name, entry ids,
+    and long replies held back by the parse throttle."""
+    # Only the reply parser reads performance.now; the test moves that clock by hand.
+    await page.add_init_script(
+        "(() => { let now = 0; performance.now = () => now; window.advance = (ms) => (now += ms) })()"
+    )
+    api = await api_for(page, console)
+    await api("agent/create", name="Other")
+    aid = (await api("agent/create", name="Runner"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        with store.write():
+            live = store.reserve(aid, "写一段", "send", source="mcp")
+        store.progress(live, answer="<p>标题</p>\n", trace=[])
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{live}"]')
+        body = turn.locator(":scope > .a.md")
+        await expect(body).to_have_text("标题")
+        # Text that is not inside an element still shows as it grows.
+        store.progress(live, answer="<p>标题</p>\n正文", trace=[])
+        await expect(body).to_have_text(re.compile(r"^标题\s*正文\s*$"))
+        store.progress(live, answer="<p>标题</p>\n正文新增\n\n结尾", trace=[])
+        await expect(body).to_have_text(re.compile(r"^标题\s*正文新增\s*结尾\s*$"))
+
+        # The first tool call does not touch the unchanged reply: selection and focus stay.
+        answer = "第一段\n\n```py\nx = 1\n```"
+        store.progress(live, answer=answer, trace=[])
+        await expect(body.locator("p")).to_have_text(["第一段"])
+        await page.evaluate(
+            """id => {
+              const p = document.querySelector(`.turn[data-turn="${id}"] > .a.md p`)
+              window.kept = p
+              getSelection().selectAllChildren(p)
+              p.closest('.a.md').querySelector('.code-copy').focus()
+            }""",
+            live,
+        )
+        held = """id => [
+          window.kept === document.querySelector(`.turn[data-turn="${id}"] > .a.md p`),
+          getSelection().toString(), document.activeElement.matches('.code-copy')]"""
+        call = {**TOOL, "id": "call-1", "status": "completed", "arguments": "ls", "output": "a"}
+        store.progress(live, answer=answer, trace=[call])
+        await expect(turn.locator(".tools > details")).to_have_count(1)
+        assert await page.evaluate(held, live) == [True, "第一段", True]
+
+        # Open state follows the entry id: a message placed before the open one leaves it open.
+        later = {**STEP, "id": "msg-b", "arguments": "", "output": "乙的说明"}
+        earlier = {**STEP, "id": "msg-a", "arguments": "", "output": "甲的说明"}
+        store.progress(live, answer=answer, trace=[call, later])
+        steps = turn.locator(".tools > details.step")
+        await expect(steps).to_have_count(1)
+        await steps.locator("summary").click()
+        store.progress(live, answer=answer, trace=[call, earlier, later])
+        await expect(steps).to_have_count(2)
+        opened = "d => d.open"
+        assert await steps.filter(has_text="乙的说明").evaluate(opened) is True
+        assert await steps.filter(has_text="甲的说明").evaluate(opened) is False
+
+        # A long reply: text that arrives within the parse pause shows once the pause is over,
+        # even when nothing else changes.
+        long = "\n\n".join(f"第{i}段" + "长" * 95 for i in range(250))
+        assert len(long) > 25000
+        await page.evaluate("window.advance(5000)")
+        store.progress(live, answer=long, trace=[])
+        await expect(body).to_contain_text("第249段")
+        tail = long + "\n\n尾段一"
+        store.progress(live, answer=tail, trace=[])
+        await requests(page, live, 2)
+        await expect(body).not_to_contain_text("尾段一")
+        await page.evaluate(f"window.advance({len(tail) / 25})")
+        await expect(body).to_contain_text("尾段一")
+        # Held-back text also shows after leaving and coming back, and when the turn ends.
+        store.progress(live, answer=tail + "\n\n尾段二", trace=[])
+        await requests(page, live, 2)
+        await expect(body).not_to_contain_text("尾段二")
+        await page.locator("#agents .agent", has_text="Other").click()
+        await expect(page.locator("#chatbar .who b")).to_have_text("Other")
+        await page.locator("#agents .agent", has_text="Runner").click()
+        await expect(body).to_contain_text("尾段二")
+        store.progress(live, answer=tail + "\n\n尾段二\n\n尾段三", trace=[])
+        await requests(page, live, 2)
+        await expect(body).not_to_contain_text("尾段三")
+        store.finish(live, "completed")
+        await expect(page.locator(".turn.live")).to_have_count(0)
+        await expect(body).to_contain_text("尾段三")
     finally:
         store.close()

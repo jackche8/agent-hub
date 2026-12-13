@@ -4,6 +4,9 @@
 
 export const RETRY = [500, 1000, 2000, 4000, 5000]
 export const TITLE_RETRY = [1000, 2000, 4000]
+// Waits before a new stream while the stream and its snapshots come from different server
+// instances (app.js restart()).
+export const RESTART = [1000, 2000, 4000, 8000, 16000, 30000]
 const LIMIT = 256
 const TYPES = [
   'connected',

@@ -2965,9 +2965,14 @@ async def test_reconnect_catches_up(page, paths, console, relay):
     await relay.start()
     store = Sessions(paths)
     try:
+        listed = []
+        page.on("request", lambda r: r.url.endswith("/api/agent/list") and listed.append(r))
         await page.goto(console)
         await expect(page.locator("#chatbar")).to_contain_text("Steady")
         await expect(page.locator("main")).to_have_attribute("aria-busy", "false")
+        # A first visit picks the newest agent and opens its stream; the lists loaded for the
+        # first stream still hold, since nothing happened in between.
+        assert len(listed) == 2 and len(relay.urls) == 2
         branch = node(page, "B")
         await branch.locator(".project-row").click()
         await expect(branch.locator(".agent .name")).to_have_text(["B1"])
@@ -2991,6 +2996,76 @@ async def test_reconnect_catches_up(page, paths, console, relay):
         assert len(relay.urls) == streams + 1
     finally:
         store.close()
+
+
+async def test_restart_backs_off(page, paths, console, relay):
+    """Snapshots from another server instance than the stream: the page opens a new stream,
+    waiting longer each time while they differ (1 s, then 2 s). Once they match it loads as
+    usual, and the next mismatch waits 1 s again."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Steady"))["agent_id"]
+    await relay.start(script=True)
+    store = Sessions(paths)
+    try:
+        await page.goto(console)
+        await expect(page.locator("#chatbar")).to_contain_text("Steady")
+        await expect(page.locator("main")).to_have_attribute("aria-busy", "false")
+        opened = []
+
+        async def stream(cause=None):
+            async with page.expect_request("**/api/events*", timeout=15000):
+                if cause:
+                    await cause()
+            opened.append(time.monotonic())
+
+        relay.boots = ["旧实例"] * 20
+        streams = []
+        page.on("request", lambda r: "/api/events" in r.url and streams.append(r))
+        await stream(relay.cut)
+        await stream()
+        # The third stream's snapshots differ too: a restart is due in 4 s.
+        async with page.expect_request("**/api/agent/messages") as asked:
+            await stream()
+        await (await (await asked.value).response()).finished()
+        await painted(page)
+        gaps = [opened[1] - opened[0], opened[2] - opened[1]]
+        assert gaps[0] >= 0.9 and gaps[1] >= 1.9 and len(streams) == 3, (gaps, len(streams))
+        # The stream connects again, to the snapshots' instance: it replaces the restart.
+        relay.boots.clear()
+        finished(store, aid, "一致之后", "照常同步")
+        await relay.event("connected", boot_id=relay.boot, seq=relay.seq)
+        await expect(page.locator(".turn .a.md").last).to_have_text("照常同步")
+        relay.boots = ["旧实例"] * 5
+        opened.clear()
+        await stream(relay.cut)
+        await stream()
+        assert 0.9 <= opened[1] - opened[0] < 1.9, opened
+    finally:
+        store.close()
+
+
+async def test_first_visit_lists(page, paths, console, relay):
+    """A first visit loads the lists for the summary stream, then opens the newest agent's
+    stream. An agent added in between, which that stream never hears of, still shows: the
+    lists load again for the new stream."""
+    api = await api_for(page, console)
+    await api("agent/create", name="Steady")
+    await relay.start(script=True)
+    once = {"hold": True}
+
+    async def lists(route):
+        # The summary stream is open; the next one waits.
+        if once.pop("hold", False):
+            relay.open.clear()
+        await route.continue_()
+
+    await page.route("**/api/agent/list", lists)
+    async with page.expect_request(lambda r: "/api/events?" in r.url and "agent_id=" in r.url):
+        await page.goto(console)
+    await api("agent/create", name="Later")
+    relay.reopen()
+    await expect(page.locator("#chatbar")).to_contain_text("Steady")
+    await expect(page.locator("#tree .agent").filter(has_text="Later")).to_have_count(1)
 
 
 async def test_unsynced_conversation_retries(page, paths, console, relay):

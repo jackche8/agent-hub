@@ -123,7 +123,7 @@ AGY 1.5.30 可能绕过私有配置中的 disabled 同名占位，直接启动�
 }
 ```
 
-可先用 `hub.preset_list` 找到 `preset_id` 放入 params。`agent.get` 返回当前生效权限、`conflict` 及当前活跃会话的最后一个回合 `last_turn`（不含 `prompt` 与 `trace`）。用 `agent.wait` 传回 agent_id、turn_id 查结果，之后用 `agent.send` 传 agent_id 和 prompt 续聊。使用 `session.rollback` 传 agent_id 与指定用户消息的 turn_id，返回原文 draft。运行中请先停止。回退只改会话上下文，已完成的文件改动不会复原。
+可先用 `hub.preset_list` 找到 `preset_id` 放入 params。`agent.list` 与 `agent.get` 会带出该 Agent 全部会话最新结束时间 `last_finished_at` 与当前运行回合开始时间 `active_started_at`（UTC ISO 或 null）；`agent.get` 另返回当前生效权限、`conflict` 及当前活跃会话的最后一个回合 `last_turn`（不含 `prompt` 与 `trace`）。运行中回合的回答文字与工具调用会持续写入，可通过 `agent.messages` 传 `turn_id` 读取当前进展（Codex 出现新候选消息取代前文时，前文会按发生顺序以 `kind="message"` 记入 `trace`）；`agent.wait` 仍在回合结束后返回最终结果，之后用 `agent.send` 传 agent_id 和 prompt 续聊。使用 `session.rollback` 传 agent_id 与指定用户消息的 turn_id，返回原文 draft。运行中请先停止。回退只改会话上下文，已完成的文件改动不会复原。
 
 AGY 每次续聊先从前一个原生会话分叉，回退时验证旧会话可恢复。Codex 使用 thread/fork 的 beforeTurnId。首轮回退重设为空白会话。后端不支持时显示错误，保留原历史。网页打开时查询额度，每 30 分钟和按下刷新时重新查询。失败时该后端只显示错误。展开额度可查看各周期用量。
 

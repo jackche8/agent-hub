@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,66 +13,230 @@ from ..tool_policy import Plan
 from .base import Backend, Result, describe
 from .rpc import Rpc
 
+_TOOL_KINDS = frozenset(
+    {
+        "commandExecution",
+        "fileChange",
+        "mcpToolCall",
+        "webSearch",
+        "collabAgentToolCall",
+        "dynamicToolCall",
+    }
+)
+
+
+def _tool_entry(item: Object, *, started: bool, previous: Object | None = None) -> Object:
+    kind = item["type"]
+    result = item.get("error") or item.get("result") or item.get("aggregatedOutput")
+    failed = isinstance(result, dict) and result.get("isError")
+    status = "running" if started else ("error" if failed else item.get("status") or "completed")
+    arguments = describe(item.get("arguments") or item.get("query") or item.get("command"))
+    if not arguments and previous:
+        arguments = previous.get("arguments", "")
+    return {
+        "kind": kind,
+        "tool": item.get("tool") or (previous.get("tool") if previous else None) or kind,
+        "server": item.get("server", previous.get("server", "") if previous else ""),
+        "status": status,
+        "arguments": arguments,
+        "output": describe(result),
+    }
+
+
+@dataclass
+class _Message:
+    key: str
+    phase: str | None
+    text: str
+    seq: int
+    completed: bool = False
+
 
 @dataclass
 class Turn:
     thread_id: str
     turn_id: str | None = None
-    final: str | None = None
-    last_message: str = ""
-    deltas: dict[str, list[str]] = field(default_factory=dict)
     usage: Object | None = None
     trace: list[Object] = field(default_factory=list)
     error: str = ""
+    _seq: int = 0
+    _trace_seqs: list[int] = field(default_factory=list)
+    _trace_index: dict[str, int] = field(default_factory=dict)
+    _trace_cache: list[Object] = field(default_factory=list)
+    _trace_dirty: bool = False
+    _phases: dict[str, str | None] = field(default_factory=dict)
+    _msg_seqs: dict[str, int] = field(default_factory=dict)
+    _messages: dict[str, _Message] = field(default_factory=dict)
+    _completed_ids: set[str] = field(default_factory=set)
+    _archived: set[str] = field(default_factory=set)
+    _candidate: _Message | None = None
 
-    def item(self, item: Object) -> None:
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def _msg_seq(self, key: str) -> int:
+        if key not in self._msg_seqs:
+            self._msg_seqs[key] = self._next_seq()
+        return self._msg_seqs[key]
+
+    def _trace_snapshot(self) -> list[Object]:
+        if self._trace_dirty:
+            self._trace_cache = [dict(entry) for entry in self.trace]
+            self._trace_dirty = False
+        return self._trace_cache
+
+    def _archive(self, msg: _Message) -> bool:
+        if msg.phase == "commentary" or not msg.text or msg.key in self._archived:
+            return False
+        self._archived.add(msg.key)
+        if len(self.trace) >= 128:
+            return False
+        entry: Object = {
+            "kind": "message",
+            "tool": "message",
+            "server": "",
+            "status": "completed",
+            "arguments": "",
+            "output": describe(msg.text),
+        }
+        pos = len(self.trace)
+        while pos > 0 and self._trace_seqs[pos - 1] > msg.seq:
+            pos -= 1
+        self.trace.insert(pos, entry)
+        self._trace_seqs.insert(pos, msg.seq)
+        for tid, idx in self._trace_index.items():
+            if idx >= pos:
+                self._trace_index[tid] = idx + 1
+        self._trace_dirty = True
+        return True
+
+    def _select(self, msg: _Message, *, allow_empty: bool = False) -> bool:
+        if self._candidate is None:
+            if not msg.text and not allow_empty:
+                return False
+            self._candidate = msg
+            return True
+        if self._candidate.key == msg.key:
+            return True
+        if self._candidate.phase == "final_answer" and msg.phase != "final_answer":
+            return False
+        if not msg.text and not allow_empty:
+            return False
+        self._archive(self._candidate)
+        self._candidate = msg
+        return True
+
+    def _recompute_candidate(self) -> None:
+        final_msg = None
+        fallback = None
+        for msg in self._messages.values():
+            if msg.phase == "commentary":
+                continue
+            if msg.phase == "final_answer" and (msg.completed or msg.text):
+                final_msg = msg
+            elif msg.completed or msg.text:
+                fallback = msg
+        self._candidate = final_msg or fallback
+
+    def started(self, item: Object) -> bool:
         kind = item.get("type")
+        item_id = item.get("id")
         if kind == "agentMessage":
-            item_id = item.get("id")
             if item_id:
-                self.deltas.pop(item_id, None)
-            if item.get("phase") == "commentary" or not isinstance(item.get("text"), str):
-                return
-            self.last_message = item["text"]
-            if item.get("phase") == "final_answer":
-                self.final = self.last_message
-        elif (
-            kind
-            in {
-                "commandExecution",
-                "fileChange",
-                "mcpToolCall",
-                "webSearch",
-                "collabAgentToolCall",
-                "dynamicToolCall",
-            }
-            and len(self.trace) < 128
-        ):
-            result = item.get("error") or item.get("result") or item.get("aggregatedOutput")
-            failed = isinstance(result, dict) and result.get("isError")
-            self.trace.append(
-                {
-                    "kind": kind,
-                    "tool": item.get("tool") or kind,
-                    "server": item.get("server", ""),
-                    "status": "error" if failed else item.get("status") or "completed",
-                    "arguments": describe(
-                        item.get("arguments") or item.get("query") or item.get("command")
-                    ),
-                    "output": describe(result),
-                }
-            )
+                self._phases[item_id] = item.get("phase")
+                self._msg_seq(item_id)
+            return False
+        if kind in _TOOL_KINDS:
+            if item_id and item_id in self._trace_index:
+                idx = self._trace_index[item_id]
+                self.trace[idx] = _tool_entry(item, started=True, previous=self.trace[idx])
+                self._trace_dirty = True
+                return True
+            if len(self.trace) < 128:
+                entry = _tool_entry(item, started=True)
+                if item_id:
+                    self._trace_index[item_id] = len(self.trace)
+                self.trace.append(entry)
+                self._trace_seqs.append(self._next_seq())
+                self._trace_dirty = True
+                return True
+        return False
+
+    def delta(self, item_id: str, text: str) -> bool:
+        if not text:
+            return False
+        phase = self._phases.get(item_id)
+        if phase == "commentary":
+            return False
+        msg = self._messages.get(item_id)
+        if msg is None:
+            msg = _Message(item_id, phase, text, self._msg_seq(item_id))
+            self._messages[item_id] = msg
+        else:
+            msg.text += text
+        return self._select(msg)
+
+    def item(self, item: Object) -> bool:
+        kind = item.get("type")
+        item_id = item.get("id")
+        if kind == "agentMessage":
+            phase = item.get("phase")
+            if item_id:
+                if phase is not None:
+                    self._phases[item_id] = phase
+                else:
+                    phase = self._phases.get(item_id)
+                self._completed_ids.add(item_id)
+            if phase == "commentary":
+                if item_id and item_id in self._messages:
+                    self._messages[item_id].phase = "commentary"
+                    if self._candidate is not None and self._candidate.key == item_id:
+                        self._recompute_candidate()
+                        return True
+                return False
+            text = item.get("text")
+            if not isinstance(text, str):
+                return False
+            key = item_id or f"__anon_{self._next_seq()}"
+            prev_ans = self.answer()
+            prev_trace_len = len(self.trace)
+            msg = self._messages.get(key)
+            if msg is None:
+                msg = _Message(key, phase, text, self._msg_seq(key), completed=True)
+                self._messages[key] = msg
+            else:
+                msg.phase = phase
+                msg.text = text
+                msg.completed = True
+            self._select(msg, allow_empty=(phase == "final_answer"))
+            return self.answer() != prev_ans or len(self.trace) != prev_trace_len
+        if kind in _TOOL_KINDS:
+            if item_id and item_id in self._trace_index:
+                idx = self._trace_index[item_id]
+                self.trace[idx] = _tool_entry(item, started=False, previous=self.trace[idx])
+                self._trace_dirty = True
+                return True
+            if len(self.trace) < 128:
+                entry = _tool_entry(item, started=False)
+                if item_id:
+                    self._trace_index[item_id] = len(self.trace)
+                self.trace.append(entry)
+                self._trace_seqs.append(self._next_seq())
+                self._trace_dirty = True
+                return True
+        return False
 
     def answer(self) -> str:
-        if self.final is not None:
-            return self.final
-        if self.last_message:
-            return self.last_message
-        return "".join(next(reversed(self.deltas.values()), []))
+        return self._candidate.text if self._candidate is not None else ""
 
-    async def consume(self, cli: Rpc) -> str:
+    async def consume(
+        self, cli: Rpc, progress: Callable[[str, list[Object]], None] | None = None
+    ) -> str:
         while True:
             event = await cli.event()
+            if not isinstance(event, dict):
+                continue
             method, params = event["method"], event["params"]
             if params.get("threadId") != self.thread_id:
                 continue
@@ -81,18 +246,28 @@ class Turn:
                 self.turn_id = current  # thread/compact/start returns an empty acknowledgement.
             if not self.turn_id or self.turn_id != current:
                 continue
-            if method == "item/agentMessage/delta":
-                self.deltas.setdefault(params["itemId"], []).append(params["delta"])
+            changed = False
+            if method == "item/started":
+                changed = self.started(params["item"])
+            elif method == "item/agentMessage/delta":
+                changed = self.delta(params["itemId"], params["delta"])
             elif method == "item/completed":
-                self.item(params["item"])
+                changed = self.item(params["item"])
             elif method == "thread/tokenUsage/updated":
                 self.usage = params["tokenUsage"].get("last")
             elif method == "error" and not params.get("willRetry"):
                 self.error = str((params.get("error") or {}).get("message") or "")
             elif method == "turn/completed":
-                if self.final is None:
+                if not (
+                    self._candidate is not None
+                    and self._candidate.phase == "final_answer"
+                    and self._candidate.completed
+                ):
                     for item in turn.get("items", []):
                         if item.get("type") == "agentMessage":
+                            iid = item.get("id")
+                            if iid and iid in self._completed_ids:
+                                continue
                             self.item(item)
                 status = turn.get("status")
                 if status == "interrupted":
@@ -103,6 +278,8 @@ class Turn:
                     (turn.get("error") or {}).get("message") or self.error or "Codex turn failed."
                 )
                 raise HubError("TURN_FAILED", str(reason)[:1500])
+            if changed and progress is not None:
+                progress(self.answer(), self._trace_snapshot())
 
     async def interrupt(self, cli: Rpc) -> None:
         if self.turn_id:
@@ -196,7 +373,7 @@ class Codex(Backend):
         async with self.connect() as cli:
             return await self.thread(cli, plan, previous, before=turn_id)
 
-    async def run(self, plan, previous, prompt, bind, compact=False):
+    async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
         async with self.connect() as cli:
             tid = await self.thread(cli, plan, previous)
             turn = Turn(tid)
@@ -210,7 +387,7 @@ class Codex(Backend):
                 turn.turn_id = response["turn"]["id"]
             bind(tid, turn.turn_id)
             try:
-                status = await turn.consume(cli)
+                status = await turn.consume(cli, progress)
             except asyncio.CancelledError:
                 await turn.interrupt(cli)
                 raise

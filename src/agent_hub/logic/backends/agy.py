@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from contextlib import suppress
+from dataclasses import dataclass, field
 
 from ..common import HubError, Object
 from ..mcp_catalog import check_workspace, read_catalog
@@ -50,37 +51,72 @@ def text_chunk(update):
     return update.get("text", "")
 
 
-def project_events(updates: list[Object], stop: str) -> Result:
-    chunks, tools, usage = [], {}, None
-    for u in updates:
+@dataclass
+class _Projection:
+    text: str = ""
+    tools: dict[str | None, Object] = field(default_factory=dict)
+    usage: Object | None = None
+    _trace_cache: list[Object] = field(default_factory=list)
+    _trace_dirty: bool = False
+
+    def apply(self, u: Object) -> bool:
         kind = u.get("sessionUpdate") or u.get("type")
         if kind == "agent_message_chunk":
-            chunks.append(text_chunk(u))
-        elif kind == "usage_update":
-            usage = {
+            chunk = text_chunk(u)
+            if chunk:
+                self.text += chunk
+                return True
+            return False
+        if kind == "usage_update":
+            self.usage = {
                 key: u[key] for key in ("inputTokens", "outputTokens", "used", "size") if key in u
             }
-        elif kind in ("tool_call", "tool_call_update"):
-            item = tools.setdefault(
-                u.get("toolCallId"),
-                {"tool": "tool", "status": "running", "arguments": "", "output": ""},
-            )
+            return False
+        if kind in ("tool_call", "tool_call_update"):
+            tid = u.get("toolCallId")
+            item = self.tools.get(tid)
+            if item is None:
+                if len(self.tools) >= 128:
+                    return False
+                item = {"tool": "tool", "status": "running", "arguments": "", "output": ""}
+                self.tools[tid] = item
             if title := u.get("title") or u.get("toolName"):
                 item["tool"] = describe(title)
-            if u.get("status"):
-                item["status"] = u["status"]
+            if status := u.get("status"):
+                item["status"] = "running" if status in ("pending", "in_progress") else status
             if u.get("rawInput") is not None:
                 item["arguments"] = describe(u["rawInput"])
             if u.get("rawOutput") is not None or u.get("content"):
                 item["output"] = describe(u.get("rawOutput") or text_chunk(u))
-    if stop not in ("end_turn", "cancelled"):
-        raise HubError("TURN_FAILED", f"AGY 回合停止，收到 {stop}，预期 end_turn")
-    return Result(
-        "completed" if stop == "end_turn" else "cancelled",
-        "".join(chunks),
-        list(tools.values()),
-        usage,
-    )
+            self._trace_dirty = True
+            return True
+        return False
+
+    def answer(self) -> str:
+        return self.text
+
+    def trace(self) -> list[Object]:
+        if self._trace_dirty:
+            self._trace_cache = [dict(item) for item in self.tools.values()]
+            self._trace_dirty = False
+        return self._trace_cache
+
+    def result(self, stop: str) -> Result:
+        if stop not in ("end_turn", "cancelled"):
+            raise HubError("TURN_FAILED", f"AGY 回合停止，收到 {stop}，预期 end_turn")
+        return Result(
+            "completed" if stop == "end_turn" else "cancelled",
+            self.answer(),
+            self.trace(),
+            self.usage,
+        )
+
+
+def project_events(updates: list[Object], stop: str) -> Result:
+    projection = _Projection()
+    for u in updates:
+        projection.apply(u)
+    return projection.result(stop)
 
 
 def render_agent(name: str, plan: Plan):
@@ -235,26 +271,56 @@ class Agy(Backend):
         async with self.connect(plan) as cli:
             return await self.session(cli, plan, previous, fork=False)
 
-    async def run(self, plan, previous, prompt, bind, compact=False):
+    async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
         async with self.connect(plan) as cli:
             sid = await self.session(cli, plan, previous)
             bind(sid, None)
             if not compact:
+                boundary = object()
+                projection = _Projection()
+
+                def ingest(params: Object) -> None:
+                    if params.get("sessionId") == sid and "update" in params:
+                        if projection.apply(params["update"]) and progress is not None:
+                            progress(projection.answer(), projection.trace())
+
+                async def pump() -> None:
+                    while True:
+                        event = await cli.event()
+                        if event is boundary:
+                            return
+                        if isinstance(event, dict) and event.get("method") == "session/update":
+                            ingest(event.get("params") or {})
+
+                consumer = asyncio.create_task(pump())
                 try:
                     reply = await cli.request(
                         "session/prompt",
                         {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
                         timeout=1800,
+                        marker=boundary,
                     )
+                    await consumer
                 except asyncio.CancelledError:
                     with suppress(HubError):
                         await cli.notify("session/cancel", {"sessionId": sid})
+                    consumer.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await consumer
+                    for params in cli.drain_updates():
+                        ingest(params)
                     raise
-                events = [
-                    p["update"]
-                    for p in cli.drain_updates()
-                    if p.get("sessionId") == sid and "update" in p
-                ]
-                return project_events(events, reply.get("stopReason", "end_turn"))
+                except BaseException:
+                    if not consumer.done():
+                        consumer.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await consumer
+                    elif not consumer.cancelled():
+                        consumer.exception()
+                    with suppress(HubError):
+                        for params in cli.drain_updates():
+                            ingest(params)
+                    raise
+                return projection.result(reply.get("stopReason", "end_turn"))
         await self.command("conversations", "compact", "--yes", sid)
         return Result("completed", "已运行 AGY 原生会话压缩", [], None)

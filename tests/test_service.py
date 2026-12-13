@@ -198,3 +198,154 @@ async def test_operator_settings_survives_corrupt_catalog(paths):
             assert res2.status_code == 200
             assert res2.json()["catalog_error"]["code"] == "CATALOG"
             assert res2.json()["servers"] == []
+
+
+async def test_live_stream_cross_process_and_security_headers(paths, tmp_path, monkeypatch):
+    import asyncio
+    import stat
+    import sys
+    from contextlib import closing
+    from unittest.mock import AsyncMock
+
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    # Real cross-process worker launched by jobs.start() talks to a fake codex executable on PATH.
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    release_file = tmp_path / "release-codex"
+    codex_exe = fake_bin / "codex"
+    codex_exe.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import json, sys, time",
+                "from pathlib import Path",
+                f"release = Path({str(release_file)!r})",
+                f"cwd = {str(paths.project)!r}",
+                "def emit(obj): sys.stdout.write(json.dumps(obj) + '\\n'); sys.stdout.flush()",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    m = msg.get('method')",
+                "    if m == 'initialize':",
+                "        emit({'id': msg['id'], 'result': {}})",
+                "    elif m == 'thread/start':",
+                "        emit({'id': msg['id'], 'result': {'thread': {'id': 'thr-xp'}, 'sandbox': {'type': 'workspaceWrite'}, 'cwd': cwd}})",
+                "    elif m == 'turn/start':",
+                "        emit({'id': msg['id'], 'result': {'turn': {'id': 'turn-xp'}}})",
+                "        emit({'method': 'item/started', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'item': {'type': 'mcpToolCall', 'id': 't1', 'server': 'myai_tools', 'tool': 'fs_read', 'status': 'inProgress', 'arguments': {'path': 'README.md'}}}})",
+                "        emit({'method': 'item/started', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'item': {'type': 'agentMessage', 'id': 'p1', 'text': '', 'phase': 'partial_answer'}}})",
+                "        emit({'method': 'item/agentMessage/delta', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'itemId': 'p1', 'delta': '跨进程流式'}})",
+                "        while not release.exists():",
+                "            time.sleep(0.02)",
+                "        emit({'method': 'item/completed', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'item': {'type': 'agentMessage', 'id': 'p1', 'text': '跨进程流式', 'phase': 'partial_answer'}}})",
+                "        emit({'method': 'item/completed', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'item': {'type': 'mcpToolCall', 'id': 't1', 'server': 'myai_tools', 'tool': 'fs_read', 'status': 'completed', 'arguments': {'path': 'README.md'}, 'result': {'ok': True}}}})",
+                "        emit({'method': 'item/started', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'item': {'type': 'agentMessage', 'id': 'f1', 'text': '', 'phase': 'final_answer'}}})",
+                "        emit({'method': 'item/agentMessage/delta', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'itemId': 'f1', 'delta': '最终结论'}})",
+                "        emit({'method': 'item/completed', 'params': {'threadId': 'thr-xp', 'turnId': 'turn-xp', 'item': {'type': 'agentMessage', 'id': 'f1', 'text': '最终结论', 'phase': 'final_answer'}}})",
+                "        emit({'method': 'turn/completed', 'params': {'threadId': 'thr-xp', 'turn': {'id': 'turn-xp', 'status': 'completed'}}})",
+                "        break",
+            ]
+        )
+    )
+    codex_exe.chmod(codex_exe.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+
+    with closing(Sessions(paths)) as store:
+        store.register(paths)
+        service = Service(store, AsyncMock(return_value=True))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=http_app(service)), base_url="http://localhost"
+        ) as http:
+            create_resp = await http.post(
+                "/api/agent/create", json={"backend": "codex", "params": {"name": "CrossProc"}}
+            )
+            assert create_resp.status_code == 200
+            # Decision #19: CSP allows self + https images only (no http:/data:), and sets Referrer-Policy.
+            csp = create_resp.headers["content-security-policy"]
+            assert "default-src 'self'" in csp
+            assert "img-src 'self' https:" in csp
+            assert "http:" not in csp and "data:" not in csp
+            assert create_resp.headers["referrer-policy"] == "no-referrer"
+
+            created = create_resp.json()
+            aid = created["agent_id"]
+            assert created["last_finished_at"] is None and created["active_started_at"] is None
+
+            sent = (
+                await http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "prompt": "go", "wait": False},
+                    },
+                )
+            ).json()
+            tid = sent["turn_id"]
+            assert sent["status"] == "running"
+
+            # Poll service HTTP until the separate OS worker writes live progress into SQLite.
+            msg = None
+            async with asyncio.timeout(10):
+                while True:
+                    cur = (
+                        await http.post(
+                            "/api/agent/messages",
+                            json={"backend": "codex", "params": {"agent_id": aid, "turn_id": tid}},
+                        )
+                    ).json()["items"][0]
+                    if cur["answer"] == "跨进程流式" and cur["trace"]:
+                        msg = cur
+                        break
+                    await asyncio.sleep(0.02)
+
+            assert msg["status"] == "running"
+            assert msg["trace"][0]["tool"] == "fs_read" and msg["trace"][0]["status"] == "running"
+            listed = (await http.post("/api/agent/list", json={"backend": "codex"})).json()[
+                "agents"
+            ][0]
+            got = (
+                await http.post(
+                    "/api/agent/get", json={"backend": "codex", "params": {"agent_id": aid}}
+                )
+            ).json()
+            assert listed["status"] == "running" and got["status"] == "running"
+            assert listed["active_started_at"] == msg["created_at"] == got["active_started_at"]
+            assert listed["last_finished_at"] is None and got["last_finished_at"] is None
+
+            # MCP agent.wait contract unchanged: still returns running status before completion.
+            waiting = await service.agent_wait("codex", aid, tid, timeout_sec=0.05)
+            assert waiting == {
+                "agent_id": aid,
+                "turn_id": tid,
+                "status": "running",
+                "source": "console",
+            }
+
+            # Release child codex process to replace partial_answer with final_answer and finish.
+            release_file.write_text("go")
+            final = await service.agent_wait("codex", aid, tid, timeout_sec=10)
+            assert final["status"] == "completed" and final["answer"] == "最终结论"
+            assert [(t["kind"], t["status"]) for t in final["trace"]] == [
+                ("mcpToolCall", "completed"),
+                ("message", "completed"),
+            ]
+            assert final["trace"][1]["output"] == "跨进程流式"
+
+            listed_done = (await http.post("/api/agent/list", json={"backend": "codex"})).json()[
+                "agents"
+            ][0]
+            got_done = (
+                await http.post(
+                    "/api/agent/get", json={"backend": "codex", "params": {"agent_id": aid}}
+                )
+            ).json()
+            assert (
+                listed_done["active_started_at"] is None and got_done["active_started_at"] is None
+            )
+            assert (
+                listed_done["last_finished_at"]
+                == final["finished_at"]
+                == got_done["last_finished_at"]
+            )

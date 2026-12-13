@@ -19,7 +19,8 @@ class Rpc:
         self.argv, self.cwd, self.env, self.acp = argv, cwd, env, acp
         self._seq = 0
         self._pending: dict[int, asyncio.Future[Object]] = {}
-        self._events: asyncio.Queue[Object | HubError] = asyncio.Queue()
+        self._markers: dict[int, object] = {}
+        self._events: asyncio.Queue[object] = asyncio.Queue()
         self._fatal: HubError | None = None
 
     async def __aenter__(self) -> Self:
@@ -82,13 +83,22 @@ class Rpc:
         except OSError as exc:
             raise HubError("CLI_EXITED", "The CLI input stream closed.") from exc
 
-    async def request(self, method: str, params: Object, timeout: float = 30) -> Object:
+    async def request(
+        self,
+        method: str,
+        params: Object,
+        timeout: float = 30,
+        *,
+        marker: object | None = None,
+    ) -> Object:
         if self._fatal:
             raise self._fatal
         self._seq += 1
         key = self._seq
         fut: asyncio.Future[Object] = asyncio.get_running_loop().create_future()
         self._pending[key] = fut
+        if marker is not None:
+            self._markers[key] = marker
         try:
             async with asyncio.timeout(timeout):
                 await self._send({"id": key, "method": method, "params": params})
@@ -97,6 +107,7 @@ class Rpc:
             raise HubError("RPC_TIMEOUT", f"CLI did not respond to {method} in time.") from exc
         finally:
             self._pending.pop(key, None)
+            self._markers.pop(key, None)
 
     async def notify(self, method: str, params: Object):
         await self._send({"method": method, "params": params})
@@ -106,9 +117,10 @@ class Rpc:
             event = self._events.get_nowait()
             if isinstance(event, HubError):
                 raise event
-            yield event["params"]
+            if isinstance(event, dict) and "params" in event:
+                yield event["params"]
 
-    async def event(self) -> Object:
+    async def event(self) -> object:
         event = await self._events.get()
         if isinstance(event, HubError):
             raise event
@@ -130,6 +142,7 @@ class Rpc:
                         "session/update",
                         "turn/started",
                         "turn/completed",
+                        "item/started",
                         "item/agentMessage/delta",
                         "item/completed",
                         "thread/tokenUsage/updated",
@@ -137,13 +150,17 @@ class Rpc:
                     }:
                         self._events.put_nowait(msg)
                     continue
-                waiter = self._pending.get(msg.get("id", -1))
+                msg_id = msg.get("id", -1)
+                waiter = self._pending.get(msg_id)
                 if waiter is None or waiter.done():
                     continue
                 if err := msg.get("error"):
+                    self._markers.pop(msg_id, None)
                     detail = err.get("message") if isinstance(err, dict) else str(err)
                     waiter.set_exception(HubError("CLI_RPC_ERROR", str(detail)[:1500]))
                 else:
+                    if (marker := self._markers.pop(msg_id, None)) is not None:
+                        self._events.put_nowait(marker)
                     result = msg.get("result")
                     waiter.set_result(result if isinstance(result, dict) else {})
         except (ValueError, OSError, HubError, TypeError):

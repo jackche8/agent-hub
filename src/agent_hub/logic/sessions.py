@@ -68,6 +68,24 @@ def _exists(pid: int) -> bool:
     return True
 
 
+def _agent(row: sqlite3.Row, *, idle: bool = False) -> Record:
+    result = dict(row)
+    result.update(json.loads(result.pop("config")))
+    busy = result.pop("rewind_pid")
+    if idle and (row["active_turn_id"] or busy):
+        raise HubError("AGENT_BUSY", "Wait for the active turn or cancel it first.")
+    result["status"] = (
+        "closed"
+        if result.pop("closed")
+        else "rewinding"
+        if busy
+        else "running"
+        if row["active_turn_id"]
+        else "idle"
+    )
+    return result
+
+
 def _turn(row: sqlite3.Row, include_trace: bool = True) -> Record:
     result = dict(row)
     result.pop("pid")
@@ -147,7 +165,11 @@ class Sessions(Store):
 
     def agent(self, agent_id: str, *, idle: bool = False) -> Record:
         row = self.db.execute(
-            """SELECT a.*, s.source AS source, t.turn_id AS active_turn_id FROM agents a
+            """SELECT a.*, s.source AS source, t.turn_id AS active_turn_id,
+                      t.created_at AS active_started_at,
+                      (SELECT MAX(finished_at) FROM turns
+                       WHERE agent_id=a.agent_id AND status!='running') AS last_finished_at
+               FROM agents a
                LEFT JOIN agent_sources s ON a.agent_id=s.agent_id
                LEFT JOIN turns t ON a.agent_id=t.agent_id AND t.status='running'
                WHERE a.agent_id=?""",
@@ -155,29 +177,26 @@ class Sessions(Store):
         ).fetchone()
         if row is None:
             raise HubError("AGENT_NOT_FOUND", "No such agent in this project.")
-        result = dict(row)
-        result.update(json.loads(result.pop("config")))
-        busy = result.pop("rewind_pid")
-        if idle and (row["active_turn_id"] or busy):
-            raise HubError("AGENT_BUSY", "Wait for the active turn or cancel it first.")
-        result["status"] = (
-            "closed"
-            if result.pop("closed")
-            else "rewinding"
-            if busy
-            else "running"
-            if row["active_turn_id"]
-            else "idle"
-        )
-        return result
+        return _agent(row, idle=idle)
 
     def agents(self, include_closed: bool) -> list[Record]:
-        result = []
-        for row in self.db.execute(
-            "SELECT agent_id FROM agents WHERE closed=0 OR ? ORDER BY created_at DESC",
+        rows = self.db.execute(
+            """SELECT a.*, s.source AS source, t.turn_id AS active_turn_id,
+                      t.created_at AS active_started_at, f.last_finished_at AS last_finished_at
+               FROM agents a
+               LEFT JOIN agent_sources s ON a.agent_id=s.agent_id
+               LEFT JOIN turns t ON a.agent_id=t.agent_id AND t.status='running'
+               LEFT JOIN (
+                   SELECT agent_id, MAX(finished_at) AS last_finished_at
+                   FROM turns WHERE status!='running' GROUP BY agent_id
+               ) f ON a.agent_id=f.agent_id
+               WHERE a.closed=0 OR ?
+               ORDER BY a.created_at DESC""",
             (include_closed,),
-        ):
-            agent = self.agent(row["agent_id"])
+        ).fetchall()
+        result = []
+        for row in rows:
+            agent = _agent(row)
             agent.pop("system_prompt", None)
             result.append(agent)
         return result
@@ -369,12 +388,19 @@ class Sessions(Store):
         # A completed turn may still be shutting down the CLI. Do not cancel cleanup.
         return row is not None and bool(row[0])
 
+    def progress(self, turn_id: str, *, answer: str, trace: list[Record]) -> None:
+        self.db.execute(
+            """UPDATE turns SET answer=?, trace=?
+               WHERE turn_id=? AND status='running'""",
+            (answer, json.dumps(trace), turn_id),
+        )
+
     def finish(
         self,
         turn_id: str,
         status: str,
         *,
-        answer: str = "",
+        answer: str | None = None,
         usage: Record | None = None,
         trace: list[Record] | None = None,
         error: Record | None = None,
@@ -382,14 +408,15 @@ class Sessions(Store):
         workspace_note: str | None = None,
     ) -> None:
         self.db.execute(
-            """UPDATE turns SET status=?, answer=?, usage=?, trace=?, error=?,
+            """UPDATE turns SET status=?, answer=COALESCE(?, answer), usage=?,
+               trace=COALESCE(?, trace, '[]'), error=?,
                workspace_changed=?, workspace_note=?, finished_at=?
                WHERE turn_id=? AND status='running'""",
             (
                 status,
                 answer,
                 json.dumps(usage),
-                json.dumps(trace or []),
+                json.dumps(trace) if trace is not None else None,
                 json.dumps(error),
                 json.dumps(workspace_changed) if workspace_changed is not None else None,
                 workspace_note,

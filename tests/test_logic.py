@@ -508,7 +508,7 @@ async def test_deny_write_workspace_detection(paths, tmp_path, monkeypatch):
     action = {"fn": lambda: Result("completed", "ok", [], None), "n": 0}
 
     class FakeDriver:
-        async def run(self, plan, previous, prompt, bind, compact=False):
+        async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
             action["n"] += 1
             bind(f"thread-{action['n']}", f"native-{action['n']}")
             res = action["fn"]()
@@ -943,7 +943,7 @@ async def test_workspace_errors_non_utf8_and_isolation(paths, tmp_path, monkeypa
     action = {"fn": lambda: Result("completed", "kept", [], None), "n": 0}
 
     class FakeDriver:
-        async def run(self, plan, previous, prompt, bind, compact=False):
+        async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
             action["n"] += 1
             bind(f"thr-b3-{action['n']}", f"nat-{action['n']}")
             return action["fn"]()
@@ -1413,7 +1413,7 @@ async def test_workspace_blocking_file_read_honors_deadline(paths, monkeypatch):
         call_n = 0
 
         class FakeDriver:
-            async def run(self, plan, previous, prompt, bind, compact=False):
+            async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
                 nonlocal call_n
                 call_n += 1
                 bind(f"thr-slow-{call_n}", f"nat-{call_n}")
@@ -1442,7 +1442,7 @@ async def test_workspace_blocking_file_read_honors_deadline(paths, monkeypatch):
             git("checkout", "--", "slow.txt")
 
             class DirtyDriver:
-                async def run(self, plan, previous, prompt, bind, compact=False):
+                async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
                     bind("thr-slow-after", "nat-after")
                     (project / "slow.txt").write_text("v3\n")
                     return Result("completed", "kept-after", [], None)
@@ -1557,3 +1557,937 @@ async def test_file_tools_states_and_normal_mode_discovery(paths, monkeypatch):
         assert unreach["file_tools"] == "mcp_unverified"
         assert unreach["warnings"] and "myai_tools" in unreach["warnings"][0]
         assert service.agent_get("agy", unreach["agent_id"])["file_tools"] == "mcp_unverified"
+
+
+def _codex_ev(method: str, tid: str = "thr-1", turn: str = "turn-1", **extra):
+    return {"method": method, "params": {"threadId": tid, "turnId": turn, **extra}}
+
+
+def _codex_msg_events(item_id: str, chunks: list[str], *, phase: str | None = None, complete=True):
+    item = {"type": "agentMessage", "id": item_id, "text": ""}
+    if phase is not None:
+        item["phase"] = phase
+    evs = [_codex_ev("item/started", item=dict(item))]
+    for chunk in chunks:
+        evs.append(_codex_ev("item/agentMessage/delta", itemId=item_id, delta=chunk))
+    if complete:
+        done = {**item, "text": "".join(chunks)}
+        evs.append(_codex_ev("item/completed", item=done))
+    return evs
+
+
+def _legacy_codex_answer(events: list[dict]) -> str:
+    """Reference implementation of the pre-streaming Turn.answer() projection."""
+    final, last_message, deltas = None, "", {}
+    for ev in events:
+        method, params = ev["method"], ev["params"]
+        if method == "item/agentMessage/delta":
+            deltas.setdefault(params["itemId"], []).append(params["delta"])
+        elif method == "item/completed":
+            item = params["item"]
+            if item.get("type") == "agentMessage":
+                if item.get("id"):
+                    deltas.pop(item["id"], None)
+                if item.get("phase") == "commentary" or not isinstance(item.get("text"), str):
+                    continue
+                last_message = item["text"]
+                if item.get("phase") == "final_answer":
+                    final = last_message
+    if final is not None:
+        return final
+    if last_message:
+        return last_message
+    return "".join(next(reversed(deltas.values()), []))
+
+
+@pytest.mark.parametrize(
+    ("events", "expected_answers", "expected_final", "expected_trace_kinds_outputs"),
+    [
+        # 1. Unknown phase -> unknown phase: first message moves into trace on replacement.
+        (
+            [
+                *_codex_msg_events("m1", ["bef", "ore"]),
+                *_codex_msg_events("m2", ["af", "ter"]),
+            ],
+            ["bef", "before", "af", "after"],
+            "after",
+            [("message", "before")],
+        ),
+        # 2. Unknown phase -> final_answer: first message moves into trace on replacement.
+        (
+            [
+                *_codex_msg_events("m1", ["before"]),
+                *_codex_msg_events("f1", ["af", "ter"], phase="final_answer"),
+            ],
+            ["before", "af", "after"],
+            "after",
+            [("message", "before")],
+        ),
+        # 3. commentary -> partial_answer -> final_answer: commentary ignored; partial archived.
+        (
+            [
+                *_codex_msg_events("c1", ["thinking"], phase="commentary"),
+                *_codex_msg_events("p1", ["dra", "ft"], phase="partial_answer"),
+                *_codex_msg_events("f1", ["F"], phase="final_answer"),
+            ],
+            ["dra", "draft", "F"],
+            "F",
+            [("message", "draft")],
+        ),
+        # 4. partial_answer -> tool -> final_answer: archived message keeps chronological order before tool.
+        (
+            [
+                *_codex_msg_events("p1", ["step 1"], phase="partial_answer"),
+                _codex_ev(
+                    "item/started",
+                    item={"type": "webSearch", "id": "w1", "query": "py"},
+                ),
+                _codex_ev(
+                    "item/completed",
+                    item={"type": "webSearch", "id": "w1", "query": "py", "result": "ok"},
+                ),
+                *_codex_msg_events("f1", ["done"], phase="final_answer"),
+            ],
+            ["step 1", "step 1", "step 1", "done"],
+            "done",
+            [("message", "step 1"), ("webSearch", "ok")],
+        ),
+        # 5. final_answer followed by unknown-phase message: final_answer wins and never disappears.
+        (
+            [
+                *_codex_msg_events("f1", ["fin", "al"], phase="final_answer"),
+                *_codex_msg_events("m2", ["ignored"]),
+            ],
+            ["fin", "final"],
+            "final",
+            [],
+        ),
+    ],
+)
+async def test_codex_unified_projection_and_message_trace(
+    events, expected_answers, expected_final, expected_trace_kinds_outputs
+):
+    import asyncio
+
+    from agent_hub.logic.backends.codex import Turn
+
+    full = [
+        *events,
+        {
+            "method": "turn/completed",
+            "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "status": "completed"}},
+        },
+    ]
+
+    class FakeCli:
+        def __init__(self, items):
+            self.q = asyncio.Queue()
+            for ev in items:
+                self.q.put_nowait(ev)
+
+        async def event(self):
+            return await self.q.get()
+
+    snaps = []
+    turn = Turn("thr-1", "turn-1")
+    status = await turn.consume(FakeCli(full), lambda ans, tr: snaps.append((ans, tr)))
+    assert status == "completed"
+    assert [ans for ans, _ in snaps] == expected_answers
+    assert turn.answer() == expected_final == _legacy_codex_answer(full)
+    assert [(t["kind"], t["output"]) for t in turn.trace] == expected_trace_kinds_outputs
+    for entry in turn.trace:
+        if entry["kind"] == "message":
+            assert entry == {
+                "kind": "message",
+                "tool": "message",
+                "server": "",
+                "status": "completed",
+                "arguments": "",
+                "output": entry["output"],
+            }
+
+
+async def test_codex_tools_cap_and_rpc_item_started(paths):
+    import asyncio
+    import sys
+
+    from agent_hub.logic.backends.codex import Turn
+    from agent_hub.logic.backends.rpc import Rpc
+
+    huge = "x" * 5000
+    events = [
+        _codex_ev(
+            "item/started",
+            item={
+                "type": "mcpToolCall",
+                "id": "t1",
+                "server": "myai_tools",
+                "tool": "fs_read",
+                "status": "inProgress",
+                "arguments": {"data": huge},
+            },
+        ),
+        _codex_ev(
+            "item/completed",
+            item={
+                "type": "mcpToolCall",
+                "id": "t1",
+                "server": "myai_tools",
+                "tool": "fs_read",
+                "status": "completed",
+                "arguments": {"data": huge},
+                "result": {"text": huge},
+            },
+        ),
+        _codex_ev(
+            "item/completed",
+            item={
+                "type": "webSearch",
+                "id": "t2",
+                "query": "python",
+                "result": {"isError": True, "detail": "denied"},
+            },
+        ),
+        {
+            "method": "turn/completed",
+            "params": {"threadId": "thr-1", "turn": {"id": "turn-1", "status": "completed"}},
+        },
+    ]
+
+    class FakeCli:
+        def __init__(self, items):
+            self.q = asyncio.Queue()
+            for ev in items:
+                self.q.put_nowait(ev)
+
+        async def event(self):
+            return await self.q.get()
+
+    snaps = []
+    turn = Turn("thr-1", "turn-1")
+    assert (
+        await turn.consume(FakeCli(events), lambda ans, tr: snaps.append((ans, tr))) == "completed"
+    )
+    assert snaps[0][1][0]["status"] == "running" and len(snaps[0][1][0]["arguments"]) == 4096
+    assert snaps[1][1][0]["status"] == "completed" and len(snaps[1][1][0]["output"]) == 4096
+    assert len(turn.trace) == 2 and turn.trace[1]["status"] == "error"
+
+    # 128 cap applies across both tools and archived messages; each message archived at most once.
+    cap = Turn("thr-cap", "turn-cap")
+    for i in range(127):
+        cap.started({"type": "commandExecution", "id": f"cmd-{i}", "command": f"echo {i}"})
+    cap.delta("m1", "a" * 5000)
+    cap.delta("m2", "second")  # Archives m1 as slot 128 (with describe truncation).
+    cap.delta("m3", "third")  # Cap already reached; m2 is not added beyond 128.
+    assert len(cap.trace) == 128
+    assert cap.trace[-1]["kind"] == "message" and len(cap.trace[-1]["output"]) == 4096
+    cap.item(
+        {
+            "type": "commandExecution",
+            "id": "cmd-0",
+            "command": "echo 0",
+            "status": "completed",
+            "aggregatedOutput": "done-0",
+        }
+    )
+    assert (
+        len(cap.trace) == 128
+        and cap.trace[0]["status"] == "completed"
+        and cap.trace[0]["output"] == "done-0"
+    )
+
+    # Real Rpc._read forwards item/started notifications rather than dropping them.
+    fake_server = paths.project / "fake_codex_rpc.py"
+    fake_server.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    if msg.get('method') == 'initialize':",
+                "        print(json.dumps({'id': msg['id'], 'result': {}}), flush=True)",
+                "    elif msg.get('method') == 'initialized':",
+                "        print(json.dumps({'method': 'item/started', 'params': {'threadId': 't', 'turnId': 'u', 'item': {'type': 'webSearch', 'id': 'w1', 'query': 'ok'}}}), flush=True)",
+                "        print(json.dumps({'method': 'turn/completed', 'params': {'threadId': 't', 'turn': {'id': 'u', 'status': 'completed'}}}), flush=True)",
+                "        break",
+            ]
+        )
+    )
+    async with Rpc([sys.executable, "-u", str(fake_server)], str(paths.project), {}) as cli:
+        ev1 = await cli.event()
+        ev2 = await cli.event()
+    assert ev1["method"] == "item/started" and ev1["params"]["item"]["id"] == "w1"
+    assert ev2["method"] == "turn/completed"
+
+
+async def test_codex_native_interrupt_and_console_cancel(paths, monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from agent_hub.biz import worker
+    from agent_hub.logic.backends.codex import Codex
+
+    class FakeCodexRpc:
+        def __init__(self, events, *, block_after_events: bool = False):
+            self.q: asyncio.Queue = asyncio.Queue()
+            for ev in events:
+                self.q.put_nowait(ev)
+            self.block = block_after_events
+            self.requests: list[tuple[str, dict]] = []
+            self.drained = asyncio.Event()
+
+        async def request(self, method: str, params: dict, timeout: float = 30):
+            self.requests.append((method, params))
+            if method in ("thread/start", "thread/resume"):
+                return {
+                    "thread": {"id": "thr-1"},
+                    "sandbox": {"type": "workspaceWrite"},
+                    "cwd": str(paths.project),
+                }
+            if method == "turn/start":
+                return {"turn": {"id": "turn-1"}}
+            return {}
+
+        async def event(self):
+            if self.block and self.q.empty():
+                self.drained.set()
+                await asyncio.Event().wait()
+            return await self.q.get()
+
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        aid = (await service.agent_create("codex", name="Interrupt"))["agent_id"]
+
+        # 1. Native interrupted after partial_answer("draft") completed + final_answer delta("real") without item/completed.
+        native_events = [
+            *_codex_msg_events("p1", ["draft"], phase="partial_answer"),
+            *_codex_msg_events("f1", ["re", "al"], phase="final_answer", complete=False),
+            {
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thr-1",
+                    "turn": {"id": "turn-1", "status": "interrupted", "items": []},
+                },
+            },
+        ]
+        cli1 = FakeCodexRpc(native_events)
+
+        @asynccontextmanager
+        async def fake_connect1(self):
+            yield cli1
+
+        monkeypatch.setattr(Codex, "connect", fake_connect1)
+        with store.write():
+            t1 = store.reserve(aid, "p1", "send")
+        await worker.execute(store, aid, t1)
+        res1 = store.turn(aid, t1)
+        assert res1["status"] == "cancelled"
+        assert res1["answer"] == "real"
+        assert res1["trace"] == [
+            {
+                "kind": "message",
+                "tool": "message",
+                "server": "",
+                "status": "completed",
+                "arguments": "",
+                "output": "draft",
+            }
+        ]
+
+        # 2. Console-initiated cancel sends turn/interrupt and preserves streamed partial text.
+        cancel_events = [*_codex_msg_events("f2", ["before"], phase="final_answer", complete=False)]
+        cli2 = FakeCodexRpc(cancel_events, block_after_events=True)
+
+        @asynccontextmanager
+        async def fake_connect2(self):
+            yield cli2
+
+        monkeypatch.setattr(Codex, "connect", fake_connect2)
+        with store.write():
+            t2 = store.reserve(aid, "p2", "send")
+        task = asyncio.create_task(worker.execute(store, aid, t2))
+        await asyncio.wait_for(cli2.drained.wait(), timeout=2)
+        store.cancel(aid, t2)
+        await asyncio.wait_for(task, timeout=2)
+        res2 = store.turn(aid, t2)
+        assert res2["status"] == "cancelled"
+        assert res2["answer"] == "before"
+        assert any(method == "turn/interrupt" for method, _ in cli2.requests)
+
+
+async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
+    import asyncio
+    import sys
+    from contextlib import asynccontextmanager
+
+    from agent_hub.biz import worker
+    from agent_hub.logic.backends.agy import Agy, project_events
+    from agent_hub.logic.backends.rpc import Rpc
+
+    huge = "y" * 5000
+
+    # Real Rpc child script that emits controlled ACP batchings without fixed sleeps.
+    script = paths.project / "fake_agy_acp.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import json, sys, time",
+                "from pathlib import Path",
+                "mode = sys.argv[1]",
+                "gate = Path(sys.argv[2]) if len(sys.argv) > 2 else None",
+                "def emit(obj): sys.stdout.write(json.dumps(obj) + '\\n'); sys.stdout.flush()",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    method = msg.get('method')",
+                "    if method == 'initialize':",
+                "        emit({'jsonrpc':'2.0','id':msg['id'],'result':{'agentCapabilities':{'sessionCapabilities':{'fork':True}}}})",
+                "    elif method in ('session/new', 'session/fork'):",
+                "        sid = 'sid-2' if method == 'session/fork' else 'sid-1'",
+                "        emit({'jsonrpc':'2.0','id':msg['id'],'result':{'sessionId':sid}})",
+                "    elif method == 'session/prompt':",
+                "        sid = msg['params']['sessionId']",
+                "        upd = {'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'text':'abc'}}}}",
+                "        resp = {'jsonrpc':'2.0','id':msg['id'],'result':{'stopReason':'end_turn'}}",
+                "        if mode == 'after_together':",
+                "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(resp) + '\\n{not-json\\n'); sys.stdout.flush()",
+                "        elif mode == 'after_split':",
+                "            emit(upd)",
+                "            while not gate.exists(): time.sleep(0.005)",
+                "            sys.stdout.write(json.dumps(resp) + '\\n{not-json\\n'); sys.stdout.flush()",
+                "        elif mode == 'before_together':",
+                "            sys.stdout.write(json.dumps(upd) + '\\n{not-json\\n'); sys.stdout.flush()",
+                "        elif mode == 'before_split':",
+                "            emit(upd)",
+                "            while not gate.exists(): time.sleep(0.005)",
+                "            sys.stdout.write('{not-json\\n'); sys.stdout.flush()",
+                "        break",
+            ]
+        )
+    )
+
+    plan = compile_plan("agy", Settings(), Profile(name="t"), {})
+    agy = Agy(paths, "agy-b3")
+
+    # 1. Fault AFTER session/prompt response: both batching timings yield identical completed 'abc'.
+    for mode in ("after_together", "after_split"):
+        gate = paths.project / f"gate-{mode}"
+        seen = asyncio.Event()
+
+        @asynccontextmanager
+        async def connect_mode(self, _plan, m=mode, g=gate):
+            async with Rpc(
+                [sys.executable, "-u", str(script), m, str(g)], str(paths.project), {}, acp=True
+            ) as cli:
+                yield cli
+
+        monkeypatch.setattr(Agy, "connect", connect_mode)
+
+        def on_prog(ans, tr, g=gate, ev=seen):
+            if ans == "abc":
+                g.write_text("go")
+                ev.set()
+
+        res = await agy.run(plan, None, "hi", lambda s, t: None, progress=on_prog)
+        assert res.status == "completed" and res.answer == "abc"
+        assert seen.is_set()
+
+    # 2. Fault BEFORE session/prompt response: both timings fail with PROTOCOL_ERROR and preserve 'abc'.
+    with closing(Sessions(paths)) as store:
+        aid = (await Service(store).agent_create("agy", name="B3Err"))["agent_id"]
+        for mode in ("before_together", "before_split"):
+            gate = paths.project / f"gate-{mode}"
+
+            @asynccontextmanager
+            async def connect_err(self, _plan, m=mode, g=gate):
+                async with Rpc(
+                    [sys.executable, "-u", str(script), m, str(g)], str(paths.project), {}, acp=True
+                ) as cli:
+                    yield cli
+
+            monkeypatch.setattr(Agy, "connect", connect_err)
+            orig_progress = store.progress
+
+            def unlock_on_write(turn_id, *, answer, trace, g=gate, orig=orig_progress):
+                orig(turn_id, answer=answer, trace=trace)
+                if answer == "abc":
+                    g.write_text("go")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(store, "progress", unlock_on_write)
+                with store.write():
+                    tid = store.reserve(aid, "hi", "send")
+                await worker.execute(store, aid, tid)
+            turn = store.turn(aid, tid)
+            assert turn["status"] == "error"
+            assert turn["error"]["code"] == "PROTOCOL_ERROR"
+            assert turn["answer"] == "abc"
+
+    # 3. Concurrent tool streaming, truncation, 128 cap, pre-boundary error propagation, and cancel.
+    class FakeAgyRpc:
+        def __init__(self, release: asyncio.Event, *, pre_boundary_err: HubError | None = None):
+            self.hello = {"agentCapabilities": {"sessionCapabilities": {"fork": True}}}
+            self.q: asyncio.Queue = asyncio.Queue()
+            self.release = release
+            self.pre_err = pre_boundary_err
+            self.prompt_started = asyncio.Event()
+            self.notifications: list[tuple[str, dict]] = []
+
+        def push(self, sid: str, update: dict):
+            self.q.put_nowait(
+                {"method": "session/update", "params": {"sessionId": sid, "update": update}}
+            )
+
+        async def event(self):
+            ev = await self.q.get()
+            if isinstance(ev, HubError):
+                raise ev
+            return ev
+
+        def drain_updates(self):
+            while not self.q.empty():
+                ev = self.q.get_nowait()
+                if isinstance(ev, HubError):
+                    raise ev
+                if isinstance(ev, dict) and "params" in ev:
+                    yield ev["params"]
+
+        async def request(self, method: str, params: dict, timeout: float = 30, *, marker=None):
+            if method == "session/new":
+                return {"sessionId": "sid-1"}
+            if method == "session/prompt":
+                self.prompt_started.set()
+                await self.release.wait()
+                if self.pre_err is not None:
+                    self.q.put_nowait(self.pre_err)
+                if marker is not None:
+                    self.q.put_nowait(marker)
+                return {"stopReason": "end_turn"}
+            return {}
+
+        async def notify(self, method: str, params: dict):
+            self.notifications.append((method, params))
+
+    rel = asyncio.Event()
+    cli = FakeAgyRpc(rel)
+
+    @asynccontextmanager
+    async def connect_fake(self, _plan):
+        yield cli
+
+    monkeypatch.setattr(Agy, "connect", connect_fake)
+    snaps, seen = [], asyncio.Event()
+
+    def record(ans, tr):
+        snaps.append((ans, tr))
+        if ans == "hello ":
+            seen.set()
+
+    updates = [
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-1",
+            "title": "fs_read",
+            "status": "pending",
+            "rawInput": {"b": huge},
+        },
+        {"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "in_progress"},
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-1",
+            "status": "completed",
+            "rawOutput": huge,
+        },
+        {"sessionUpdate": "agent_message_chunk", "content": {"text": "hello "}},
+    ]
+    tail = {"sessionUpdate": "agent_message_chunk", "content": {"text": "world"}}
+    usage = {"sessionUpdate": "usage_update", "inputTokens": 10, "outputTokens": 5}
+    task = asyncio.create_task(agy.run(plan, None, "hi", lambda s, t: None, progress=record))
+    await cli.prompt_started.wait()
+    cli.push("other", {"sessionUpdate": "agent_message_chunk", "content": {"text": "NO"}})
+    for u in updates:
+        cli.push("sid-1", u)
+    await asyncio.wait_for(seen.wait(), timeout=2)
+    assert not task.done()
+    assert snaps[0][1][0]["status"] == "running" and len(snaps[0][1][0]["arguments"]) == 4096
+    assert snaps[1][1][0]["status"] == "running"
+    assert snaps[2][1][0]["status"] == "completed" and len(snaps[2][1][0]["output"]) == 4096
+    cli.push("sid-1", tail)
+    cli.push("sid-1", usage)
+    rel.set()
+    result = await task
+    assert result == project_events([*updates, tail, usage], "end_turn")
+
+    # Pre-boundary HubError on consumer must NOT be suppressed.
+    err_rel = asyncio.Event()
+    err_rel.set()
+    err_cli = FakeAgyRpc(err_rel, pre_boundary_err=HubError("PROTOCOL_ERROR", "corrupt"))
+
+    @asynccontextmanager
+    async def connect_pre_err(self, _plan):
+        yield err_cli
+
+    monkeypatch.setattr(Agy, "connect", connect_pre_err)
+    with pytest.raises(HubError) as exc_info:
+        await agy.run(plan, None, "hi", lambda s, t: None)
+    assert exc_info.value.code == "PROTOCOL_ERROR"
+
+    # 128 tool cap in project_events keeps existing toolCallId updatable.
+    many = [
+        {"sessionUpdate": "tool_call", "toolCallId": f"id-{i}", "title": f"t-{i}"}
+        for i in range(135)
+    ]
+    many.append(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "id-0",
+            "status": "completed",
+            "rawOutput": "ok",
+        }
+    )
+    capped = project_events(many, "end_turn")
+    assert len(capped.trace) == 128 and capped.trace[0]["status"] == "completed"
+
+    # Cancel sends session/cancel and keeps already streamed chunk.
+    c_rel = asyncio.Event()
+    c_cli = FakeAgyRpc(c_rel)
+
+    @asynccontextmanager
+    async def connect_cancel(self, _plan):
+        yield c_cli
+
+    monkeypatch.setattr(Agy, "connect", connect_cancel)
+    c_snaps, got = [], asyncio.Event()
+
+    def on_cancel(ans, tr):
+        c_snaps.append((ans, tr))
+        if ans == "partial":
+            got.set()
+
+    c_task = asyncio.create_task(agy.run(plan, None, "hi", lambda s, t: None, progress=on_cancel))
+    await c_cli.prompt_started.wait()
+    c_cli.push("sid-1", {"sessionUpdate": "agent_message_chunk", "content": {"text": "partial"}})
+    await asyncio.wait_for(got.wait(), timeout=2)
+    c_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await c_task
+    assert c_cli.notifications == [("session/cancel", {"sessionId": "sid-1"})]
+    assert c_snaps[-1][0] == "partial"
+
+
+async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkeypatch):
+    import asyncio
+    import sqlite3
+
+    from agent_hub.biz import worker
+    from agent_hub.logic.backends.base import Result
+
+    monkeypatch.setattr(worker, "PROGRESS_INTERVAL", 0.05)
+
+    with closing(Sessions(paths)) as store:
+        aid = (await Service(store).agent_create("codex", name="Stream"))["agent_id"]
+
+        # 1. B4: SQLite write lock during timer flush does NOT mark snapshot sent; retries and recovers.
+        store.db.execute("PRAGMA busy_timeout=30")
+        with store.write():
+            lock_tid = store.reserve(aid, "lock", "send")
+        real_progress = store.progress
+        lock_failed = asyncio.Event()
+        lock_recovered = asyncio.Event()
+
+        def watch_progress(turn_id, *, answer, trace):
+            try:
+                real_progress(turn_id, answer=answer, trace=trace)
+            except sqlite3.OperationalError:
+                lock_failed.set()
+                raise
+            if turn_id == lock_tid and answer == "AB":
+                lock_recovered.set()
+
+        monkeypatch.setattr(store, "progress", watch_progress)
+        reporter = worker._ProgressReporter(store, lock_tid, interval=0.04)
+        reporter("A", [])
+        assert store.turn(aid, lock_tid)["answer"] == "A"
+
+        with closing(sqlite3.connect(paths.directory / "hub.db", isolation_level=None)) as locker:
+            locker.execute("BEGIN IMMEDIATE")
+            reporter("AB", [])
+            await asyncio.wait_for(lock_failed.wait(), timeout=2)
+            assert store.turn(aid, lock_tid)["answer"] == "A"
+            # Release lock -> scheduled retry automatically writes "AB" without being treated as sent.
+            locker.execute("COMMIT")
+        await asyncio.wait_for(lock_recovered.wait(), timeout=2)
+        assert store.turn(aid, lock_tid)["answer"] == "AB"
+
+        # close(flush=True) under lock fails gracefully and never prevents store.finish() from completing.
+        with closing(sqlite3.connect(paths.directory / "hub.db", isolation_level=None)) as locker:
+            locker.execute("BEGIN IMMEDIATE")
+            reporter("ABC", [])
+            reporter.close(flush=True)  # Must not raise OperationalError.
+            locker.execute("COMMIT")
+        store.finish(lock_tid, "cancelled")
+        done_lock = store.turn(aid, lock_tid)
+        assert done_lock["status"] == "cancelled" and done_lock["answer"] == "AB"
+        store.db.execute("PRAGMA busy_timeout=5000")
+
+        # 2. Deferred serialization: 128-entry trace burst of 200 updates inside window serializes only on flush.
+        with store.write():
+            perf_tid = store.reserve(aid, "perf", "send")
+        big_trace = [
+            {"tool": f"t-{i}", "status": "completed", "arguments": "a" * 50, "output": "b" * 50}
+            for i in range(128)
+        ]
+        dumps_calls = 0
+        real_dumps = worker.json.dumps
+
+        def spy_dumps(obj, *a, **kw):
+            nonlocal dumps_calls
+            dumps_calls += 1
+            return real_dumps(obj, *a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(worker.json, "dumps", spy_dumps)
+            mp.setattr(store, "progress", real_progress)
+            now = [0.0]
+            perf_rep = worker._ProgressReporter(store, perf_tid, interval=0.3, clock=lambda: now[0])
+            perf_rep("tok-0", big_trace)
+            after_first = dumps_calls
+            assert after_first <= 2
+            for i in range(1, 200):
+                perf_rep(f"tok-{i}", big_trace)
+            assert dumps_calls == after_first
+            perf_rep.close(flush=True)
+            assert dumps_calls == after_first + 1
+        store.finish(perf_tid, "completed", answer="done", trace=[])
+
+        # 3. Throttle burst coalescing, no-op skip, late-write guard (event-driven, zero fixed sleep).
+        progress_writes: list[tuple[str, str]] = []
+        second_written = asyncio.Event()
+        first_written = asyncio.Event()
+        finish_gate = asyncio.Event()
+        captured_cb = {}
+
+        def spy_progress(turn_id, *, answer, trace):
+            progress_writes.append((turn_id, answer))
+            real_progress(turn_id, answer=answer, trace=trace)
+            if len(progress_writes) == 2:
+                second_written.set()
+
+        monkeypatch.setattr(store, "progress", spy_progress)
+
+        class StreamingDriver:
+            async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
+                captured_cb["fn"] = progress
+                bind("thr-stream", "nat-stream")
+                t_run = [
+                    {"tool": "fs_read", "status": "running", "arguments": "a.py", "output": ""}
+                ]
+                t_done = [
+                    {"tool": "fs_read", "status": "completed", "arguments": "a.py", "output": "ok"}
+                ]
+                progress("A", t_run)
+                first_written.set()
+                progress("AB", t_run)
+                progress("ABC", t_run)
+                progress("ABCD", t_done)
+                progress("ABCD", t_done)
+                await finish_gate.wait()
+                return Result("completed", "ABCDE", t_done, {"total": 10})
+
+        monkeypatch.setattr(worker, "driver", lambda s, b, a: StreamingDriver())
+        with store.write():
+            tid = store.reserve(aid, "hello", "send")
+        task = asyncio.create_task(worker.execute(store, aid, tid))
+        await asyncio.wait_for(first_written.wait(), timeout=2)
+        mid1 = store.messages(aid, None, tid, 10, True)["items"][0]
+        assert (
+            mid1["answer"] == "A"
+            and mid1["trace"][0]["status"] == "running"
+            and len(progress_writes) == 1
+        )
+
+        await asyncio.wait_for(second_written.wait(), timeout=2)
+        mid2 = store.messages(aid, None, tid, 10, True)["items"][0]
+        assert (
+            mid2["answer"] == "ABCD"
+            and mid2["trace"][0]["status"] == "completed"
+            and len(progress_writes) == 2
+        )
+
+        captured_cb["fn"]("ABCD", mid2["trace"])
+        assert len(progress_writes) == 2
+
+        finish_gate.set()
+        await task
+        done = store.turn(aid, tid)
+        assert (
+            done["status"] == "completed"
+            and done["answer"] == "ABCDE"
+            and done["usage"] == {"total": 10}
+        )
+
+        # Late callback and direct store.progress cannot overwrite finished turn.
+        captured_cb["fn"]("LATE_CB", [{"tool": "bad"}])
+        real_progress(tid, answer="LATE_DIRECT", trace=[{"tool": "bad"}])
+        assert store.turn(aid, tid) == done
+
+        # 4. Cancel, timeout (TURN_TIMEOUT), HubError, RuntimeError, and recover() all preserve partial progress.
+        with store.write():
+            cancel_tid = store.reserve(aid, "cancel", "send")
+
+        class CancelDriver:
+            async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
+                t = [{"tool": "shell", "status": "running", "arguments": "ls", "output": ""}]
+                progress("part-1", t)
+                progress("part-1+pending", t)
+                store.cancel(aid, cancel_tid)
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(worker, "driver", lambda s, b, a: CancelDriver())
+        await worker.execute(store, aid, cancel_tid)
+        cancelled = store.turn(aid, cancel_tid)
+        assert cancelled["status"] == "cancelled" and cancelled["answer"] == "part-1+pending"
+        assert cancelled["trace"][0]["tool"] == "shell"
+
+        with monkeypatch.context() as mp:
+            mp.setattr(worker, "TURN_TIMEOUT", 0.08)
+            with store.write():
+                timeout_tid = store.reserve(aid, "slow", "send")
+
+            class TimeoutDriver:
+                async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
+                    t = [{"tool": "grep", "status": "completed", "arguments": "x", "output": "1"}]
+                    progress("before-timeout", t)
+                    progress("before-timeout-2", t)
+                    await asyncio.Event().wait()
+
+            mp.setattr(worker, "driver", lambda s, b, a: TimeoutDriver())
+            await worker.execute(store, aid, timeout_tid)
+        timed = store.turn(aid, timeout_tid)
+        assert timed["status"] == "error" and timed["error"]["code"] == "TURN_TIMEOUT"
+        assert timed["answer"] == "before-timeout-2" and timed["trace"][0]["tool"] == "grep"
+
+        for exc_factory, expected_code in (
+            (lambda: HubError("TURN_FAILED", "upstream boom"), "TURN_FAILED"),
+            (lambda: RuntimeError("crash"), "WORKER_ERROR"),
+        ):
+            with store.write():
+                fail_tid = store.reserve(aid, "fail", "send")
+
+            class FailDriver:
+                def __init__(self, mk):
+                    self.mk = mk
+
+                async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
+                    t = [
+                        {"tool": "fs_read", "status": "completed", "arguments": "f", "output": "v"}
+                    ]
+                    progress("partial-before-fail", t)
+                    raise self.mk()
+
+            monkeypatch.setattr(worker, "driver", lambda s, b, a, mk=exc_factory: FailDriver(mk))
+            await worker.execute(store, aid, fail_tid)
+            failed = store.turn(aid, fail_tid)
+            assert failed["status"] == "error" and failed["error"]["code"] == expected_code
+            assert (
+                failed["answer"] == "partial-before-fail"
+                and failed["trace"][0]["tool"] == "fs_read"
+            )
+
+        with store.write():
+            crash_tid = store.reserve(aid, "crash", "send")
+            store.db.execute("UPDATE turns SET pid=? WHERE turn_id=?", (999999, crash_tid))
+        real_progress(
+            crash_tid,
+            answer="before-worker-exit",
+            trace=[{"tool": "fs_list", "status": "completed", "arguments": ".", "output": "ok"}],
+        )
+        store.recover()
+        recovered = store.turn(aid, crash_tid)
+        assert recovered["status"] == "error" and recovered["error"]["code"] == "WORKER_EXITED"
+        assert (
+            recovered["answer"] == "before-worker-exit"
+            and recovered["trace"][0]["tool"] == "fs_list"
+        )
+
+
+async def test_agent_timing_fields_across_sessions_and_sources(paths, monkeypatch):
+    from datetime import datetime
+
+    from agent_hub.logic import sessions as sessions_mod
+
+    tick = 0
+
+    def fake_now():
+        nonlocal tick
+        tick += 1
+        return f"2026-01-01T00:00:{tick:02d}.000000+00:00"
+
+    monkeypatch.setattr(sessions_mod, "now", fake_now)
+
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        created = await service.agent_create("codex", name="Timer")
+        aid = created["agent_id"]
+        s1 = created["active_session_id"]
+
+        assert created["last_finished_at"] is None and created["active_started_at"] is None
+        listed = service.agent_list("codex")["agents"][0]
+        assert listed["last_finished_at"] is None and listed["active_started_at"] is None
+
+        # Turn 1 (MCP) running -> active_started_at equals created_at, last_finished_at still None.
+        with store.write():
+            t1 = store.reserve(aid, "p1", "send", source="mcp")
+        t1_row = store.turn(aid, t1)
+        got = service.agent_get("codex", aid)
+        assert got["active_started_at"] == t1_row["created_at"]
+        assert datetime.fromisoformat(got["active_started_at"]).tzinfo is not None
+        assert got["last_finished_at"] is None
+        assert service.agent_list("codex")["agents"][0]["active_started_at"] == t1_row["created_at"]
+
+        store.finish(t1, "completed", answer="a1")
+        t1_done = store.turn(aid, t1)
+        assert service.agent_get("codex", aid)["active_started_at"] is None
+        assert service.agent_get("codex", aid)["last_finished_at"] == t1_done["finished_at"]
+
+        # Turn 2 (console) running -> keeps previous last_finished_at while active_started_at updates.
+        with store.write():
+            t2 = store.reserve(aid, "p2", "send", source="console")
+        t2_row = store.turn(aid, t2)
+        got = service.agent_get("codex", aid)
+        assert got["active_started_at"] == t2_row["created_at"]
+        assert got["last_finished_at"] == t1_done["finished_at"]
+
+        store.finish(t2, "cancelled")
+        t2_done = store.turn(aid, t2)
+        assert t2_done["finished_at"] > t1_done["finished_at"]
+        assert service.agent_get("codex", aid)["last_finished_at"] == t2_done["finished_at"]
+
+        # New empty session clears last_turn, NOT last_finished_at.
+        s2 = service.session_create("codex", aid, title="Second")["session_id"]
+        got = service.agent_get("codex", aid)
+        assert got["last_turn"] is None and got["last_finished_at"] == t2_done["finished_at"]
+
+        # Turn 3 in s2 ends with error -> last_finished_at advances across all sessions.
+        with store.write():
+            t3 = store.reserve(aid, "p3", "send", source="mcp")
+        store.finish(t3, "error", error={"code": "TURN_FAILED", "message": "x"})
+        t3_done = store.turn(aid, t3)
+        assert t3_done["finished_at"] > t2_done["finished_at"]
+
+        service.session_switch("codex", aid, s1)
+        got = service.agent_get("codex", aid)
+        assert (
+            got["last_turn"]["turn_id"] == t2 and got["last_finished_at"] == t3_done["finished_at"]
+        )
+        listed = service.agent_list("codex")["agents"][0]
+        assert (
+            listed["last_finished_at"] == t3_done["finished_at"]
+            and listed["active_started_at"] is None
+        )
+
+        # Rollback deleting t3 in s2 reflects remaining latest finished_at (t2).
+        service.session_switch("codex", aid, s2)
+        row = store.checkpoint(aid, t3)
+        store.restore(row, None)
+        store.release(aid)
+        assert service.agent_get("codex", aid)["last_finished_at"] == t2_done["finished_at"]

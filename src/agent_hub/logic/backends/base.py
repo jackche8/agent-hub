@@ -42,7 +42,13 @@ class Backend(ABC):
 
     @abstractmethod
     async def run(
-        self, plan: Plan, previous: str | None, prompt: str, bind: Callable, compact: bool = False
+        self,
+        plan: Plan,
+        previous: str | None,
+        prompt: str,
+        bind: Callable,
+        compact: bool = False,
+        progress: Callable[[str, list[Object]], None] | None = None,
     ) -> Result: ...
 
     @abstractmethod

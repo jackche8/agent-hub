@@ -16,7 +16,7 @@ export const esc = (value) =>
       })[c],
   )
 export const icon = (name) => icons[name] || ''
-export const logo = (b) => `<span class="logo ${b}">${b === 'agy' ? 'A' : '&gt;_'}</span>`
+export const logo = (b) => `<span class="logo ${esc(b)}">${b === 'agy' ? 'A' : '&gt;_'}</span>`
 export const option = (key, text, selected) =>
   `<option value="${esc(key)}" ${key === selected ? 'selected' : ''}>${esc(text)}</option>`
 export const button = (action, text, symbol = '', cls = '', attr = '') =>
@@ -37,11 +37,38 @@ export async function post(path, body, project = projectKey) {
     body: JSON.stringify(body),
   })
   const result = await r.json()
-  if (!r.ok || result.status === 'error') throw Error(result.error?.message || '操作失败，请重试')
+  if (!r.ok || result.status === 'error') {
+    const error = Error(result.error?.message || '操作失败，请重试')
+    error.code = result.error?.code
+    throw error
+  }
   return result
 }
 export const call = (path, backend = 'agy', params = {}, project = projectKey) =>
   post(path, { backend, params }, project)
+// Newest agents first. The tree and the first-entry pick share this order.
+export const newestFirst = (a, b) => String(b.created_at || '').localeCompare(String(a.created_at || ''))
+// Run at most `max` jobs at once; later jobs wait in order.
+export function limiter(max) {
+  let active = 0
+  const waiting = []
+  const next = () => {
+    if (active >= max || !waiting.length) return
+    active++
+    const { job, resolve, reject } = waiting.shift()
+    job()
+      .then(resolve, reject)
+      .finally(() => {
+        active--
+        next()
+      })
+  }
+  return (job) =>
+    new Promise((resolve, reject) => {
+      waiting.push({ job, resolve, reject })
+      next()
+    })
+}
 // Status dot. Running agents breathe; reduced motion shows a static ring.
 export const dot = (status, label = '') =>
   `<span class="dot ${esc(status || '')}"${label ? ` title="${esc(label)}"` : ''}></span>`

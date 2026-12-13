@@ -1,9 +1,22 @@
-import { $, dot, esc, guarded, icon, logo, post, sourceBadge, sourceOf, title } from './shared.js'
+import {
+  $,
+  dot,
+  esc,
+  guarded,
+  icon,
+  logo,
+  newestFirst,
+  post,
+  sourceBadge,
+  sourceOf,
+  title,
+} from './shared.js'
 
 export const addProject = (path) => post('operator/project_add', { path })
 
 // Sidebar tree. Each project loads its agents on first expansion. Search and the
-// source filter also load collapsed projects so matches are never hidden.
+// source filter also load collapsed projects so matches are never hidden. `load`
+// decides how many requests run at once.
 export function projectTree({ load, labels }) {
   const tree = $('#tree')
   const list = $('#projects')
@@ -18,17 +31,19 @@ export function projectTree({ load, labels }) {
     if (!nodes.has(key)) nodes.set(key, { open: false, status: 'idle', agents: [], error: '' })
     return nodes.get(key)
   }
-  const newest = (a, b) => String(b.created_at || '').localeCompare(String(a.created_at || ''))
   const pending = new Map()
 
-  function fetch(key) {
+  // A quiet refresh keeps the loaded list on screen until the new one arrives.
+  function fetch(key, quiet = false) {
     if (pending.has(key)) return pending.get(key)
     const n = node(key)
-    n.status = 'loading'
-    render()
+    if (!quiet) {
+      n.status = 'loading'
+      render()
+    }
     const job = load(key)
       .then((agents) => {
-        n.agents = [...agents].sort(newest)
+        n.agents = [...agents].sort(newestFirst)
         n.status = 'ok'
         n.error = ''
       })
@@ -145,7 +160,8 @@ export function projectTree({ load, labels }) {
     if (c.dataset.action === 'retryBranch') return guarded(() => fetch(key))
     const n = node(key)
     n.open = !n.open
-    if (n.open && n.status !== 'ok' && n.status !== 'loading') fetch(key)
+    if (n.open && n.status === 'ok' && key !== current) fetch(key, true)
+    else if (n.open && n.status !== 'loading') fetch(key)
     render()
   })
 
@@ -154,21 +170,29 @@ export function projectTree({ load, labels }) {
       projects = items
       render()
     },
+    // Open a project only when it becomes current or a new agent is chosen in it.
+    // Repeated calls from polling keep a branch the user collapsed closed.
     setCurrent(key, id = null) {
+      if (key && (key !== current || (id && id !== selected))) node(key).open = true
       current = key
       selected = id
-      if (key) node(key).open = true
       render()
+    },
+    // Loaded branches of other projects go stale; refresh the open ones quietly.
+    refreshOpen() {
+      for (const p of projects) {
+        const n = node(p.key)
+        if (p.key !== current && n.open && n.status === 'ok') fetch(p.key, true)
+      }
     },
     update(key, agents) {
       const n = node(key)
-      n.agents = [...agents].sort(newest)
+      n.agents = [...agents].sort(newestFirst)
       n.status = 'ok'
       n.error = ''
       render()
     },
     find: (key, id) => node(key).agents.find((a) => a.agent_id === id),
-    first: (key) => node(key).agents[0],
     clearSearch() {
       filter.value = ''
       search()

@@ -27,8 +27,8 @@ CASES = {
     ),
     "test_create_from_project_plus": (
         "web/drawers.js",
-        "if (project && project !== state.key)",
-        "if (false)",
+        "project !== state.key && !(await go(project))",
+        "project !== state.key && false",
     ),
     "test_native_directory_drop": ("biz/projects.py", "if (p.parent / name).is_dir()", "if False"),
     "test_project_navigation": (
@@ -38,6 +38,47 @@ CASES = {
     ),
     "test_usage_refresh": ("web/app.js", "30 * 60 * 1000", "35 * 60 * 1000"),
     "test_rollback_in_console": ("web/app.js", "setDraft(result.draft)", "setDraft('')"),
+    "test_project_tree": (
+        "web/app.js",
+        "const background = limiter(4)",
+        "const background = limiter(64)",
+    ),
+    "test_lost_agent": (
+        "web/app.js",
+        "lost: mode === 'pick' && !!id",
+        "lost: false",
+    ),
+    "test_agent_conflict": (
+        "web/drawers.js",
+        "const conflict = info.conflict || effective.conflict",
+        "const conflict = null",
+    ),
+    "test_add_button_visibility": (
+        "web/app.css",
+        ".project-node .create-child {\n  opacity: 0;",
+        "#rail .project-node .create-child {\n  opacity: 0;",
+    ),
+    "test_usage_weekly_flag": (
+        "web/app.js",
+        "five != null && week < five",
+        "five != null && week <= five",
+    ),
+    "test_pick_vanished_agent": (
+        "web/app.js",
+        "if (!agent && mode === 'enter')",
+        "if (!agent && mode !== 'list')",
+    ),
+    "test_slow_switch": (
+        "web/app.js",
+        "if (!state.key || navigating || polling) return",
+        "if (!state.key || polling) return",
+    ),
+    "test_switch_locks_view": ("web/app.js", "if (el) el.inert = on", "if (el) el.inert = false"),
+    "test_stale_details": (
+        "web/drawers.js",
+        "if (!still(key, a.agent_id, at)) return",
+        "if (false) return",
+    ),
     "test_drawers_and_mobile": (
         "biz/service.py",
         "acl = narrow(settings.permissions, preview.role)",

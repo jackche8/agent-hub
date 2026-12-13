@@ -375,11 +375,12 @@ kbd {
   right: 2px;
   top: 1px;
   color: var(--teal);
+}
+/* Visibility rules share one specificity level so hover, focus and the current project win. */
+.project-node .create-child {
   opacity: 0;
 }
-.project-node:hover .create-child,
-.project-node.current .create-child,
-#rail .create-child:focus-visible {
+.project-node:is(:hover, :focus-within, .current) .create-child {
   opacity: 1;
 }
 .agent {
@@ -776,11 +777,35 @@ kbd {
 
 /* Conversation */
 main {
+  position: relative;
   min-width: 0;
   min-height: 0;
   height: 100dvh;
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+/* Navigation in progress: a thin bar on top, the old view dimmed and inert. */
+main.busy::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--teal), transparent) no-repeat;
+  background-size: 40% 100%;
+  animation: busy 1s linear infinite;
+}
+@keyframes busy {
+  from {
+    background-position: -60% 0;
+  }
+  to {
+    background-position: 160% 0;
+  }
+}
+main.busy :is(.tools-r, #banner, #thread, #bottom) {
+  opacity: 0.6;
 }
 #chatbar {
   display: flex;
@@ -886,6 +911,21 @@ main {
 }
 .banner .line {
   border-color: #efd9ae;
+}
+.banner.error {
+  background: #fff2ef;
+  border-color: #f3cfc7;
+  color: var(--red);
+}
+.banner.error .grow small {
+  color: #9a4a3d;
+}
+.banner.error .line {
+  border-color: #f3cfc7;
+  color: var(--red);
+}
+.center .box.error {
+  color: var(--red);
 }
 #thread {
   padding: 12px max(20px, calc((100% - 760px) / 2)) 24px;
@@ -1422,8 +1462,10 @@ footer button {
     padding-right: 40px;
   }
   #rail .create-child {
-    opacity: 1;
     top: 2px;
+  }
+  .project-node .create-child {
+    opacity: 1;
   }
   #usage {
     min-height: 46px;
@@ -1520,7 +1562,7 @@ footer button {
   }
 }
 @media (pointer: coarse) {
-  #rail .create-child,
+  .project-node .create-child,
   .meta button {
     opacity: 1;
   }
@@ -1532,12 +1574,16 @@ footer button {
 }
 @media (prefers-reduced-motion: reduce) {
   *,
-  *::before {
+  *::before,
+  *::after {
     animation: none !important;
     transition: none !important;
   }
   .dot.running,
   .dot.rewinding {
     box-shadow: 0 0 0 3px #bfded2;
+  }
+  main.busy::after {
+    background-size: 100% 100%;
   }
 }

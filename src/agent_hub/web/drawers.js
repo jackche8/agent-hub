@@ -44,18 +44,25 @@ async function loadModel(backend, selected, target) {
   }
 }
 // hooks come from the page: it owns routing, project switching and the selection.
-export function drawers(state, { reload, go, addAndOpen, created, closed }) {
+export function drawers(state, { reload, go, addAndOpen, created, closed, rail, token, still }) {
   const dialog = $('#drawer'),
     panel = $('#panel')
   let save,
-    presets = []
+    presets = [],
+    bound = null // { key, agent, at }: the agent the details drawer was opened for.
+  const fresh = () => bound && still(bound.key, bound.agent.agent_id, bound.at)
+  function stale() {
+    bound = null
+    dismiss()
+    throw Error('Agent 已切换，请重新打开详情')
+  }
   function open(heading, html, actions = '', onSave = null) {
     $('#heading').textContent = heading
     panel.innerHTML = html
     panel.scrollTop = 0
     $('#actions').innerHTML = actions
     $('#problem').hidden = true
-    document.body.classList.remove('open')
+    rail(false, false)
     if (!dialog.open) dialog.showModal()
     save = onSave
   }
@@ -105,7 +112,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed }) {
     await getPresets()
     const rows = presets
       .map((p) => {
-        const id = `data-id="${p.preset_id}"`
+        const id = `data-id="${esc(p.preset_id)}"`
         const scope = p.scope === 'global' ? '全局' : '本项目'
         return `<div class="preset"><h3>${esc(roleTitle(p))}<span class="tag">${scope}</span></h3>
       <p>${esc(p.description || '没有描述')}</p>${p.note ? `<p class="info">${esc(p.note)}</p>` : ''}
@@ -163,7 +170,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed }) {
     await Promise.all(engines.map((b) => loadModel(b, p.models?.[b], '#model-' + b)))
   }
   async function create({ id, project }) {
-    if (project && project !== state.key) await go(project)
+    if (project && project !== state.key && !(await go(project))) return
     const [operator] = await Promise.all([post('operator/settings', {}), getPresets()])
     state.operator = operator
     const p = byId(id)
@@ -231,7 +238,12 @@ export function drawers(state, { reload, go, addAndOpen, created, closed }) {
   async function details() {
     const a = state.current
     if (!a) return
-    const info = await call('agent/get', a.backend, { agent_id: a.agent_id })
+    const key = state.key,
+      at = token()
+    const info = await call('agent/get', a.backend, { agent_id: a.agent_id }, key)
+    // The selection may change while details load. A stale answer never opens the drawer.
+    if (!still(key, a.agent_id, at)) return
+    bound = { key, agent: a, at }
     const effective = info.effective
     // A conflict blocks the run, so the configured servers are not loaded.
     const conflict = info.conflict || effective.conflict
@@ -262,7 +274,8 @@ export function drawers(state, { reload, go, addAndOpen, created, closed }) {
       preset: { ...info.profile, deny_write: info.deny_write },
     })
     save = async () => {
-      await call('mcp/restrict', a.backend, { agent_id: a.agent_id, permissions: read() })
+      if (!fresh()) return stale()
+      await call('mcp/restrict', a.backend, { agent_id: a.agent_id, permissions: read() }, key)
       await details()
     }
   }
@@ -332,18 +345,18 @@ export function drawers(state, { reload, go, addAndOpen, created, closed }) {
       await list()
     },
     compact: async () => {
-      await call('session/compact', state.current.backend, {
-        agent_id: state.current.agent_id,
-        wait: false,
-      })
+      if (!fresh()) return stale()
+      const { key, agent } = bound
+      await call('session/compact', agent.backend, { agent_id: agent.agent_id, wait: false }, key)
       dismiss()
       await reload()
     },
     closeAgent: async () => {
-      const a = state.current
-      await call('agent/close', a.backend, { agent_id: a.agent_id })
+      if (!fresh()) return stale()
+      const { key, agent } = bound
+      await call('agent/close', agent.backend, { agent_id: agent.agent_id }, key)
       dismiss()
-      notice(`已关闭「${a.name}」`)
+      notice(`已关闭「${agent.name}」`)
       await closed()
     },
   }

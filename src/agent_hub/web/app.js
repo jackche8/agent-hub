@@ -7,7 +7,9 @@ import {
   esc,
   guarded,
   icon,
+  limiter,
   logo,
+  newestFirst,
   notice,
   option,
   post,
@@ -39,8 +41,10 @@ const state = {
   agents: [],
   current: null,
   missing: null, // { agent, turns }: the selection was closed or deleted elsewhere.
+  trouble: null, // { title, message, retry }: the last navigation failed.
   operator: null,
   session: null,
+  sessions: null,
   turns: [],
   drafts: new Map(JSON.parse(sessionStorage.getItem('agent-hub:drafts') || '[]')),
   last: new Map(),
@@ -48,19 +52,34 @@ const state = {
   stamp: null,
 }
 let tree
-let seq = 0,
+// `nav` counts foreground navigations. Polls read it but never change it, so a poll
+// can never void a navigation, and a navigation discards any poll still in flight.
+let nav = 0,
+  navigating = false,
   polling = false,
   refreshing = false,
   lastRefresh = 0
 const current = () => state.current
 const invoke = (path, params = {}) =>
   call(path, current().backend, { agent_id: current().agent_id, ...params })
+const main = $('main')
 const draft = $('#draft')
 const thread = $('#thread')
 const phone = () => matchMedia('(max-width: 640px)').matches
-const here = () => state.projects.find((p) => p.key === state.key) || { name: state.key, folder: '' }
-const listAgents = async (key) =>
-  (await Promise.all(engines.map((b) => call('agent/list', b, {}, key)))).flatMap((r) => r.agents)
+const project = (key) => state.projects.find((p) => p.key === key) || { name: key, folder: '' }
+const here = () => project(state.key)
+// Search and lazy branches share at most four agent list requests at a time.
+const background = limiter(4)
+const listAgents = async (key, run = (job) => job()) =>
+  (await Promise.all(engines.map((b) => run(() => call('agent/list', b, {}, key))))).flatMap(
+    (r) => r.agents,
+  )
+const painted = new WeakMap()
+function put(el, html) {
+  if (painted.get(el) === html) return
+  painted.set(el, html)
+  el.innerHTML = html
+}
 
 function saveDraft() {
   if (state.session) state.drafts.set(state.session, draft.value)
@@ -72,21 +91,36 @@ function setDraft(text) {
   saveDraft()
 }
 const menu = () =>
-  `<button id="menu" class="icon mobile" data-action="menu" aria-label="项目与 Agent" title="项目与 Agent">${icon('menu')}</button>`
+  `<button id="menu" class="icon mobile" data-action="menu" aria-controls="rail" aria-expanded="${document.body.classList.contains('open')}" aria-label="项目与 Agent" title="项目与 Agent">${icon('menu')}</button>`
 const place = () =>
   `<span class="proj-name" id="folderName" title="${esc(here().folder)}">${esc(here().name)}</span>`
 
+function renderBanner() {
+  const { trouble: t, missing: m } = state
+  const a = current()
+  let html = ''
+  if (t)
+    html = `<div class="banner error" role="alert">${icon('alert')}<div class="grow"><b>${esc(t.title)}</b><small>${esc(t.message)}</small></div>${button('retryNav', '重试', 'refresh', 'line small')}</div>`
+  else if (m)
+    html = `<div class="banner" role="alert">${icon('alert')}<div class="grow"><b>「${esc(m.agent.name)}」已关闭或删除</b>
+      <small>已刷新 ${esc(here().name)} 的 Agent 列表。以下为最后一次加载的记录。</small></div>
+      ${button('pickOther', '选择其他 Agent', '', 'line small')}${button('create', '新建', 'plus', 'primary small')}</div>`
+  else if (a?.conflict)
+    html = `<div class="banner" role="alert">${icon('alert')}<div class="grow"><b>配置冲突，暂时无法运行</b><small>${esc(a.conflict.message)}</small></div>${button('details', '查看详情', '', 'line small')}</div>`
+  put($('#banner'), html)
+}
 // Right side without a live agent: empty project, nothing chosen, or a lost selection (R5).
 function paint() {
   const m = state.missing
   $('#bottom').hidden = !m
+  renderBanner()
   if (m) {
     const a = m.agent
-    $('#chatbar').innerHTML = `${menu()}<div class="where">${place()}<span class="slash">/</span>
-      <span class="who">${logo(a.backend)}<b title="${esc(a.name)}">${esc(a.name)}</b><span class="st">${dot('')}已不可用</span></span></div>`
-    $('#banner').innerHTML = `<div class="banner" role="alert">${icon('alert')}<div class="grow"><b>「${esc(a.name)}」已关闭或删除</b>
-      <small>已刷新 ${esc(here().name)} 的 Agent 列表。以下为最后一次加载的记录。</small></div>
-      ${button('pickOther', '选择其他 Agent', '', 'line small')}${button('create', '新建', 'plus', 'primary small')}</div>`
+    put(
+      $('#chatbar'),
+      `${menu()}<div class="where">${place()}<span class="slash">/</span>
+      <span class="who">${logo(a.backend)}<b title="${esc(a.name)}">${esc(a.name)}</b><span class="st">${dot('')}已不可用</span></span></div>`,
+    )
     thread.classList.add('stale')
     renderTurns(m.turns, a)
     draft.disabled = true
@@ -96,28 +130,34 @@ function paint() {
     return
   }
   thread.classList.remove('stale')
-  $('#banner').innerHTML = ''
-  $('#chatbar').innerHTML =
-    `${menu()}<div class="where">${place()}<span class="md">${esc(here().folder)}</span></div>`
+  put(
+    $('#chatbar'),
+    `${menu()}<div class="where">${place()}<span class="md">${esc(here().folder)}</span></div>`,
+  )
   const some = state.agents.length > 0
-  thread.innerHTML = `<div class="center" id="empty"><div class="box">${icon('folder')}
+  put(
+    thread,
+    `<div class="center" id="empty"><div class="box">${icon('folder')}
     <h2>${some ? '选择一个 Agent' : '开始第一段对话'}</h2>
     <p class="muted">${some ? '从项目列表选择 Agent 继续对话，或新建子代理。' : '选择 AGY 或 Codex，也可以使用角色预设。'}</p>
-    ${button('create', '新建子代理', 'plus', 'primary')}</div></div>`
+    ${button('create', '新建子代理', 'plus', 'primary')}</div></div>`,
+  )
 }
 function header(sessions) {
   const a = current(),
     running = a.status === 'running'
-  $('#chatbar').innerHTML = `${menu()}<div class="where">${place()}<span class="slash">/</span>
+  put(
+    $('#chatbar'),
+    `${menu()}<div class="where">${place()}<span class="slash">/</span>
     <span class="who">${logo(a.backend)}<b title="${esc(a.name)}">${esc(a.name)}</b><span class="st">${dot(a.status)}${esc(labels[a.status] || a.status)}</span></span>
     <span class="md">${title(a.backend)} · ${esc(a.model || '默认模型')}</span></div>
     <div class="tools-r"><select id="session" aria-label="选择会话" ${running ? 'disabled' : ''}>${sessions.items.map((s) => option(s.session_id, s.title === 'New session' ? '新会话' : s.title, state.session)).join('')}</select>
     ${button('newSession', '', 'plus', 'icon new', 'aria-label="新建会话" title="新建会话"')}
-    ${button('details', '', 'sliders', 'icon details', 'aria-label="Agent 详情" title="Agent 详情"')}</div><span class="br"></span>`
+    ${button('details', '', 'sliders', 'icon details', 'aria-label="Agent 详情" title="Agent 详情"')}</div><span class="br"></span>`,
+  )
   $('#session').onchange = () => guarded(() => changeSession($('#session').value))
-  $('#banner').innerHTML = a.conflict
-    ? `<div class="banner" role="alert">${icon('alert')}<div class="grow"><b>配置冲突，暂时无法运行</b><small>${esc(a.conflict.message)}</small></div>${button('details', '查看详情', '', 'line small')}</div>`
-    : ''
+  renderBanner()
+  thread.classList.remove('stale')
   const send = $('#send')
   send.disabled = false
   send.setAttribute('aria-label', running ? '停止运行' : '发送消息')
@@ -144,19 +184,23 @@ function sender(m) {
 function renderTurns(items, a = current()) {
   if (!items.length) {
     const hint = state.missing ? '没有可显示的对话记录。' : '输入第一条消息，开始这段会话。'
-    thread.innerHTML = `<div class="center"><div class="box">${logo(a.backend)}<h2>${esc(a.name)}</h2>
-    <p class="muted">${hint}</p></div></div>`
+    put(
+      thread,
+      `<div class="center"><div class="box">${logo(a.backend)}<h2>${esc(a.name)}</h2>
+    <p class="muted">${hint}</p></div></div>`,
+    )
     return
   }
   const opened = new Set([...thread.querySelectorAll('details[open]')].map((e) => e.dataset.key))
   const live = !state.missing
-  thread.innerHTML = items
+  const html = items
     .map((m) => {
+      const id = esc(m.turn_id)
       const tools = (m.trace || [])
         .map((t, i) => {
           const key = m.turn_id + '-' + i
           const bad = ['error', 'failed'].includes(t.status)
-          return `<details data-key="${key}" ${opened.has(key) ? 'open' : ''}><summary class="tool-title">
+          return `<details data-key="${esc(key)}" ${opened.has(key) ? 'open' : ''}><summary class="tool-title">
         ${icon('wrench')}<span>${esc([t.server, t.tool].filter(Boolean).join(' · '))}</span>
         <small class="${bad ? 'error' : ''}">${esc(labels[t.status] || t.status)}</small>${icon('chevronDown')}
         </summary><pre>${esc([t.arguments, t.output].filter(Boolean).join('\n\n') || '没有额外输出')}</pre></details>`
@@ -164,62 +208,95 @@ function renderTurns(items, a = current()) {
         .join('')
       const from = sourceOf(m)
       const rewind = live
-        ? button('rollback', '回退', 'history', '', `data-id="${m.turn_id}" title="回到这条消息之前"`)
+        ? button('rollback', '回退', 'history', '', `data-id="${id}" title="回到这条消息之前"`)
         : ''
       const user =
         m.action === 'send'
-          ? `<div class="meta">${sender(m)}<small>${time(m.created_at)}</small>${rewind}</div>
+          ? `<div class="meta">${sender(m)}<small>${esc(time(m.created_at))}</small>${rewind}</div>
       <p class="q user${from ? ' ' + from : ''}">${esc(m.prompt)}</p>`
           : ''
       return `<article class="turn">${user}<div class="meta">${logo(a.backend)}<b>${esc(a.name)}</b>
       <small>${m.action === 'compact' ? '压缩会话 · ' : ''}${esc(labels[m.status] || m.status)}</small>
-      ${m.answer ? button('copy', '复制', 'copy', '', `data-id="${m.turn_id}"`) : ''}</div>
+      ${m.answer ? button('copy', '复制', 'copy', '', `data-id="${id}"`) : ''}</div>
       ${tools ? `<div class="tools">${tools}</div>` : ''}
       <p class="a${m.error ? ' error' : ''}">${esc(m.error?.message || m.answer || (m.status === 'running' ? '正在处理…' : ''))}</p></article>`
     })
     .join('')
+  put(thread, html)
 }
 // R5: the selected agent left the list. Keep its last view and never pick another agent.
-function lose(agent) {
-  state.missing = { agent, turns: state.turns }
+function lose(agent, turns = []) {
+  state.missing = { agent, turns }
   state.current = null
   state.session = null
+  state.sessions = null
   state.stamp = null
   state.last.delete(state.key)
   sessionStorage.removeItem('last-agent:' + state.key)
   tree.setCurrent(state.key, null)
   paint()
 }
-async function reload(id = current()?.agent_id, force = false) {
-  const request = ++seq
-  const key = state.key
-  const agents = await listAgents(key)
-  if (request !== seq) return
-  state.agents = agents
-  tree.update(key, agents)
-  if (!id) return state.missing || paint()
-  const a = agents.find((agent) => agent.agent_id === id)
+// What the page knew about an agent before it vanished.
+function known(key, id) {
+  if (key === state.key && current()?.agent_id === id) return { agent: current(), turns: state.turns }
+  return { agent: tree.find(key, id) || { agent_id: id, name: id, backend: '' }, turns: [] }
+}
+
+// Fetch everything a view needs without touching the page.
+// mode 'enter': first visit, fall back to the newest agent.
+// mode 'pick': the agent was chosen explicitly and must still exist.
+// mode 'list': refresh the list only.
+async function fetchView(key, id, mode) {
+  for (let attempt = 0; ; attempt++) {
+    const agents = await listAgents(key)
+    let agent = id ? agents.find((a) => a.agent_id === id) : null
+    if (!agent && mode === 'enter') agent = [...agents].sort(newestFirst)[0] || null
+    if (!agent) return { key, agents, agent: null, lost: mode === 'pick' && !!id }
+    try {
+      return { key, agents, agent, ...(await conversation(key, agent)) }
+    } catch (e) {
+      // The agent was closed or deleted between the list and its history.
+      if (e.code !== 'AGENT_NOT_FOUND' || attempt) throw e
+      if (mode !== 'enter') {
+        const rest = agents.filter((a) => a.agent_id !== agent.agent_id)
+        return { key, agents: rest, agent: null, lost: true }
+      }
+    }
+  }
+}
+async function conversation(key, agent) {
+  let session = agent.active_session_id
+  for (let tries = 0; tries < 3; tries++) {
+    const params = { agent_id: agent.agent_id }
+    const [sessions, history] = await Promise.all([
+      call('session/list', agent.backend, params, key),
+      call('agent/messages', agent.backend, { ...params, session_id: session, limit: 10000 }, key),
+    ])
+    if (sessions.active_session_id === history.session_id) return { sessions, history }
+    session = sessions.active_session_id
+  }
+  throw Error('会话正在切换，请稍后重试')
+}
+// Commit a fetched view in one step.
+function apply(view, force, gone) {
+  state.agents = view.agents
+  tree.update(view.key, view.agents)
+  if (view.lost) return lose(gone.agent, gone.turns)
+  const a = view.agent
   if (!a) {
-    const known = current()?.agent_id === id ? current() : tree.find(key, id)
-    return lose(known || { agent_id: id, name: id, backend: 'agy' })
+    state.current = null
+    state.session = null
+    state.sessions = null
+    state.stamp = null
+    tree.setCurrent(view.key, null)
+    return paint()
   }
   const changed = current()?.agent_id !== a.agent_id
-  if (changed) {
-    saveDraft()
-    state.session = null
-    thread.classList.remove('stale')
-    thread.innerHTML = '<p class="loading-line"><span class="spin"></span>加载对话…</p>'
-  }
   state.current = a
   state.missing = null
-  state.last.set(key, a.agent_id)
-  tree.setCurrent(key, a.agent_id)
-  const [sessions, history] = await Promise.all([
-    invoke('session/list'),
-    invoke('agent/messages', { session_id: a.active_session_id, limit: 10000 }),
-  ])
-  if (request !== seq) return
-  if (sessions.active_session_id !== history.session_id) return reload(a.agent_id, true)
+  state.last.set(view.key, a.agent_id)
+  tree.setCurrent(view.key, a.agent_id)
+  const { sessions, history } = view
   const switching = state.session !== history.session_id
   if (switching) {
     saveDraft()
@@ -237,46 +314,97 @@ async function reload(id = current()?.agent_id, force = false) {
     const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120
     state.stamp = stamp
     state.turns = history.items
+    state.sessions = sessions
     header(sessions)
     renderTurns(history.items)
     if (bottom || force || switching) thread.scrollTop = thread.scrollHeight
   }
 }
-// Switch projects in place. Only the address bar and the right side change.
-async function go(key, push = true) {
-  if (key !== state.key) {
-    saveDraft()
-    if (current()) sessionStorage.setItem('last-agent:' + state.key, current().agent_id)
-    state.key = key
-    setProjectKey(key)
-    if (push) history.pushState({ project: key }, '', '?project=' + encodeURIComponent(key))
-    Object.assign(state, { agents: [], current: null, missing: null, session: null, turns: [], stamp: null })
-    tree.setCurrent(key, null)
-    $('#bottom').hidden = true
-    $('#banner').innerHTML = ''
-    $('#chatbar').innerHTML = `${menu()}<div class="where">${place()}</div>`
-    thread.classList.remove('stale')
-    thread.innerHTML = '<p class="loading-line"><span class="spin"></span>加载项目…</p>'
-    document.title = here().name + ' · Agent Hub'
+function enter(key, push) {
+  if (state.key && current()) sessionStorage.setItem('last-agent:' + state.key, current().agent_id)
+  state.key = key
+  setProjectKey(key)
+  if (push) history.pushState({ project: key }, '', '?project=' + encodeURIComponent(key))
+  Object.assign(state, {
+    agents: [],
+    current: null,
+    missing: null,
+    session: null,
+    sessions: null,
+    turns: [],
+    stamp: null,
+  })
+  document.title = here().name + ' · Agent Hub'
+}
+// While a navigation runs, the old header, thread and composer stay visible but inert.
+function setBusy(on) {
+  navigating = on
+  main.classList.toggle('busy', on)
+  main.setAttribute('aria-busy', on)
+  for (const el of [$('#chatbar .where'), $('#chatbar .tools-r'), $('#banner'), thread, $('#bottom')])
+    if (el) el.inert = on
+}
+function trouble(error, key, id, retry) {
+  const name = id ? known(key, id).agent.name : project(key).name
+  state.trouble = { title: `无法打开「${name}」`, message: error.message, retry }
+  if (state.key) return renderBanner()
+  // Nothing was shown yet, so the failure takes the whole view.
+  put($('#chatbar'), menu())
+  put(
+    thread,
+    `<div class="center"><div class="box error" role="alert"><b>${esc(state.trouble.title)}</b><p>${esc(error.message)}</p>${button('retryNav', '重试', 'refresh', 'line small')}</div></div>`,
+  )
+}
+// Foreground navigation. Data is fetched first and committed in one step.
+async function navigate(key, id = null, { mode = 'pick', push = true } = {}) {
+  const token = ++nav
+  saveDraft()
+  setBusy(true)
+  const entering = key !== state.key
+  try {
+    const [operator, view] = await Promise.all([
+      entering || !state.operator ? post('operator/settings', {}, key) : state.operator,
+      fetchView(key, id, mode),
+    ])
+    if (token !== nav) return false
+    const gone = view.lost ? known(key, id) : null
+    if (entering) enter(key, push)
+    state.operator = operator
+    state.trouble = null
+    apply(view, true, gone)
+    return true
+  } catch (e) {
+    if (token !== nav) return false
+    trouble(e, key, id, () => navigate(key, id, { mode, push }))
+    return false
+  } finally {
+    if (token === nav) setBusy(false)
   }
-  const request = ++seq
-  const [operator, agents] = await Promise.all([post('operator/settings', {}), listAgents(key)])
-  if (request !== seq) return
-  state.operator = operator
-  state.agents = agents
-  tree.update(key, agents)
-  const want = state.last.get(key) || sessionStorage.getItem('last-agent:' + key)
-  const pick = agents.find((a) => a.agent_id === want) || tree.first(key)
-  if (pick) return reload(pick.agent_id, true)
-  paint()
+}
+const remembered = (key) => state.last.get(key) || sessionStorage.getItem('last-agent:' + key)
+const go = (key, push = true) => navigate(key, remembered(key), { mode: 'enter', push })
+const reload = (id = current()?.agent_id) =>
+  navigate(state.key, id || null, { mode: id ? 'pick' : 'list' })
+async function poll() {
+  if (!state.key || navigating || polling) return
+  polling = true
+  const token = nav,
+    key = state.key,
+    id = current()?.agent_id || null
+  try {
+    const view = await fetchView(key, id, id ? 'pick' : 'list')
+    if (token !== nav || navigating || key !== state.key || id !== (current()?.agent_id || null))
+      return
+    apply(view, false, view.lost ? known(key, id) : null)
+  } catch (e) {
+    notice(e.message, true)
+  } finally {
+    polling = false
+  }
 }
 async function select({ id, project }) {
-  document.body.classList.remove('open')
-  if (project !== state.key) {
-    state.last.set(project, id)
-    return go(project)
-  }
-  return reload(id, true)
+  setRail(false, false)
+  return navigate(project, id, { mode: 'pick' })
 }
 async function addAndOpen(path) {
   const added = await addProject(path)
@@ -287,35 +415,59 @@ async function addAndOpen(path) {
   await go(added.key)
 }
 async function changeSession(session_id) {
+  if (navigating) return
   if (session_id) await invoke('session/switch', { session_id })
   else await invoke('session/create')
-  await reload(undefined, true)
+  await reload()
 }
 async function rollback({ id }) {
+  if (navigating) return
   const session = state.session
   const result = await invoke('session/rollback', { turn_id: id })
   state.drafts.set(session, result.draft)
   if (session === state.session) {
     setDraft(result.draft)
-    await reload(undefined, true)
+    await reload()
     draft.focus()
     notice('已回到这条消息之前。已运行的文件操作会保留。')
   }
 }
 async function send() {
   const prompt = draft.value
-  if (!prompt.trim() || !current() || current().status === 'running') return
+  if (navigating || !prompt.trim() || !current() || current().status === 'running') return
   const session = state.session
   await invoke('agent/send', { prompt, wait: false })
   if (session === state.session && draft.value === prompt) setDraft('')
-  await reload(undefined, true)
+  await reload()
+}
+// Phone layout: the rail is a drawer. The page behind it is inert while it is open.
+function setRail(open, focus = true) {
+  const was = document.body.classList.contains('open')
+  document.body.classList.toggle('open', open)
+  $('#menu')?.setAttribute('aria-expanded', open)
+  main.inert = open && phone()
+  if (!focus || was === open) return
+  if (open) ($('#agents .agent.active') || $('#rail .project-row'))?.focus()
+  else $('#menu')?.focus()
 }
 
 // Quota strip: lowest 5-hour remaining per backend. A lower weekly remaining gets a flag.
+const pct = (value) => {
+  const n = Number(value)
+  return Number.isFinite(n) ? Math.min(100, Math.max(0, Math.round(n))) : null
+}
 const windows = (u, minutes) =>
   u.buckets.flatMap((g) => g.windows.filter((w) => w.duration_minutes === minutes))
-const lowest = (list) => (list.length ? Math.min(...list.map((w) => w.remaining_pct)) : null)
-const tone = (pct) => (pct == null ? '' : pct <= 0 ? 'danger' : pct < 25 ? 'warn' : '')
+const lowest = (list) => {
+  const values = list.map((w) => pct(w.remaining_pct)).filter((v) => v != null)
+  return values.length ? Math.min(...values) : null
+}
+function summary(u) {
+  const five = lowest(windows(u, 300))
+  const week = lowest(windows(u, 10080))
+  return { five, week, shown: five ?? week, warn: week != null && five != null && week < five }
+}
+const tone = (value) => (value == null ? '' : value <= 0 ? 'danger' : value < 25 ? 'warn' : '')
 const pad = (n) => String(n).padStart(2, '0')
 // AGY reports ISO text, Codex reports epoch seconds. Both render in local time.
 const toDate = (v) => (v == null || v === '' ? null : new Date(typeof v === 'number' ? v * 1000 : v))
@@ -330,7 +482,8 @@ function resets(value) {
   if (!d || isNaN(d)) return value ? String(value) : ''
   return `${day(d)} ${time(d)} 重置`
 }
-const period = (m) => (m === 10080 ? '每周' : m === 300 ? '5 小时' : m ? m / 60 + ' 小时' : '当前周期')
+const period = (m) =>
+  m === 10080 ? '每周' : m === 300 ? '5 小时' : Number.isFinite(m) && m > 0 ? m / 60 + ' 小时' : '当前周期'
 function usageItem(b) {
   const u = state.usage[b]
   const name = title(b)
@@ -338,13 +491,10 @@ function usageItem(b) {
     return `<span class="qs-item"><span class="qs-label">${name}<b>…</b></span><span class="bar skel"></span></span>`
   if (u.error)
     return `<span class="qs-item is-error"><span class="qs-label">${name}<b>失败</b></span><span class="bar"><i style="width:0"></i></span></span>`
-  const five = lowest(windows(u, 300))
-  const week = lowest(windows(u, 10080))
-  const shown = five ?? week
-  const flag =
-    week != null && five != null && week < five
-      ? `<span class="wk" title="每周剩余 ${week}%，低于 5 小时剩余">周 ${week}%</span>`
-      : ''
+  const { week, shown, warn } = summary(u)
+  const flag = warn
+    ? `<span class="wk" title="每周剩余 ${week}%，低于 5 小时剩余">周 ${week}%</span>`
+    : ''
   return `<span class="qs-item"><span class="qs-label">${name}<b>${shown == null ? '—' : shown + '%'}</b></span>
     <span class="qs-bar"><span class="bar ${tone(shown)}"><i style="width:${shown ?? 0}%"></i></span>${flag}</span></span>`
 }
@@ -355,10 +505,10 @@ function usageRows(u) {
         `<div class="qp-group">${esc(g.name)}</div>` +
         [...g.windows]
           .sort((x, y) => (x.duration_minutes || 0) - (y.duration_minutes || 0))
-          .map(
-            (w) =>
-              `<div class="qp-row"><span>${period(w.duration_minutes)}</span><span class="bar ${tone(w.remaining_pct)}"><i style="width:${w.remaining_pct}%"></i></span><b class="${tone(w.remaining_pct)}">${w.remaining_pct}%</b><small>${esc(resets(w.resets_at))}</small></div>`,
-          )
+          .map((w) => {
+            const value = pct(w.remaining_pct)
+            return `<div class="qp-row"><span>${period(Number(w.duration_minutes))}</span><span class="bar ${tone(value)}"><i style="width:${value ?? 0}%"></i></span><b class="${tone(value)}">${value == null ? '—' : value + '%'}</b><small>${esc(resets(w.resets_at))}</small></div>`
+          })
           .join(''),
     )
     .join('')
@@ -374,7 +524,7 @@ function usageDetail(b) {
     meta = stamp(u.updated_at) + ' 更新'
     body = usageRows(u)
   }
-  return `<section class="qp-sec" data-backend="${b}"><div class="qp-sec-head">${logo(b)}${title(b)}<small>${meta}</small></div>${body}</section>`
+  return `<section class="qp-sec" data-backend="${esc(b)}"><div class="qp-sec-head">${logo(b)}${title(b)}<small>${esc(meta)}</small></div>${body}</section>`
 }
 function renderUsage() {
   const bad = engines.some((b) => state.usage[b]?.error)
@@ -384,12 +534,14 @@ function renderUsage() {
     const u = state.usage[b]
     if (!u) return title(b) + ' 更新中'
     if (u.error) return title(b) + ' 更新失败'
-    const five = lowest(windows(u, 300))
-    return title(b) + (five == null ? ' 暂无 5 小时数据' : ` 5 小时剩余 ${five}%`)
+    const { five, week, warn } = summary(u)
+    const head = five == null ? ' 暂无 5 小时数据' : ` 5 小时剩余 ${five}%`
+    return title(b) + head + (warn ? `，每周剩余 ${week}%，低于 5 小时剩余` : '')
   })
-  card.setAttribute('aria-label', `额度：${said.join('，')}。查看明细`)
+  card.setAttribute('aria-label', `额度：${said.join('；')}。查看明细`)
   $('#quotaBody').innerHTML = engines.map(usageDetail).join('')
 }
+// The panel opens upward from the strip, so its height is limited by the space above it.
 function placeUsage() {
   const pop = $('#quotaPop'),
     r = $('#usage').getBoundingClientRect()
@@ -397,6 +549,7 @@ function placeUsage() {
   pop.style.width = width + 'px'
   pop.style.left = Math.max(8, Math.min(r.left, innerWidth - width - 8)) + 'px'
   pop.style.bottom = innerHeight - r.top + 6 + 'px'
+  pop.style.maxHeight = Math.max(120, Math.min(560, r.top - 14)) + 'px'
 }
 async function refresh() {
   if (refreshing) return
@@ -421,7 +574,7 @@ async function refresh() {
 async function init() {
   const registry = await post('operator/projects', {})
   state.projects = registry.projects
-  tree ??= projectTree({ load: listAgents, labels })
+  tree ??= projectTree({ load: (key) => listAgents(key, background), labels })
   tree.setProjects(registry.projects)
   const start = registry.projects.some((p) => p.key === projectKey) ? projectKey : registry.default
   history.replaceState({ project: start }, '')
@@ -433,30 +586,30 @@ const actions = {
     reload,
     go,
     addAndOpen,
-    created: async (id) => {
+    rail: setRail,
+    created: (id) => {
       tree.clearSearch()
-      await reload(id, true)
+      return navigate(state.key, id, { mode: 'pick' })
     },
-    closed: () => {
-      state.current = null
-      state.session = null
-      state.stamp = null
-      tree.setCurrent(state.key, null)
-      return reload()
-    },
+    closed: () => navigate(state.key, null, { mode: 'list' }),
+    // Details may act only on the agent and project they were opened for.
+    token: () => nav,
+    still: (key, id, token) =>
+      token === nav && !navigating && key === state.key && current()?.agent_id === id,
   }),
   refresh,
   rollback,
   send,
   select,
-  menu: () => document.body.classList.toggle('open'),
+  menu: () => setRail(!document.body.classList.contains('open')),
   pickOther: () => {
-    if (phone()) document.body.classList.add('open')
+    if (phone()) setRail(true)
     else $('#agents .agent')?.focus()
   },
-  stop: () => invoke('agent/cancel'),
+  stop: () => (navigating ? null : invoke('agent/cancel')),
   newSession: () => changeSession(),
   retry: () => init(),
+  retryNav: () => state.trouble?.retry(),
   copy: async ({ id }) => {
     const turns = state.missing ? state.missing.turns : state.turns
     await navigator.clipboard.writeText(turns.find((t) => t.turn_id === id).answer)
@@ -471,12 +624,15 @@ document.addEventListener('click', (e) => {
   if (fn) guarded(() => fn(control.dataset), control.tagName === 'BUTTON' ? control : null)
 })
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && document.body.classList.contains('open'))
-    document.body.classList.remove('open')
+  if (e.key === 'Escape') {
+    // An open quota panel closes first; the rail stays.
+    if ($('#quotaPop').matches(':popover-open')) return
+    if (document.body.classList.contains('open')) setRail(false)
+  }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName)
   if (e.key === '/' && !typing && !$('#drawer').open) {
     e.preventDefault()
-    if (phone()) document.body.classList.add('open')
+    if (phone()) setRail(true, false)
     $('#filter').focus()
   }
 })
@@ -487,10 +643,11 @@ $('#quotaPop').addEventListener('beforetoggle', (e) => {
 })
 window.addEventListener('resize', () => {
   if ($('#quotaPop').matches(':popover-open')) placeUsage()
+  if (!phone() && document.body.classList.contains('open')) setRail(false, false)
 })
 window.addEventListener('popstate', () => {
   const key = new URLSearchParams(location.search).get('project') || history.state?.project
-  if (key && key !== state.key) guarded(() => go(key, false))
+  if (key && key !== state.key) go(key, false)
 })
 draft.oninput = () => setDraft(draft.value)
 draft.onkeydown = (e) => {
@@ -500,7 +657,10 @@ draft.onkeydown = (e) => {
   }
 }
 init().catch((e) => {
-  thread.innerHTML = `<div class="center"><div class="box error">${esc(e.message)} ${button('retry', '重试', 'refresh', 'line small')}</div></div>`
+  put(
+    thread,
+    `<div class="center"><div class="box error">${esc(e.message)} ${button('retry', '重试', 'refresh', 'line small')}</div></div>`,
+  )
 })
 window.addEventListener('pagehide', () => {
   if (!state.key) return
@@ -516,14 +676,9 @@ setInterval(refresh, usageEvery)
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && Date.now() - lastRefresh >= usageEvery) refresh()
 })
-setInterval(async () => {
-  if (!state.operator || polling || document.hidden || $('#drawer').open) return
-  polling = true
-  try {
-    await reload()
-  } catch (e) {
-    notice(e.message, true)
-  } finally {
-    polling = false
-  }
+setInterval(() => {
+  if (!document.hidden && !$('#drawer').open) poll()
 }, 2500)
+setInterval(() => {
+  if (!document.hidden && tree) tree.refreshOpen()
+}, 30 * 1000)

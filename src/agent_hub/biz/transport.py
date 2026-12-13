@@ -311,6 +311,11 @@ def http_app(
                     domain, op, body.get("backend"), body.get("params"), source="mcp"
                 )
             return JSONResponse(result)
+        except asyncio.CancelledError:
+            if projects.runner.shutting_down:
+                exc = HubError("SERVICE_DRAINING", "服务正在停机，请求已中止。")
+                return JSONResponse(failure(exc), status_code=_error_status(exc))
+            raise
         except Exception as exc:
             return JSONResponse(failure(exc), status_code=_error_status(exc))
 
@@ -377,6 +382,11 @@ def http_app(
                     domain, op, body.get("backend"), body.get("params"), source="console"
                 )
             return JSONResponse(result)
+        except asyncio.CancelledError:
+            if projects.runner.shutting_down:
+                exc = HubError("SERVICE_DRAINING", "服务正在停机，请求已中止。")
+                return JSONResponse(failure(exc), status_code=_error_status(exc))
+            raise
         except Exception as exc:
             return JSONResponse(failure(exc), status_code=_error_status(exc))
 

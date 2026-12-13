@@ -1,5 +1,6 @@
 """Shared application operations for the MCP and first-party local console."""
 
+import asyncio
 import inspect
 import time
 from collections.abc import Callable
@@ -37,7 +38,7 @@ from ..logic.tool_policy import (
 )
 from .access import Access
 from .events import EventBus
-from .runner import Runner, _agent_summary_payload
+from .runner import Runner, _agent_summary_payload, _await_cancellable
 from .runtime import driver, plan_for, require_files, verify_file_tools
 
 AgentOp = Literal[
@@ -654,14 +655,29 @@ class Service:
             try:
                 plan = plan_for(self.store, self.store.agent(agent_id))
                 cli = driver(self.store, backend, agent_id)
-                branch = await cli.rewind(plan, row["previous"], row["native_turn"])
+                branch = await _await_cancellable(
+                    cli.rewind(plan, row["previous"], row["native_turn"]),
+                    self.runner.shutdown_event,
+                )
+                if self.runner.shutting_down:
+                    raise HubError("SERVICE_DRAINING", "服务正在停机，回退已中止，原对话保持不变")
                 self.store.restore(row, branch)
                 return {
                     "session_id": row["session_id"],
                     "draft": row["prompt"],
                     "turn_id": turn_id,
                 }
+            except asyncio.CancelledError:
+                if self.runner.shutting_down:
+                    raise HubError(
+                        "SERVICE_DRAINING", "服务正在停机，回退已中止，原对话保持不变"
+                    ) from None
+                raise
             except HubError as exc:
+                if self.runner.shutting_down or exc.code == "SERVICE_DRAINING":
+                    raise HubError(
+                        "SERVICE_DRAINING", "服务正在停机，回退已中止，原对话保持不变"
+                    ) from exc
                 raise HubError(
                     "ROLLBACK_UNAVAILABLE", f"{backend} 无法回退，对话保持原状。{exc}"
                 ) from exc

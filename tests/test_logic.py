@@ -1080,7 +1080,7 @@ async def test_workspace_errors_non_utf8_and_isolation(paths, tmp_path, monkeypa
     with monkeypatch.context() as mp:
         mp.setattr(
             workspace.subprocess,
-            "run",
+            "Popen",
             lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("no git")),
         )
         p_nogit = workspace.snapshot(project)
@@ -1088,9 +1088,9 @@ async def test_workspace_errors_non_utf8_and_isolation(paths, tmp_path, monkeypa
 
     with monkeypatch.context() as mp:
         mp.setattr(
-            workspace.subprocess,
-            "run",
-            lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("git", 1)),
+            workspace.subprocess.Popen,
+            "communicate",
+            lambda self, *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("git", 1)),
         )
         p_timeout = workspace.snapshot(project)
         assert p_timeout.snapshot is None and "超时" in p_timeout.reason

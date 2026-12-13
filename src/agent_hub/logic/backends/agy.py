@@ -19,8 +19,10 @@ from .base import Backend, DeltaOp, ProjectionOp, Result, TraceSpliceOp, describ
 from .rpc import (
     Rpc,
     converge_process_group,
+    get_loop_reap_deadline,
     get_loop_shutdown_deadline,
     register_owned_pgid,
+    release_owned_pgid,
     signal_owned_pgid,
     track_cleanup,
 )
@@ -209,6 +211,8 @@ class Agy(Backend):
                 if proc.returncode is None or signal_owned_pgid(pgid, 0):
                     cleanup = track_cleanup(self._cleanup_command(proc, pgid))
                     await asyncio.shield(cleanup)
+                else:
+                    release_owned_pgid(pgid)
             out_text = stdout.decode(errors="replace")
             if proc.returncode:
                 err_file.seek(0)
@@ -224,18 +228,30 @@ class Agy(Backend):
     @staticmethod
     async def _cleanup_command(proc: asyncio.subprocess.Process, pgid: int) -> None:
         loop = asyncio.get_running_loop()
-        if proc.returncode is None:
-            # Stateless one-shot agy CLI (models/usage) ignores SIGTERM/SIGINT/SIGHUP;
-            # kill its process group immediately so shutdown/teardown does not stall.
-            signal_owned_pgid(pgid, signal.SIGKILL)
-            with suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
-            await converge_process_group(pgid, deadline=loop.time(), kill_sent=True)
-        else:
-            sd = get_loop_shutdown_deadline(loop)
-            deadline = min(loop.time() + 1.5, sd) if sd is not None else loop.time() + 1.5
-            await converge_process_group(pgid, deadline=deadline)
+        try:
+            if proc.returncode is None:
+                # Stateless one-shot agy CLI (models/usage) ignores SIGTERM/SIGINT/SIGHUP;
+                # kill its process group immediately so shutdown/teardown does not stall.
+                signal_owned_pgid(pgid, signal.SIGKILL)
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+                await converge_process_group(
+                    pgid,
+                    deadline=loop.time(),
+                    reap_deadline=get_loop_reap_deadline(loop),
+                    kill_sent=True,
+                )
+            else:
+                sd = get_loop_shutdown_deadline(loop)
+                deadline = min(loop.time() + 1.5, sd) if sd is not None else loop.time() + 1.5
+                await converge_process_group(
+                    pgid,
+                    deadline=deadline,
+                    reap_deadline=get_loop_reap_deadline(loop),
+                )
+        finally:
+            release_owned_pgid(pgid)
 
     async def usage(self):
         return parse_usage(await self.command("usage"))

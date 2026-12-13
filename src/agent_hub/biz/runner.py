@@ -28,7 +28,10 @@ from ..logic.backends.base import (
 from ..logic.backends.rpc import (
     clear_loop_shutdown_deadline,
     drain_cleanups,
+    get_loop_reap_deadline,
+    get_loop_shutdown_deadline,
     kill_remaining_owned_pgids,
+    owned_pgids_snapshot,
     set_loop_shutdown_deadline,
     signal_owned_pgid,
 )
@@ -36,7 +39,14 @@ from ..logic.common import Engine, HubError, Object
 from ..logic.sessions import Sessions
 from ..logic.sessions import now as sessions_now
 from ..logic.tool_policy import Plan, spec_digest
-from ..logic.workspace import BUDGET_SEC, TIMEOUT_REASON, Probe, compare, snapshot
+from ..logic.workspace import (
+    BUDGET_SEC,
+    SHUTDOWN_REASON,
+    TIMEOUT_REASON,
+    Probe,
+    compare,
+    snapshot,
+)
 from .events import EventBus
 from .runtime import driver, plan_for, require_files
 
@@ -147,19 +157,52 @@ async def _run_bounded(func: Callable[..., Any], *args: Any, timeout: float) -> 
     return await asyncio.wait_for(future, timeout=timeout)
 
 
-async def _safe_snapshot(project: Path) -> Probe:
+async def _safe_snapshot(
+    project: Path,
+    *,
+    budget: float | None = None,
+    stop_event: threading.Event | None = None,
+) -> Probe:
+    eff_budget = WORKSPACE_TIMEOUT_SEC if budget is None else budget
     try:
-        return await _run_bounded(snapshot, project, timeout=WORKSPACE_TIMEOUT_SEC)
+        if stop_event is not None or budget is not None:
+            try:
+                return await _run_bounded(
+                    lambda: snapshot(project, budget=eff_budget, stop_event=stop_event),
+                    timeout=eff_budget,
+                )
+            except TypeError:
+                return await _run_bounded(snapshot, project, timeout=eff_budget)
+        return await _run_bounded(snapshot, project, timeout=eff_budget)
     except TimeoutError:
+        if stop_event is not None and stop_event.is_set():
+            return Probe(reason=SHUTDOWN_REASON)
         return Probe(reason=TIMEOUT_REASON)
     except Exception:
         return Probe(reason="工作区检测异常，未检测工作区变化")
 
 
-async def _safe_compare(project: Path, before: Probe) -> tuple[list[str] | None, str | None]:
+async def _safe_compare(
+    project: Path,
+    before: Probe,
+    *,
+    budget: float | None = None,
+    stop_event: threading.Event | None = None,
+) -> tuple[list[str] | None, str | None]:
+    eff_budget = WORKSPACE_TIMEOUT_SEC if budget is None else budget
     try:
-        return await _run_bounded(compare, project, before, timeout=WORKSPACE_TIMEOUT_SEC)
+        if stop_event is not None or budget is not None:
+            try:
+                return await _run_bounded(
+                    lambda: compare(project, before, budget=eff_budget, stop_event=stop_event),
+                    timeout=eff_budget,
+                )
+            except TypeError:
+                return await _run_bounded(compare, project, before, timeout=eff_budget)
+        return await _run_bounded(compare, project, before, timeout=eff_budget)
     except TimeoutError:
+        if stop_event is not None and stop_event.is_set():
+            return None, SHUTDOWN_REASON
         return None, TIMEOUT_REASON
     except Exception:
         return None, "工作区检测异常，未检测工作区变化"
@@ -497,9 +540,12 @@ class Runner:
         self._draining = False
         self._shutting_down = False
         self._shutdown_event = asyncio.Event()
+        self._shutdown_hard_killed = asyncio.Event()
+        self._workspace_stop = threading.Event()
         self._shutdown_deadline: float | None = None
         self._turn_shutdown_deadline: float | None = None
         self._shutdown_kick_task: asyncio.Task[None] | None = None
+        self._shutdown_watchdog_task: asyncio.Task[None] | None = None
         self._shutdown_begin_hooks: list[Callable[[], None]] = []
         self._shutdown_wait_hooks: list[Callable[[], Awaitable[None]]] = []
         self._reaper_stop = asyncio.Event()
@@ -516,6 +562,14 @@ class Runner:
     @property
     def draining(self) -> bool:
         return self._draining
+
+    @property
+    def shutting_down(self) -> bool:
+        return self._shutting_down
+
+    @property
+    def shutdown_event(self) -> asyncio.Event:
+        return self._shutdown_event
 
     @property
     def interrupt_wait_sec(self) -> float:
@@ -644,10 +698,23 @@ class Runner:
             remaining = deadline - self._clock()
             if remaining <= 0:
                 raise HubError("CANCEL_TIMEOUT", "等待旧回合收敛超时，未启动新回合")
+            done_waiter = asyncio.create_task(wait_for_owner.done_event.wait())
+            shutdown_waiter = asyncio.create_task(self._shutdown_event.wait())
             try:
-                await asyncio.wait_for(wait_for_owner.done_event.wait(), timeout=remaining)
-            except TimeoutError as exc:
-                raise HubError("CANCEL_TIMEOUT", "等待旧回合收敛超时，未启动新回合") from exc
+                done, _ = await asyncio.wait(
+                    {done_waiter, shutdown_waiter},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for t in (done_waiter, shutdown_waiter):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(done_waiter, shutdown_waiter, return_exceptions=True)
+            if self._draining or self._shutting_down:
+                raise HubError("SERVICE_DRAINING", "服务正在发布排空或即将重启，暂停接收新操作")
+            if done_waiter not in done:
+                raise HubError("CANCEL_TIMEOUT", "等待旧回合收敛超时，未启动新回合")
 
     async def acquire_exclusive(
         self,
@@ -1738,9 +1805,12 @@ class Runner:
             session = store.session(agent_id, job["session_id"])
             deny_write = bool(agent.get("deny_write"))
             if deny_write:
-                before = await _await_cancellable(
-                    self._snapshot_fn(store.paths.project), handle.cancel_event
+                snap_coro = (
+                    _safe_snapshot(store.paths.project, stop_event=self._workspace_stop)
+                    if self._snapshot_fn is _safe_snapshot
+                    else self._snapshot_fn(store.paths.project)
                 )
+                before = await _await_cancellable(snap_coro, handle.cancel_event)
 
             async def on_bind_session(tid: str) -> None:
                 last_exc: BaseException | None = None
@@ -1883,7 +1953,7 @@ class Runner:
             self._publish_final_projection_diff(live, final_answer, final_trace)
 
             changed, note = (
-                await self._compare_fn(store.paths.project, before)
+                await self._compare_for_finish(store.paths.project, before)
                 if deny_write and before is not None
                 else (None, None)
             )
@@ -2101,12 +2171,69 @@ class Runner:
                     slot.owner = handle
                     self._start_close_pooled(slot, slot.pooled, release_handle=handle)
 
+    async def _compare_for_finish(
+        self, project: Path, before: Probe
+    ) -> tuple[list[str] | None, str | None]:
+        """Run final deny_write workspace check bounded by shutdown watchdog without cancelling FINALIZING."""
+        loop = asyncio.get_running_loop()
+        if self._shutdown_hard_killed.is_set() or (
+            self._shutdown_deadline is not None and loop.time() >= self._shutdown_deadline
+        ):
+            return None, SHUTDOWN_REASON
+        if self._compare_fn is _safe_compare:
+            budget = WORKSPACE_TIMEOUT_SEC
+            if self._shutdown_deadline is not None:
+                rem = self._shutdown_deadline - loop.time()
+                if rem <= 0:
+                    return None, SHUTDOWN_REASON
+                budget = min(budget, rem)
+            coro = _safe_compare(project, before, budget=budget, stop_event=self._workspace_stop)
+        else:
+            coro = self._compare_fn(project, before)
+        compare_task = asyncio.create_task(coro)
+        kill_waiter = asyncio.create_task(self._shutdown_hard_killed.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {compare_task, kill_waiter}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if compare_task in done:
+                return compare_task.result()
+            # Watchdog fired (all owned git PGIDs already SIGKILLed & _workspace_stop set):
+            # record incomplete workspace check with SHUTDOWN_REASON while preserving FINALIZING commit.
+            self._workspace_stop.set()
+            compare_task.cancel()
+            with suppress(BaseException):
+                await asyncio.wait_for(compare_task, timeout=0.2)
+            return None, SHUTDOWN_REASON
+        finally:
+            if not kill_waiter.done():
+                kill_waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await kill_waiter
+
+    async def _shutdown_watchdog(self, deadline: float) -> None:
+        """Process-layer hard guarantee launched at begin_shutdown(); independent of HTTP & lifespan."""
+        loop = asyncio.get_running_loop()
+        while True:
+            sd = get_loop_shutdown_deadline(loop)
+            target = min(deadline, sd) if sd is not None else deadline
+            remaining = target - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.05, remaining))
+        # Deadline reached: unconditionally SIGKILL every service-owned process group (turns,
+        # pre-existing cancel_tasks, EXCLUSIVE thread/fork/compact, probes, idle slots, workspace git).
+        self._workspace_stop.set()
+        self._shutdown_hard_killed.set()
+        for pgid in owned_pgids_snapshot():
+            signal_owned_pgid(pgid, signal.SIGKILL)
+
     def begin_shutdown(self, *, grace_sec: float | None = None) -> None:
         """Single synchronous, idempotent shutdown entry called from signal / Server.handle_exit.
 
-        Computes the shared shutdown deadline once, stops intake/reaps, closes SSE streams, wakes
-        wait_turn() and HTTP probe handlers, cancels in-flight probes, and immediately schedules
-        concurrent native cancel on active turns plus concurrent close on all idle slots.
+        Computes the shared shutdown deadline once, starts the independent process-layer watchdog,
+        stops intake/reaps, closes SSE streams, wakes wait_turn()/acquire_turn()/HTTP probes, and
+        immediately schedules concurrent native cancel on active turns plus concurrent close on idle slots.
         """
         first = not self._shutting_down
         self._draining = True
@@ -2128,17 +2255,25 @@ class Runner:
         self._shutdown_deadline = now + budget
         self._turn_shutdown_deadline = now + budget
         set_loop_shutdown_deadline(self._shutdown_deadline, loop)
+        if self._shutdown_watchdog_task is None:
+            self._shutdown_watchdog_task = asyncio.create_task(
+                self._shutdown_watchdog(self._shutdown_deadline)
+            )
         if self._shutdown_kick_task is None:
             self._shutdown_kick_task = asyncio.create_task(self._kick_shutdown_convergence(budget))
 
     async def shutdown(self, *, grace_sec: float = 3.0) -> None:
-        """Single converged async teardown sharing one deadline across turns, probes, and idle slots."""
+        """Single converged async teardown sharing one deadline and one post-SIGKILL reap window."""
         loop = asyncio.get_running_loop()
         self.begin_shutdown(grace_sec=grace_sec)
         now = loop.time()
         if self._shutdown_deadline is None:
             self._shutdown_deadline = now + grace_sec
             set_loop_shutdown_deadline(self._shutdown_deadline, loop)
+        if self._shutdown_watchdog_task is None:
+            self._shutdown_watchdog_task = asyncio.create_task(
+                self._shutdown_watchdog(self._shutdown_deadline)
+            )
         if self._turn_shutdown_deadline is None:
             self._turn_shutdown_deadline = now + grace_sec
         else:
@@ -2195,12 +2330,18 @@ class Runner:
                 waiters.append(reaper_task)
             await asyncio.gather(*waiters, return_exceptions=True)
 
-            # Final concurrent sweep for any slots released after turns finished, then SIGKILL stragglers.
+            # Final concurrent sweep for any slots released after turns finished, sharing one reap window.
             await _converge_idle_and_closes()
             await drain_cleanups()
-            await kill_remaining_owned_pgids()
+            await kill_remaining_owned_pgids(reap_deadline=get_loop_reap_deadline(loop))
 
             # Final single-flight compensation pass for any remaining dirty_finish entries.
             await self.flush_all_dirty_once(force=True)
         finally:
+            if self._shutdown_watchdog_task is not None:
+                if not self._shutdown_watchdog_task.done():
+                    self._shutdown_watchdog_task.cancel()
+                with suppress(BaseException):
+                    await self._shutdown_watchdog_task
+                self._shutdown_watchdog_task = None
             clear_loop_shutdown_deadline(loop)

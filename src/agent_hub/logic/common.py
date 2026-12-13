@@ -11,19 +11,25 @@ type Object = dict[str, Any]
 type Engine = Literal["agy", "codex"]
 
 
+_TOKEN_RE = re.compile(r"(?i)(?:bearer\s+|sk-|ya29\.|eyJ)[\w./+_=-]{8,}")
+_KV_RE = re.compile(
+    r'(?i)"?(?:(?<!\w)\w*token|account\w*|authorization|api[_-]?key|password|email|cookie)"?\s*[:=]\s*("[^"]*"|[^,\s]+)'
+)
+_EMAIL_PAT = r"(?<![\w.+-])[\w.+-]+@[\w.-]+(?:\+[\w.+-]+@[\w.-]+)*"
+_EMAIL_RE = re.compile(_EMAIL_PAT)
+_NET_RE = re.compile(
+    rf"{_EMAIL_PAT}|\b(?:\d{{1,3}}\.){{3}}\d{{1,3}}\b|(?:[a-fA-F0-9]{{0,4}}:){{3,}}[a-fA-F0-9:]+"
+)
+
+
 def safe(text: str) -> str:
     """Keep diagnostics and tool traces free of common authentication and account data."""
-    text = re.sub(r"(?i)(?:bearer\s+|sk-|ya29\.|eyJ)[\w./+_=-]{8,}", "[redacted]", text)
-    text = re.sub(
-        r'(?i)"?(?:\w*token|account\w*|authorization|api[_-]?key|password|email|cookie)"?\s*[:=]\s*("[^"]*"|[^,\s]+)',
-        "[redacted]",
-        text,
-    )
-    return re.sub(
-        r"[\w.+-]+@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[a-fA-F0-9]{0,4}:){3,}[a-fA-F0-9:]+",
-        "[redacted]",
-        text,
-    )
+    text = _TOKEN_RE.sub("[redacted]", text)
+    text = _KV_RE.sub("[redacted]", text)
+    text = _NET_RE.sub("[redacted]", text)
+    if "@" in text:
+        text = _EMAIL_RE.sub("[redacted]", text)
+    return text
 
 
 class HubError(Exception):

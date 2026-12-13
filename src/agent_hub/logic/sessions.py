@@ -86,14 +86,19 @@ def _agent(row: sqlite3.Row, *, idle: bool = False) -> Record:
     return result
 
 
+_TURN_COLS_NO_TRACE = (
+    "turn_id, agent_id, session_id, action, prompt, status, answer, usage, "
+    "error, workspace_changed, workspace_note, source, created_at, finished_at"
+)
+_TURN_COLS_WITH_TRACE = f"{_TURN_COLS_NO_TRACE}, trace"
+
+
 def _turn(row: sqlite3.Row, include_trace: bool = True) -> Record:
     result = dict(row)
-    result.pop("pid")
-    result.pop("previous")
-    result.pop("native_turn")
-    result.pop("cancel_requested")
+    for col in ("pid", "previous", "native_turn", "cancel_requested"):
+        result.pop(col, None)
     if not include_trace:
-        result.pop("trace")
+        result.pop("trace", None)
     for name in ("trace", "error", "usage", "workspace_changed"):
         if result.get(name) is not None:
             result[name] = json.loads(result[name])
@@ -328,7 +333,8 @@ class Sessions(Store):
 
     def turn(self, agent_id: str, turn_id: str) -> Record:
         row = self.db.execute(
-            "SELECT * FROM turns WHERE agent_id=? AND turn_id=?", (agent_id, turn_id)
+            f"SELECT {_TURN_COLS_WITH_TRACE} FROM turns WHERE agent_id=? AND turn_id=?",
+            (agent_id, turn_id),
         ).fetchone()
         if row is None:
             raise HubError("TURN_NOT_FOUND", "No such turn for this agent.")
@@ -338,7 +344,8 @@ class Sessions(Store):
         """Return the latest turn in the agent's active (or given) session, without prompt/trace."""
         sid = session_id if session_id is not None else self.agent(agent_id)["active_session_id"]
         row = self.db.execute(
-            "SELECT * FROM turns WHERE agent_id=? AND session_id=? ORDER BY rowid DESC LIMIT 1",
+            f"SELECT {_TURN_COLS_NO_TRACE} FROM turns WHERE agent_id=? AND session_id=? "
+            "ORDER BY rowid DESC LIMIT 1",
             (agent_id, sid),
         ).fetchone()
         if row is None:
@@ -356,18 +363,22 @@ class Sessions(Store):
         include_trace: bool,
     ) -> Record:
         agent = self.agent(agent_id)
+        cols = _TURN_COLS_WITH_TRACE if include_trace else _TURN_COLS_NO_TRACE
         if turn_id:
-            turn = self.turn(agent_id, turn_id)
-            if not include_trace:
-                turn.pop("trace")
-            if session_id and turn["session_id"] != session_id:
+            row = self.db.execute(
+                f"SELECT {cols} FROM turns WHERE agent_id=? AND turn_id=?",
+                (agent_id, turn_id),
+            ).fetchone()
+            if row is None:
+                raise HubError("TURN_NOT_FOUND", "No such turn for this agent.")
+            if session_id and row["session_id"] != session_id:
                 raise HubError("TURN_NOT_FOUND", "No such turn in this session.")
-            return {"items": [turn]}
+            return {"items": [_turn(row, include_trace)]}
         sid = session_id or agent["active_session_id"]
         self.session(agent_id, sid)
         rows = self.db.execute(
-            """SELECT * FROM turns WHERE agent_id=? AND session_id=?
-               ORDER BY created_at DESC LIMIT ?""",
+            f"""SELECT {cols} FROM turns WHERE agent_id=? AND session_id=?
+                ORDER BY created_at DESC LIMIT ?""",
             (agent_id, sid, limit),
         ).fetchall()
         return {"session_id": sid, "items": [_turn(row, include_trace) for row in reversed(rows)]}
@@ -388,11 +399,25 @@ class Sessions(Store):
         # A completed turn may still be shutting down the CLI. Do not cancel cleanup.
         return row is not None and bool(row[0])
 
-    def progress(self, turn_id: str, *, answer: str, trace: list[Record]) -> None:
+    def progress(
+        self,
+        turn_id: str,
+        *,
+        answer: str,
+        trace: list[Record] | str | None = None,
+    ) -> None:
+        if trace is None:
+            self.db.execute(
+                """UPDATE turns SET answer=?
+                   WHERE turn_id=? AND status='running'""",
+                (answer, turn_id),
+            )
+            return
+        payload = trace if isinstance(trace, str) else json.dumps(trace)
         self.db.execute(
             """UPDATE turns SET answer=?, trace=?
                WHERE turn_id=? AND status='running'""",
-            (answer, json.dumps(trace), turn_id),
+            (answer, payload, turn_id),
         )
 
     def finish(

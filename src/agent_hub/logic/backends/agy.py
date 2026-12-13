@@ -76,8 +76,6 @@ class _Projection:
             tid = u.get("toolCallId")
             item = self.tools.get(tid)
             if item is None:
-                if len(self.tools) >= 128:
-                    return False
                 item = {"tool": "tool", "status": "running", "arguments": "", "output": ""}
                 self.tools[tid] = item
             if title := u.get("title") or u.get("toolName"):

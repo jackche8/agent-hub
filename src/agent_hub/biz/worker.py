@@ -77,8 +77,9 @@ class _ProgressReporter:
             self._pending = None
             self._last_trace = trace
             return True
+        trace_payload = encoded if encoded != self._last_sent[1] else None
         try:
-            self._store.progress(self._key, answer=answer, trace=trace)
+            self._store.progress(self._key, answer=answer, trace=trace_payload)
         except sqlite3.Error as exc:
             if _is_lock_error(exc):
                 if schedule_retry and not self._closed and self._timer is None:

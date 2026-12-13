@@ -1799,7 +1799,7 @@ async def test_codex_empty_non_final_exception_and_late_commentary():
     assert [(t["kind"], t["output"]) for t in turn.trace] == [("message", "shown full")]
 
 
-async def test_codex_tools_cap_and_rpc_item_started(paths):
+async def test_codex_tools_unbounded_and_rpc_item_started(paths):
     import sys
 
     from agent_hub.logic.backends.codex import Turn
@@ -1855,21 +1855,28 @@ async def test_codex_tools_cap_and_rpc_item_started(paths):
     assert snaps[1][1][0]["status"] == "completed" and len(snaps[1][1][0]["output"]) == 4096
     assert len(turn.trace) == 2 and turn.trace[1]["status"] == "error"
 
-    # Independent caps: 128 tools + 32 displaced messages (merged chronologically, up to 160 total)
-    # so switching candidates never evicts an already-visible running or completed tool.
-    for existing_tools, complete_before_switch in ((126, False), (127, False), (127, True)):
-        cap = Turn("thr-cap", "turn-cap")
+    # Unbounded trace: tools and displaced messages are all kept chronologically without count cap,
+    # so switching candidates or exceeding 128 tools never evicts already-visible entries.
+    for existing_tools, complete_before_switch in (
+        (126, False),
+        (127, False),
+        (127, True),
+        (135, False),
+    ):
+        unbounded = Turn("thr-unbounded", "turn-unbounded")
         for i in range(existing_tools):
-            cap.started({"type": "commandExecution", "id": f"cmd-{i}", "command": f"echo {i}"})
-        cap.delta("cand-a", "A")
+            unbounded.started(
+                {"type": "commandExecution", "id": f"cmd-{i}", "command": f"echo {i}"}
+            )
+        unbounded.delta("cand-a", "A")
         last_id = f"cmd-{existing_tools}"
-        cap.started(
+        unbounded.started(
             {"type": "commandExecution", "id": last_id, "command": f"echo {existing_tools}"}
         )
-        assert cap.trace[-1]["arguments"] == f"echo {existing_tools}"
-        assert cap.trace[-1]["status"] == "running"
+        assert unbounded.trace[-1]["arguments"] == f"echo {existing_tools}"
+        assert unbounded.trace[-1]["status"] == "running"
         if complete_before_switch:
-            cap.item(
+            unbounded.item(
                 {
                     "type": "commandExecution",
                     "id": last_id,
@@ -1878,15 +1885,15 @@ async def test_codex_tools_cap_and_rpc_item_started(paths):
                     "aggregatedOutput": "final-out",
                 }
             )
-        cap.delta(
+        unbounded.delta(
             "cand-f", "F"
         )  # Displaces A before last_id chronologically; last_id stays visible.
-        assert len(cap.trace) == existing_tools + 2
-        assert cap.trace[-2]["kind"] == "message" and cap.trace[-2]["output"] == "A"
-        assert cap.trace[-1]["arguments"] == f"echo {existing_tools}"
+        assert len(unbounded.trace) == existing_tools + 2
+        assert unbounded.trace[-2]["kind"] == "message" and unbounded.trace[-2]["output"] == "A"
+        assert unbounded.trace[-1]["arguments"] == f"echo {existing_tools}"
         if not complete_before_switch:
-            assert cap.trace[-1]["status"] == "running"
-            cap.item(
+            assert unbounded.trace[-1]["status"] == "running"
+            unbounded.item(
                 {
                     "type": "commandExecution",
                     "id": last_id,
@@ -1895,35 +1902,82 @@ async def test_codex_tools_cap_and_rpc_item_started(paths):
                     "aggregatedOutput": "final-out",
                 }
             )
-        assert cap.trace[-1]["status"] == "completed" and cap.trace[-1]["output"] == "final-out"
-        # Tool beyond independent cap 128 is ignored.
-        if existing_tools == 127:
-            cap.started({"type": "commandExecution", "id": "cmd-over", "command": "echo over"})
-            assert len(cap.trace) == 129
+        assert (
+            unbounded.trace[-1]["status"] == "completed"
+            and unbounded.trace[-1]["output"] == "final-out"
+        )
+        # Additional tools beyond 128 via both started() and direct item() are retained.
+        unbounded.started({"type": "commandExecution", "id": "cmd-over", "command": "echo over"})
+        unbounded.item(
+            {
+                "type": "commandExecution",
+                "id": "cmd-direct",
+                "command": "echo direct",
+                "status": "completed",
+                "aggregatedOutput": "direct-out",
+            }
+        )
+        assert len(unbounded.trace) == existing_tools + 4
+        assert unbounded.trace[-2]["arguments"] == "echo over"
+        assert unbounded.trace[-1]["output"] == "direct-out"
 
-    # Independent message cap of 32 keeps the earliest 32 displaced messages while preserving all 128 tools.
-    full_cap = Turn("thr-full", "turn-full")
-    for i in range(132):
-        full_cap.started({"type": "commandExecution", "id": f"tool-{i}", "command": f"run {i}"})
-    full_cap.delta("msg-0", "a" * 5000)
-    for i in range(1, 40):
-        full_cap.delta(f"msg-{i}", f"text-{i}")
-    full_cap.item(
+    # >128 tools and >32 displaced messages are all kept in chronological order; describe() still truncates.
+    full = Turn("thr-full", "turn-full")
+    for i in range(129):
+        full.started({"type": "commandExecution", "id": f"tool-{i}", "command": f"run {i}"})
+    full.item(
         {
             "type": "commandExecution",
-            "id": "tool-127",
-            "command": "run 127",
+            "id": "tool-129",
+            "command": "run 129",
             "status": "completed",
-            "aggregatedOutput": "done-127",
+            "aggregatedOutput": "direct-129",
         }
     )
-    tools_in_trace = [e for e in full_cap.trace if e["kind"] != "message"]
-    msgs_in_trace = [e for e in full_cap.trace if e["kind"] == "message"]
-    assert len(tools_in_trace) == 128 and tools_in_trace[-1]["output"] == "done-127"
-    assert len(msgs_in_trace) == 32
+    full.delta("msg-0", "a" * 5000)
+    expected_tail: list[tuple[str, str]] = [("message", "a" * 4096)]
+    for i in range(1, 40):
+        full.delta(f"msg-{i}", f"text-{i}")
+        if i < 39:
+            expected_tail.append(("message", f"text-{i}"))
+        if i <= 5:
+            tid = 129 + i
+            full.started({"type": "commandExecution", "id": f"tool-{tid}", "command": f"run {tid}"})
+            expected_tail.append(("commandExecution", f"run {tid}"))
+    full.item(
+        {
+            "type": "commandExecution",
+            "id": "tool-0",
+            "command": "run 0",
+            "status": "completed",
+            "aggregatedOutput": "done-0",
+        }
+    )
+    full.item(
+        {
+            "type": "commandExecution",
+            "id": "tool-134",
+            "command": "run 134",
+            "status": "completed",
+            "aggregatedOutput": "done-134",
+        }
+    )
+    tools_in_trace = [e for e in full.trace if e["kind"] != "message"]
+    msgs_in_trace = [e for e in full.trace if e["kind"] == "message"]
+    assert len(tools_in_trace) == 135
+    assert tools_in_trace[0]["output"] == "done-0"
+    assert tools_in_trace[129]["output"] == "direct-129"
+    assert tools_in_trace[-1]["output"] == "done-134"
+    assert len(msgs_in_trace) == 39
     assert len(msgs_in_trace[0]["output"]) == 4096
-    assert [m["output"] for m in msgs_in_trace[1:]] == [f"text-{i}" for i in range(1, 32)]
-    assert len(full_cap.trace) == 160 and full_cap.answer() == "text-39"
+    assert [m["output"] for m in msgs_in_trace[1:]] == [f"text-{i}" for i in range(1, 39)]
+    assert len(full.trace) == 174 and full.answer() == "text-39"
+    # Verify exact chronological interleaving of tools and displaced messages.
+    actual_tail = [
+        (e["kind"], e["output"] if e["kind"] == "message" else e["arguments"])
+        for e in full.trace[130:]
+    ]
+    assert actual_tail == expected_tail
 
     # Real Rpc._read forwards item/started notifications rather than dropping them.
     fake_server = paths.project / "fake_codex_rpc.py"
@@ -2212,7 +2266,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
             assert turn["error"]["code"] == expected_code
             assert turn["answer"] == "abc"
 
-    # 3. Concurrent tool streaming, truncation, 128 cap, pre-boundary error propagation, and cancel.
+    # 3. Concurrent tool streaming, truncation, unbounded trace, pre-boundary error propagation, and cancel.
     class FakeAgyRpc:
         drain_updates = Rpc.drain_updates
 
@@ -2352,21 +2406,47 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     assert imm_exc.value.code == "CLI_RPC_ERROR"
     assert imm_snaps == ["abc"]
 
-    # 128 tool cap in project_events keeps existing toolCallId updatable.
+    # Unbounded tools in project_events: >128 tool calls are all retained in order and updatable; describe() still truncates.
     many = [
-        {"sessionUpdate": "tool_call", "toolCallId": f"id-{i}", "title": f"t-{i}"}
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": f"id-{i}",
+            "title": f"t-{i}",
+            **({"rawInput": "a" * 5000} if i == 0 else {}),
+        }
         for i in range(135)
     ]
-    many.append(
-        {
-            "sessionUpdate": "tool_call_update",
-            "toolCallId": "id-0",
-            "status": "completed",
-            "rawOutput": "ok",
-        }
+    many.extend(
+        [
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "id-0",
+                "status": "completed",
+                "rawOutput": "ok-0",
+            },
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "id-134",
+                "status": "completed",
+                "rawOutput": "z" * 5000,
+            },
+        ]
     )
-    capped = project_events(many, "end_turn")
-    assert len(capped.trace) == 128 and capped.trace[0]["status"] == "completed"
+    unbounded = project_events(many, "end_turn")
+    assert len(unbounded.trace) == 135
+    assert [e["tool"] for e in unbounded.trace] == [f"t-{i}" for i in range(135)]
+    assert unbounded.trace[0]["status"] == "completed" and unbounded.trace[0]["output"] == "ok-0"
+    assert len(unbounded.trace[0]["arguments"]) == 4096
+    assert unbounded.trace[134]["status"] == "completed"
+    assert len(unbounded.trace[134]["output"]) == 4096
+    from agent_hub.logic.backends.agy import _Projection
+
+    live = _Projection()
+    for i, u in enumerate(many[:135]):
+        assert live.apply(u) is True
+        if i in (0, 127, 128, 134):
+            tr = live.trace()
+            assert len(tr) == i + 1 and tr[0]["tool"] == "t-0" and tr[-1]["tool"] == f"t-{i}"
 
     # Cancel sends session/cancel and keeps already streamed chunk.
     c_rel = asyncio.Event()
@@ -2407,47 +2487,62 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
     with closing(Sessions(paths)) as store:
         aid = (await Service(store).agent_create("codex", name="Stream"))["agent_id"]
 
-        # 1. B4: SQLite write lock during timer flush does NOT mark snapshot sent; retries and recovers.
+        # 1. B4: SQLite write lock during timer flush does NOT mark snapshot sent; retries and recovers
+        #    (including pending trace changes followed by text-only deltas using the same trace reference).
         store.db.execute("PRAGMA busy_timeout=30")
         with store.write():
             lock_tid = store.reserve(aid, "lock", "send")
         real_progress = store.progress
         lock_failed = asyncio.Event()
         lock_recovered = asyncio.Event()
+        recovered_trace_arg: list[object] = []
 
-        def watch_progress(turn_id, *, answer, trace):
+        def watch_progress(turn_id, *, answer, trace=None):
             try:
                 real_progress(turn_id, answer=answer, trace=trace)
             except sqlite3.OperationalError:
                 lock_failed.set()
                 raise
             if turn_id == lock_tid and answer == "AB":
+                recovered_trace_arg.append(trace)
                 lock_recovered.set()
 
         monkeypatch.setattr(store, "progress", watch_progress)
+        t_lock_1 = [{"tool": "grep", "status": "running", "arguments": "a", "output": ""}]
+        t_lock_2 = [{"tool": "grep", "status": "completed", "arguments": "a", "output": "ok"}]
         reporter = worker._ProgressReporter(store, lock_tid, interval=0.04)
-        reporter("A", [])
-        assert store.turn(aid, lock_tid)["answer"] == "A"
+        reporter("A", t_lock_1)
+        snap_a = store.turn(aid, lock_tid)
+        assert snap_a["answer"] == "A" and snap_a["trace"] == t_lock_1
 
         with closing(sqlite3.connect(paths.directory / "hub.db", isolation_level=None)) as locker:
             locker.execute("BEGIN IMMEDIATE")
-            reporter("AB", [])
+            reporter("A", t_lock_2)
             await asyncio.wait_for(lock_failed.wait(), timeout=2)
-            assert store.turn(aid, lock_tid)["answer"] == "A"
-            # Release lock -> scheduled retry automatically writes "AB" without being treated as sent.
+            # Text delta arrives while locked with the same t_lock_2 object; failed t_lock_2 must NOT be dropped.
+            reporter("AB", t_lock_2)
+            snap_mid = store.turn(aid, lock_tid)
+            assert snap_mid["answer"] == "A" and snap_mid["trace"] == t_lock_1
+            # Release lock -> scheduled retry writes BOTH "AB" and t_lock_2.
             locker.execute("COMMIT")
         await asyncio.wait_for(lock_recovered.wait(), timeout=2)
-        assert store.turn(aid, lock_tid)["answer"] == "AB"
+        snap_ab = store.turn(aid, lock_tid)
+        assert snap_ab["answer"] == "AB" and snap_ab["trace"] == t_lock_2
+        assert isinstance(recovered_trace_arg[0], str)
 
         # close(flush=True) under lock fails gracefully and never prevents store.finish() from completing.
         with closing(sqlite3.connect(paths.directory / "hub.db", isolation_level=None)) as locker:
             locker.execute("BEGIN IMMEDIATE")
-            reporter("ABC", [])
+            reporter("ABC", t_lock_2)
             reporter.close(flush=True)  # Must not raise OperationalError.
             locker.execute("COMMIT")
         store.finish(lock_tid, "cancelled")
         done_lock = store.turn(aid, lock_tid)
-        assert done_lock["status"] == "cancelled" and done_lock["answer"] == "AB"
+        assert (
+            done_lock["status"] == "cancelled"
+            and done_lock["answer"] == "AB"
+            and done_lock["trace"] == t_lock_2
+        )
         store.db.execute("PRAGMA busy_timeout=5000")
 
         # 1b. Non-lock sqlite3.Error stops progress retries immediately without blocking store.finish().
@@ -2455,7 +2550,7 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
             ro_tid = store.reserve(aid, "readonly", "send")
         ro_attempts = 0
 
-        def fail_readonly(turn_id, *, answer, trace):
+        def fail_readonly(turn_id, *, answer, trace=None):
             nonlocal ro_attempts
             ro_attempts += 1
             raise sqlite3.OperationalError("attempt to write a readonly database")
@@ -2470,7 +2565,7 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
         store.finish(ro_tid, "error", error={"code": "TURN_FAILED", "message": "x"})
         assert store.turn(aid, ro_tid)["status"] == "error"
 
-        # 2. Deferred serialization: 128-entry trace burst of 200 updates inside window serializes only on flush.
+        # 2. Single serialization + no trace rewrite during text-only flushes.
         with store.write():
             perf_tid = store.reserve(aid, "perf", "send")
         big_trace = [
@@ -2485,19 +2580,79 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
             dumps_calls += 1
             return real_dumps(obj, *a, **kw)
 
+        sql_log: list[str] = []
+
+        def trace_sql(stmt: str) -> None:
+            if stmt.startswith("UPDATE turns"):
+                sql_log.append(stmt)
+
         with monkeypatch.context() as mp:
             mp.setattr(worker.json, "dumps", spy_dumps)
             mp.setattr(store, "progress", real_progress)
-            now = [0.0]
-            perf_rep = worker._ProgressReporter(store, perf_tid, interval=0.3, clock=lambda: now[0])
-            perf_rep("tok-0", big_trace)
-            after_first = dumps_calls
-            assert after_first <= 2
-            for i in range(1, 200):
-                perf_rep(f"tok-{i}", big_trace)
-            assert dumps_calls == after_first
-            perf_rep.close(flush=True)
-            assert dumps_calls == after_first + 1
+            store.db.set_trace_callback(trace_sql)
+            try:
+                now = [0.0]
+                perf_rep = worker._ProgressReporter(
+                    store, perf_tid, interval=0.3, clock=lambda: now[0]
+                )
+                perf_rep("tok-0", big_trace)
+                assert dumps_calls == 1
+                assert len(sql_log) == 1 and "trace=" in sql_log[0]
+                assert store.turn(aid, perf_tid)["answer"] == "tok-0"
+                assert len(store.turn(aid, perf_tid)["trace"]) == 128
+
+                # 199 text-only updates inside throttle window: zero json.dumps, zero DB writes.
+                sql_log.clear()
+                for i in range(1, 200):
+                    perf_rep(f"tok-{i}", big_trace)
+                assert dumps_calls == 1 and not sql_log
+
+                # Timer flush for text-only delta: zero json.dumps, SQL updates answer ONLY (no trace column).
+                now[0] += 0.5
+                assert perf_rep._timer is not None
+                perf_rep._timer.cancel()
+                perf_rep._on_timer()
+                assert dumps_calls == 1
+                assert (
+                    len(sql_log) == 1 and "SET answer=" in sql_log[0] and "trace=" not in sql_log[0]
+                )
+                snap_text = store.turn(aid, perf_tid)
+                assert snap_text["answer"] == "tok-199" and len(snap_text["trace"]) == 128
+
+                # New list object with identical content: serialized once to compare, still skips rewriting trace.
+                sql_log.clear()
+                now[0] += 0.5
+                perf_rep("tok-200", list(big_trace))
+                assert dumps_calls == 2
+                assert (
+                    len(sql_log) == 1 and "SET answer=" in sql_log[0] and "trace=" not in sql_log[0]
+                )
+                assert store.turn(aid, perf_tid)["answer"] == "tok-200"
+
+                # Trace changed: serialized exactly once (no double dumps in Sessions.progress) and writes trace.
+                sql_log.clear()
+                now[0] += 0.5
+                bigger_trace = [
+                    *big_trace,
+                    {"tool": "extra", "status": "running", "arguments": "", "output": ""},
+                ]
+                perf_rep("tok-201", bigger_trace)
+                assert dumps_calls == 3
+                assert len(sql_log) == 1 and "trace=" in sql_log[0]
+                assert len(store.turn(aid, perf_tid)["trace"]) == 129
+
+                # Final text-only flush via close(flush=True): zero json.dumps, no trace rewrite.
+                sql_log.clear()
+                perf_rep("tok-202", bigger_trace)
+                perf_rep.close(flush=True)
+                assert dumps_calls == 3
+                assert (
+                    len(sql_log) == 1 and "SET answer=" in sql_log[0] and "trace=" not in sql_log[0]
+                )
+                snap_end = store.turn(aid, perf_tid)
+                assert snap_end["answer"] == "tok-202" and len(snap_end["trace"]) == 129
+            finally:
+                store.db.set_trace_callback(None)
         store.finish(perf_tid, "completed", answer="done", trace=[])
 
         # 3. Throttle burst coalescing, no-op skip, late-write guard (event-driven, zero fixed sleep).
@@ -2566,9 +2721,10 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
             and done["usage"] == {"total": 10}
         )
 
-        # Late callback and direct store.progress cannot overwrite finished turn.
+        # Late callback and direct store.progress (both full and answer-only) cannot overwrite finished turn.
         captured_cb["fn"]("LATE_CB", [{"tool": "bad"}])
         real_progress(tid, answer="LATE_DIRECT", trace=[{"tool": "bad"}])
+        real_progress(tid, answer="LATE_ANS_ONLY", trace=None)
         assert store.turn(aid, tid) == done
 
         # 4. Cancel, timeout (TURN_TIMEOUT), HubError, RuntimeError, and recover() all preserve partial progress.
@@ -2732,3 +2888,184 @@ async def test_agent_timing_fields_across_sessions_and_sources(paths, monkeypatc
         store.restore(row, None)
         store.release(aid)
         assert service.agent_get("codex", aid)["last_finished_at"] == t2_done["finished_at"]
+
+
+def _elapsed(fn, *args) -> float:
+    import time
+
+    t0 = time.perf_counter()
+    fn(*args)
+    return time.perf_counter() - t0
+
+
+def test_safe_linear_and_no_narrowing():
+    import random
+    import re
+
+    from agent_hub.logic.backends.base import describe
+    from agent_hub.logic.common import _EMAIL_RE, _KV_RE, _NET_RE, _TOKEN_RE, safe
+
+    old_pats = (
+        re.compile(r"(?i)(?:bearer\s+|sk-|ya29\.|eyJ)[\w./+_=-]{8,}"),
+        re.compile(
+            r'(?i)"?(?:\w*token|account\w*|authorization|api[_-]?key|password|email|cookie)"?\s*[:=]\s*("[^"]*"|[^,\s]+)'
+        ),
+        re.compile(
+            r"[\w.+-]+@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[a-fA-F0-9]{0,4}:){3,}[a-fA-F0-9:]+"
+        ),
+    )
+
+    def mask_redacted(text: str, pats: tuple[re.Pattern[str], ...]) -> list[bool]:
+        redacted = [False] * len(text)
+        cur = text
+        idx_map: list[int | None] = list(range(len(text)))
+        for pat in pats:
+            out_str: list[str] = []
+            out_map: list[int | None] = []
+            last = 0
+            for m in pat.finditer(cur):
+                out_str.append(cur[last : m.start()])
+                out_map.extend(idx_map[last : m.start()])
+                for pos in range(m.start(), m.end()):
+                    orig = idx_map[pos]
+                    if orig is not None:
+                        redacted[orig] = True
+                out_str.append("[redacted]")
+                out_map.extend([None] * len("[redacted]"))
+                last = m.end()
+            out_str.append(cur[last:])
+            out_map.extend(idx_map[last:])
+            cur, idx_map = "".join(out_str), out_map
+        return redacted
+
+    # Must keep mid-word redaction (e.g., myaccount_id=x, my_access_token=x) and cover all old spans.
+    adversarial = [
+        "myaccount_id=x",
+        "my_access_token=x",
+        '"myaccount_id": "secret"',
+        '"my_access_token": "secret"',
+        'x"token": "secret"',
+        "foo_password=bar baz_api-key=123 qux_api_key=abc my_cookie=sid",
+        "user1@a.com+user2@b.com+user3@c.com",
+        "fe80::1:2user@host.com",
+        "10.0.0.1@host.com",
+        "a.10.0.0.1.b@host.com",
+        "Authorization: Bearer abcdef123456 sk-abcdefgh1234 ya29.abcdefgh1234 eyJabcdefgh1234",
+        "mailto:alice+tag@example.org 192.168.0.1 2001:db8::1",
+    ]
+    assert "x" not in safe("myaccount_id=x") and "[redacted]" in safe("myaccount_id=x")
+    assert safe("my_access_token=x") == "[redacted]"
+
+    rng = random.Random(2026)
+    tokens = [
+        "my",
+        "foo_",
+        '"token"',
+        "token",
+        "account_id",
+        "myaccount_id",
+        "my_access_token",
+        "authorization",
+        "api_key",
+        "api-key",
+        "password",
+        "email",
+        "cookie",
+        "secret",
+        '"val 1"',
+        "bearer abcdef123456",
+        "sk-1234567890",
+        "ya29.abcdefghij",
+        "eyJabcdefgh",
+        "user@host.com",
+        "a+b.c-d@sub.example.com",
+        "10.0.0.1",
+        "fe80::1:2",
+        "plainword",
+    ]
+    seps = [" ", "\n", ", ", "=", ":", ": ", "+", ";"]
+    random_cases = []
+    for _ in range(500):
+        n = rng.randint(2, 10)
+        random_cases.append(
+            "".join(rng.choice(tokens) + (rng.choice(seps) if i < n - 1 else "") for i in range(n))
+        )
+    new_pats = (_TOKEN_RE, _KV_RE, _NET_RE, _EMAIL_RE)
+    for sample in (*adversarial, *random_cases):
+        old_mask = mask_redacted(sample, old_pats)
+        new_mask = mask_redacted(sample, new_pats)
+        assert not any(o and not n for o, n in zip(old_mask, new_mask, strict=True)), (
+            f"narrowed on {sample!r}"
+        )
+
+    # describe() must redact BEFORE truncating to 4096 so a secret straddling the boundary never leaks.
+    boundary_secret = ("a " * 2046) + "sk-1234567890secret"
+    desc = describe(boundary_secret)
+    assert len(desc) == 4096 and "sk-" not in desc and desc.endswith("[red")
+
+    # Linear runtime on 4096-char and 1MB continuous non-whitespace inputs (previously ~64ms at 4096).
+    for payload in ("x" * 4096, ("token" * 820)[:4096], ("a+b" * 1366)[:4096]):
+        assert safe(payload) == payload
+        # Best of three keeps a scheduler pause from failing a linear run (old code took ~64ms).
+        best = min(_elapsed(safe, payload) for _ in range(3))
+        assert best < 0.02
+
+    big_1mb = "x" * 1_000_000
+    assert safe(big_1mb) == big_1mb
+    assert min(_elapsed(safe, big_1mb) for _ in range(2)) < 2.0
+
+
+async def test_no_trace_select(paths, monkeypatch):
+    import re
+
+    from agent_hub.logic import sessions as sessions_mod
+
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        aid = (await service.agent_create("codex", name="NoTrace"))["agent_id"]
+
+        with store.write():
+            tid = store.reserve(aid, "p1", "send")
+        store.finish(tid, "completed", answer="done", trace=[{"tool": "fs_read", "status": "ok"}])
+
+        # Replace stored trace with invalid JSON sentinel to prove include_trace=False and last_turn never read/parse it.
+        store.db.execute("UPDATE turns SET trace='NOT-JSON' WHERE turn_id=?", (tid,))
+        sql_log: list[str] = []
+        loaded_inputs: list[str] = []
+        real_loads = sessions_mod.json.loads
+
+        def spy_loads(s, *a, **kw):
+            loaded_inputs.append(str(s))
+            return real_loads(s, *a, **kw)
+
+        store.db.set_trace_callback(sql_log.append)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(sessions_mod.json, "loads", spy_loads)
+                no_trace_single = service.agent_messages(
+                    "codex", aid, turn_id=tid, include_trace=False
+                )["items"][0]
+                assert "trace" not in no_trace_single and no_trace_single["answer"] == "done"
+                turn_selects = [s for s in sql_log if "FROM turns" in s]
+                assert turn_selects and not re.search(
+                    r"\btrace\b", turn_selects[-1].split("FROM", 1)[0]
+                )
+
+                sql_log.clear()
+                no_trace_list = service.agent_messages("codex", aid, include_trace=False)["items"]
+                assert len(no_trace_list) == 1 and "trace" not in no_trace_list[0]
+                turn_selects = [s for s in sql_log if "FROM turns" in s]
+                assert turn_selects and not re.search(
+                    r"\btrace\b", turn_selects[-1].split("FROM", 1)[0]
+                )
+
+                sql_log.clear()
+                lt = store.last_turn(aid)
+                assert lt is not None and "trace" not in lt and lt["answer"] == "done"
+                turn_selects = [s for s in sql_log if "FROM turns" in s]
+                assert turn_selects and not re.search(
+                    r"\btrace\b", turn_selects[-1].split("FROM", 1)[0]
+                )
+                assert "NOT-JSON" not in loaded_inputs
+        finally:
+            store.db.set_trace_callback(None)

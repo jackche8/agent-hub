@@ -24,7 +24,7 @@ import { behind, imageFailed, imageGap, keepOnly, markdown, overdue } from './ma
 import { drawers } from './drawers.js'
 import { entryOf, layout, size, traceHTML } from './trace.js'
 import { choose, forget, keepOnly as keepFolds, measure, partHTML, resize, setNewest } from './fold.js'
-import { TITLE_RETRY, begin, commit, connect, halt, queue, retry, scope } from './live.js'
+import { RESTART, TITLE_RETRY, begin, commit, connect, halt, queue, retry, scope } from './live.js'
 
 document
   .querySelectorAll('[data-icon]')
@@ -465,6 +465,7 @@ function stopTitles() {
 // owned; the same agent again keeps its last view until the new snapshot.
 function watch(key, agent = null) {
   stream?.close()
+  stopRestart()
   const id = agent?.agent_id || null
   const s = { key, id, boot: null, epoch: 0, loading: false }
   for (const l of lists.values()) halt(l)
@@ -488,11 +489,25 @@ function watch(key, agent = null) {
   stream = s
   return s
 }
-// The server restarted after the stream connected: a new stream, then new snapshots.
-const restart = () => watch(state.key, current())
+// A snapshot came from another server instance than the stream (one restarted between them):
+// a new stream, then new snapshots. While they keep differing, each new stream waits longer.
+// A snapshot that matches its stream clears the wait (takeList, takeConversation); a stream
+// that connects again loads everything anew, in place of a pending restart.
+let restarts = 0,
+  restartTimer = 0
+function restart() {
+  if (restartTimer) return
+  const wait = RESTART[Math.min(restarts++, RESTART.length - 1)]
+  restartTimer = setTimeout(() => watch(state.key, current()), wait)
+}
+function stopRestart() {
+  clearTimeout(restartTimer)
+  restartTimer = 0
+}
 function heard(s, type, data) {
   if (type === 'connected' || type === 'resync') {
-    if (type === 'connected') s.boot = data.boot_id
+    if (type === 'connected') Object.assign(s, { boot: data.boot_id, from: data.seq })
+    stopRestart()
     s.epoch++
     // A navigation loads the view it opened the stream for, and again if it reconnected meanwhile.
     return resync(s.loading ? s.key : null)
@@ -542,6 +557,7 @@ async function syncList(l) {
 }
 // A list snapshot anchors its scope; the events that waited for it apply on top.
 function takeList(l, res) {
+  restarts = 0
   l.agents = res.agents
   l.seq = res.sync_seq
   const pending = commit(l)
@@ -674,6 +690,7 @@ function showConversation({ sessions, history }) {
 }
 // The conversation snapshot anchors its scope; the events that waited for it apply on top.
 function takeConversation({ sessions, history }) {
+  restarts = 0
   conv.session = history.session_id
   conv.sessionSeq = sessions.sync_seq
   conv.msgSeq = history.sync_seq
@@ -834,7 +851,8 @@ async function whole(id) {
 // mode 'pick': the agent was chosen explicitly and must still exist.
 // mode 'list': the lists only.
 async function look(key, id, mode, mine) {
-  let renew = false
+  let renew = false,
+    carried = null
   for (let attempt = 0; attempt < 4; attempt++) {
     const hint = id ? tree.find(key, id) || { agent_id: id } : null
     const reuse = !renew && stream?.key === key && stream.id === id && stream.boot
@@ -846,7 +864,11 @@ async function look(key, id, mode, mine) {
     const epoch = s.epoch,
       ls = engines.map((b) => listOf(key, b)),
       gens = ls.map(begin)
-    const res = await Promise.all(engines.map((b) => call('agent/list', b, {}, key)))
+    // Lists loaded for the stream before hold for this one if it missed no event after them:
+    // it connected at or before their sync_seq (one sequence per server instance).
+    const kept = carried?.boot === s.boot && s.from <= carried.seq
+    const res = kept ? carried.res : await Promise.all(engines.map((b) => call('agent/list', b, {}, key)))
+    carried = null
     if (!mine()) return null
     // The server restarted after the stream connected.
     if (res.some((r) => r.boot_id !== s.boot)) {
@@ -861,6 +883,7 @@ async function look(key, id, mode, mine) {
     // The turns of another agent need a stream of their own.
     if (agent.agent_id !== s.id) {
       id = agent.agent_id
+      carried = { res, boot: s.boot, seq: Math.min(...res.map((r) => r.sync_seq)) }
       continue
     }
     conv.backend = agent.backend

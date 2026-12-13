@@ -13,7 +13,7 @@ from ..logic import claude_presets
 from ..logic.common import Engine, HubError, Object
 from ..logic.desktop import confirm_desktop
 from ..logic.mcp_catalog import discover, read_catalog, workspace_conflict
-from ..logic.sessions import Sessions
+from ..logic.sessions import Sessions, TraceMode
 from ..logic.tool_policy import (
     BUILTINS,
     NATIVE_FILE_TOOLS,
@@ -557,9 +557,12 @@ class Service:
         session_id: Label | None = None,
         turn_id: Label | None = None,
         limit: Annotated[int, Field(ge=1, le=10000)] = 200,
-        include_trace: bool = True,
+        include_trace: TraceMode = True,
+        before: Label | None = None,
     ):
-        raw = self.store.messages(agent_id, session_id, turn_id, limit, include_trace)
+        raw = self.store.messages(
+            agent_id, session_id, turn_id, limit, include_trace, before=before
+        )
         overlaid, meta = self.runner.overlay_messages_sync(
             self._slot_key(agent_id), raw, include_trace=include_trace
         )

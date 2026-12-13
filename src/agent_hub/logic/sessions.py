@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 from datetime import UTC, datetime
+from typing import Literal
 
 from .common import HubError, Paths
 from .common import Object as Record
@@ -91,17 +92,33 @@ _TURN_COLS_NO_TRACE = (
     "error, workspace_changed, workspace_note, source, created_at, finished_at"
 )
 _TURN_COLS_WITH_TRACE = f"{_TURN_COLS_NO_TRACE}, trace"
+TraceMode = Literal["outline"] | bool
+_OUTLINE_TOOL_KEYS = ("kind", "id", "tool", "server", "status", "at")
+_OUTLINE_MESSAGE_KEYS = ("kind", "id", "tool", "server", "status", "at", "output")
 
 
-def _turn(row: sqlite3.Row, include_trace: bool = True) -> Record:
+def outline_trace(trace: list[Record]) -> list[Record]:
+    """Project trace entries to lightweight outline form (omitting tool arguments/output)."""
+    out: list[Record] = []
+    for entry in trace:
+        if not isinstance(entry, dict):
+            continue
+        keys = _OUTLINE_MESSAGE_KEYS if entry.get("kind") == "message" else _OUTLINE_TOOL_KEYS
+        out.append({k: entry[k] for k in keys if k in entry})
+    return out
+
+
+def _turn(row: sqlite3.Row, include_trace: TraceMode = True) -> Record:
     result = dict(row)
     for col in ("pid", "previous", "native_turn", "cancel_requested"):
         result.pop(col, None)
-    if not include_trace:
+    if include_trace is False:
         result.pop("trace", None)
     for name in ("trace", "error", "usage", "workspace_changed"):
         if result.get(name) is not None:
             result[name] = json.loads(result[name])
+    if include_trace == "outline" and isinstance(result.get("trace"), list):
+        result["trace"] = outline_trace(result["trace"])
     return result
 
 
@@ -416,10 +433,13 @@ class Sessions(Store):
         session_id: str | None,
         turn_id: str | None,
         limit: int,
-        include_trace: bool,
+        include_trace: TraceMode,
+        before: str | None = None,
     ) -> Record:
+        if turn_id and before:
+            raise HubError("INVALID_PARAMS", "turn_id 与 before 不能同时指定")
         agent = self.agent(agent_id)
-        cols = _TURN_COLS_WITH_TRACE if include_trace else _TURN_COLS_NO_TRACE
+        cols = _TURN_COLS_NO_TRACE if include_trace is False else _TURN_COLS_WITH_TRACE
         if turn_id:
             row = self.db.execute(
                 f"SELECT {cols} FROM turns WHERE agent_id=? AND turn_id=?",
@@ -432,12 +452,40 @@ class Sessions(Store):
             return {"items": [_turn(row, include_trace)]}
         sid = session_id or agent["active_session_id"]
         self.session(agent_id, sid)
-        rows = self.db.execute(
-            f"""SELECT {cols} FROM turns WHERE agent_id=? AND session_id=?
-                ORDER BY created_at DESC LIMIT ?""",
-            (agent_id, sid, limit),
-        ).fetchall()
-        return {"session_id": sid, "items": [_turn(row, include_trace) for row in reversed(rows)]}
+        total = int(
+            self.db.execute(
+                "SELECT COUNT(*) FROM turns WHERE agent_id=? AND session_id=?",
+                (agent_id, sid),
+            ).fetchone()[0]
+        )
+        if before:
+            cursor = self.db.execute(
+                "SELECT rowid, created_at, session_id FROM turns WHERE agent_id=? AND turn_id=?",
+                (agent_id, before),
+            ).fetchone()
+            if cursor is None or cursor["session_id"] != sid:
+                raise HubError("TURN_NOT_FOUND", "No such turn in this session.")
+            rows = self.db.execute(
+                f"""SELECT {cols} FROM turns
+                    WHERE agent_id=? AND session_id=? AND (created_at, rowid) < (?, ?)
+                    ORDER BY created_at DESC, rowid DESC LIMIT ?""",
+                (agent_id, sid, cursor["created_at"], cursor["rowid"], limit + 1),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                f"""SELECT {cols} FROM turns
+                    WHERE agent_id=? AND session_id=?
+                    ORDER BY created_at DESC, rowid DESC LIMIT ?""",
+                (agent_id, sid, limit + 1),
+            ).fetchall()
+        has_more = len(rows) > limit
+        page = rows[:limit]
+        return {
+            "session_id": sid,
+            "items": [_turn(row, include_trace) for row in reversed(page)],
+            "has_more": has_more,
+            "total": total,
+        }
 
     def cancel(self, agent_id: str, turn_id: str | None) -> str | None:
         with self.write():

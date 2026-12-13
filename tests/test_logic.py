@@ -5904,3 +5904,241 @@ async def test_agy_compact_has_no_time_limit(paths, monkeypatch):
     # models() keeps the bounded COMMAND_TIMEOUT.
     with pytest.raises(TimeoutError):
         await backend.models()
+
+
+def test_messages_cursor_pagination_and_tie_breaking(paths):
+    """R1/R2: cursor pagination via `before`, deterministic (created_at, rowid) tie-breaking, has_more/total."""
+    store = Sessions(paths)
+    try:
+        agent = store.create("Pager", {"backend": "codex", "profile": {"name": "Pager"}})
+        aid = agent["agent_id"]
+        sid = agent["active_session_id"]
+
+        # Empty session
+        empty = store.messages(aid, sid, None, 20, True)
+        assert empty == {"session_id": sid, "items": [], "has_more": False, "total": 0}
+        with pytest.raises(HubError) as exc:
+            store.messages(aid, sid, None, 20, True, before="turn-missing")
+        assert exc.value.code == "TURN_NOT_FOUND"
+
+        # 5 turns where turns 2, 3, 4 share the exact same created_at timestamp
+        tids: list[str] = []
+        timestamps = [
+            "2026-12-13T00:00:01+00:00",
+            "2026-12-13T00:00:02+00:00",
+            "2026-12-13T00:00:02+00:00",
+            "2026-12-13T00:00:02+00:00",
+            "2026-12-13T00:00:03+00:00",
+        ]
+        with store.write():
+            for idx, ts in enumerate(timestamps, start=1):
+                tid = store.reserve(aid, f"p{idx}", "send")
+                store.db.execute("UPDATE turns SET created_at=? WHERE turn_id=?", (ts, tid))
+                store.finish(tid, "completed", answer=f"a{idx}", trace=[])
+                tids.append(tid)
+
+        # Exact limit == total boundary
+        exact = store.messages(aid, sid, None, 5, True)
+        assert [t["turn_id"] for t in exact["items"]] == tids
+        assert exact["has_more"] is False
+        assert exact["total"] == 5
+
+        # Walk backwards with limit=2 across identical timestamps: zero skips, zero duplicates
+        p1 = store.messages(aid, sid, None, 2, True)
+        assert [t["turn_id"] for t in p1["items"]] == tids[3:5]
+        assert p1["has_more"] is True
+        assert p1["total"] == 5
+
+        p2 = store.messages(aid, sid, None, 2, True, before=p1["items"][0]["turn_id"])
+        assert [t["turn_id"] for t in p2["items"]] == tids[1:3]
+        assert p2["has_more"] is True
+        assert p2["total"] == 5
+
+        p3 = store.messages(aid, sid, None, 2, True, before=p2["items"][0]["turn_id"])
+        assert [t["turn_id"] for t in p3["items"]] == tids[0:1]
+        assert p3["has_more"] is False
+        assert p3["total"] == 5
+
+        # Cursor pointing at oldest turn is valid and returns empty page
+        p4 = store.messages(aid, sid, None, 2, True, before=tids[0])
+        assert p4 == {"session_id": sid, "items": [], "has_more": False, "total": 5}
+
+        # turn_id + before conflict
+        with pytest.raises(HubError) as exc:
+            store.messages(aid, sid, tids[4], 2, True, before=tids[3])
+        assert exc.value.code == "INVALID_PARAMS"
+
+        # Cross-session and cross-agent `before` rejected with TURN_NOT_FOUND
+        other_sid = store.activate(aid, title="Second")["session_id"]
+        with pytest.raises(HubError) as exc:
+            store.messages(aid, other_sid, None, 2, True, before=tids[3])
+        assert exc.value.code == "TURN_NOT_FOUND"
+
+        other_agent = store.create("Other", {"backend": "codex", "profile": {"name": "Other"}})
+        with pytest.raises(HubError) as exc:
+            store.messages(
+                other_agent["agent_id"],
+                other_agent["active_session_id"],
+                None,
+                2,
+                True,
+                before=tids[3],
+            )
+        assert exc.value.code == "TURN_NOT_FOUND"
+    finally:
+        store.close()
+
+
+def test_messages_outline_trace_and_runner_overlay(paths):
+    """R3: outline strips tool arguments/output, retains message output & AGY `at`, applies to LiveTurn/PendingFinish."""
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import LiveTurn, OpHandle, PendingFinish, Runner
+
+    store = Sessions(paths)
+    try:
+        agent = store.create("Outliner", {"backend": "codex", "profile": {"name": "Outliner"}})
+        aid = agent["agent_id"]
+        sid = agent["active_session_id"]
+
+        mixed_trace = [
+            {
+                "kind": "mcpToolCall",
+                "id": "call_1",
+                "tool": "fs_read",
+                "server": "myai_tools",
+                "status": "completed",
+                "arguments": '{"path": "huge.txt", "blob": "' + "A" * 4096 + '"}',
+                "output": "B" * 8192,
+                "extra_unused": "drop_me",
+            },
+            {
+                "kind": "message",
+                "id": "msg_1",
+                "tool": "message",
+                "server": "",
+                "status": "completed",
+                "arguments": "should_drop",
+                "output": "中间思考正文必须保留",
+                "extra_unused": "drop_me",
+            },
+            {
+                "id": "agy_tc_1",
+                "tool": "read_file",
+                "status": "failed",
+                "arguments": '{"Path": "README.md"}',
+                "output": "C" * 8192,
+                "at": 12,
+                "extra_unused": "drop_me",
+            },
+        ]
+        with store.write():
+            t1 = store.reserve(aid, "first", "send")
+            store.finish(t1, "completed", answer="done1", trace=mixed_trace)
+            t2 = store.reserve(aid, "empty-trace", "send")
+            store.finish(t2, "completed", answer="done2", trace=[])
+            t3 = store.reserve(aid, "live-turn", "send")
+
+        # Outline from DB (also covers NULL trace on running t3 before overlay)
+        out = store.messages(aid, sid, None, 10, "outline")
+        by_id = {t["turn_id"]: t for t in out["items"]}
+        assert by_id[t1]["trace"] == [
+            {
+                "kind": "mcpToolCall",
+                "id": "call_1",
+                "tool": "fs_read",
+                "server": "myai_tools",
+                "status": "completed",
+            },
+            {
+                "kind": "message",
+                "id": "msg_1",
+                "tool": "message",
+                "server": "",
+                "status": "completed",
+                "output": "中间思考正文必须保留",
+            },
+            {
+                "id": "agy_tc_1",
+                "tool": "read_file",
+                "status": "failed",
+                "at": 12,
+            },
+        ]
+        assert by_id[t2]["trace"] == []
+        assert by_id[t3]["trace"] is None
+
+        # Single-turn full trace returns complete arguments & output
+        full = store.messages(aid, sid, t1, 10, True)["items"][0]
+        assert "B" * 100 in full["trace"][0]["output"]
+        assert "A" * 100 in full["trace"][0]["arguments"]
+
+        # include_trace=False still avoids selecting the trace column in SQL
+        queries: list[str] = []
+        store.db.set_trace_callback(queries.append)
+        try:
+            no_tr = store.messages(aid, sid, None, 10, False)
+            assert all("trace" not in t for t in no_tr["items"])
+        finally:
+            store.db.set_trace_callback(None)
+        assert not any("trace" in q.lower() for q in queries if "from turns" in q.lower())
+
+        # Runner overlay for LiveTurn and PendingFinish respects outline / True / False
+        runner = Runner(EventBus())
+        key = (paths.key, aid)
+        slot = runner.slot(key)
+        live = LiveTurn(
+            project_key=paths.key,
+            agent_id=aid,
+            session_id=sid,
+            turn_id=t3,
+            action="send",
+            prompt="live-turn",
+            source="console",
+            created_at="2026-12-13T00:00:05+00:00",
+            answer="streaming",
+            trace=[dict(e) for e in mixed_trace],
+        )
+        slot.owner = OpHandle(state="running", kind="send", turn_id=t3, live_turn=live)
+
+        overlaid_outline, _ = runner.overlay_messages_sync(
+            key, store.messages(aid, sid, None, 10, "outline"), include_trace="outline"
+        )
+        live_item = [t for t in overlaid_outline["items"] if t["turn_id"] == t3][0]
+        assert live_item["trace"] == by_id[t1]["trace"]
+
+        overlaid_false, _ = runner.overlay_messages_sync(
+            key, store.messages(aid, sid, None, 10, False), include_trace=False
+        )
+        live_item_false = [t for t in overlaid_false["items"] if t["turn_id"] == t3][0]
+        assert "trace" not in live_item_false
+
+        slot.owner = None
+        slot.dirty_finish = PendingFinish(
+            store=store,
+            project_key=paths.key,
+            agent_id=aid,
+            session_id=sid,
+            turn_id=t3,
+            status="completed",
+            answer="dirty-ans",
+            trace=[dict(e) for e in mixed_trace],
+            usage=None,
+            error=None,
+            workspace_changed=None,
+            workspace_note=None,
+            finished_at="2026-12-13T00:00:06+00:00",
+            is_lock_error=True,
+            last_error="locked",
+            next_retry_at=0.0,
+        )
+        dirty_outline, _ = runner.overlay_messages_sync(
+            key, store.messages(aid, sid, None, 10, "outline"), include_trace="outline"
+        )
+        dirty_item = [t for t in dirty_outline["items"] if t["turn_id"] == t3][0]
+        assert dirty_item["trace"] == by_id[t1]["trace"]
+        dirty_full, _ = runner.overlay_messages_sync(
+            key, store.messages(aid, sid, t3, 1, True), include_trace=True
+        )
+        assert "C" * 100 in dirty_full["items"][0]["trace"][2]["output"]
+    finally:
+        store.close()

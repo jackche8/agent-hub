@@ -100,7 +100,7 @@ AGY 1.5.30 可能绕过私有配置中的 disabled 同名占位，直接启动�
 | permissions | 继承。未设置上限时允许内置工具与项目激活的 MCP |
 | wait、timeout_sec | true、120。等待超时会返回 running。回合本身不限时长，结束或取消为止 |
 | send.interrupt | false，有工作时拒绝插队 |
-| messages.include_trace、limit | true、200，按对话顺序返回最近的回合 |
+| messages.include_trace、limit、before | true（支持 false/"outline"）、200、null，按对话顺序返回回合及 has_more/total |
 | cancel.turn_id | 省略时取消该 Agent 当前的回合 |
 | list.include_closed | false |
 

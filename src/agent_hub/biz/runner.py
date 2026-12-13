@@ -26,7 +26,7 @@ from ..logic.backends.base import (
     diff_trace_splice,
 )
 from ..logic.common import Engine, HubError, Object
-from ..logic.sessions import Sessions
+from ..logic.sessions import Sessions, TraceMode, outline_trace
 from ..logic.sessions import now as sessions_now
 from ..logic.subproc import (
     clear_loop_shutdown_deadline,
@@ -308,7 +308,9 @@ class _ProgressReporter:
         self._pending = None
 
 
-def _overlay_turn(record: Object, src: LiveTurn | PendingFinish, *, include_trace: bool) -> Object:
+def _overlay_turn(
+    record: Object, src: LiveTurn | PendingFinish, *, include_trace: TraceMode
+) -> Object:
     merged = dict(record)
     merged["status"] = src.status
     merged["answer"] = src.answer
@@ -317,7 +319,9 @@ def _overlay_turn(record: Object, src: LiveTurn | PendingFinish, *, include_trac
     merged["workspace_changed"] = src.workspace_changed
     merged["workspace_note"] = src.workspace_note
     merged["finished_at"] = src.finished_at
-    if include_trace:
+    if include_trace == "outline":
+        merged["trace"] = outline_trace(src.trace)
+    elif include_trace:
         merged["trace"] = [dict(e) for e in src.trace]
     return merged
 
@@ -354,7 +358,7 @@ class LiveTurn:
                 if op.answer is not None:
                     self.answer = op.answer
 
-    def overlay_on(self, record: Object, *, include_trace: bool = True) -> Object:
+    def overlay_on(self, record: Object, *, include_trace: TraceMode = True) -> Object:
         return _overlay_turn(record, self, include_trace=include_trace)
 
 
@@ -381,7 +385,7 @@ class PendingFinish:
     retry_delay: float = NON_LOCK_INITIAL_RETRY_SEC
     native_turn: str | None = None
 
-    def overlay_on(self, record: Object, *, include_trace: bool = True) -> Object:
+    def overlay_on(self, record: Object, *, include_trace: TraceMode = True) -> Object:
         return _overlay_turn(record, self, include_trace=include_trace)
 
     def matches_db_turn(self, row: Object) -> bool:
@@ -2065,7 +2069,7 @@ class Runner:
         key: SlotKey,
         result: Object,
         *,
-        include_trace: bool = True,
+        include_trace: TraceMode = True,
     ) -> tuple[Object, Object]:
         """Zero-await overlay of authoritative in-memory turn state plus (boot_id, sync_seq)."""
         meta = self.events.sync_meta() if self.events is not None else {}
@@ -2092,7 +2096,7 @@ class Runner:
         key: SlotKey,
         fetch_messages: Callable[[], Object],
         *,
-        include_trace: bool = True,
+        include_trace: TraceMode = True,
     ) -> tuple[Object, Object]:
         """Flush dirty_finish first, then atomically read DB + overlay live/dirty + sync_meta."""
         slot = self._slots.get(key)

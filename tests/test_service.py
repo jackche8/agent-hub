@@ -4310,3 +4310,421 @@ async def test_r11_b1_watchdog_sigterm_during_agy_proxy_spawn_window_leaves_no_o
         if sim_agy.poll() is None:
             sim_agy.kill()
             sim_agy.wait(timeout=2)
+
+
+async def test_http_and_mcp_messages_pagination_outline_rollback_and_single_turn(
+    paths, tmp_path, monkeypatch
+):
+    """R1–R3 real HTTP + MCP entrypoints: pagination, outline, single-turn full trace, rollback invalidation."""
+    import sys
+
+    from conftest import start_test_serve
+
+    from agent_hub.logic.sessions import Sessions
+
+    # Minimal fake codex CLI supporting thread/fork for real POST /api/session/rollback.
+    bin_dir = tmp_path / "r123-bin"
+    bin_dir.mkdir()
+    fake_codex = bin_dir / "codex"
+    fake_codex.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    mid = msg.get('id')\n"
+        "    m = msg.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'capabilities':{}}})+'\\n')\n"
+        "        sys.stdout.flush()\n"
+        "    elif m == 'thread/fork':\n"
+        "        sb = 'readOnly' if msg.get('params', {}).get('sandbox') == 'read-only' else 'workspaceWrite'\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'thread':{'id':'thr_forked','turns':[]},'sandbox':{'type':sb}}})+'\\n')\n"
+        "        sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+    proc, port = start_test_serve(paths)
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        async with (
+            httpx.AsyncClient(base_url=base_url, trust_env=False, timeout=15.0) as http,
+            bridge(paths, port=port) as mcp,
+        ):
+            created = (
+                await http.post(
+                    "/api/agent/create",
+                    json={"backend": "codex", "params": {"name": "R123Codex"}},
+                )
+            ).json()
+            aid = created["agent_id"]
+            sid = created["active_session_id"]
+
+            # 1. Empty session via HTTP
+            empty_resp = await http.post(
+                "/api/agent/messages", json={"backend": "codex", "params": {"agent_id": aid}}
+            )
+            assert empty_resp.status_code == 200
+            empty_body = empty_resp.json()
+            assert empty_body["items"] == []
+            assert empty_body["has_more"] is False
+            assert empty_body["total"] == 0
+            assert "boot_id" in empty_body and isinstance(empty_body["sync_seq"], int)
+
+            # 2. Invalid include_trace & invalid before via HTTP
+            for bad_trace in ("full", "true", 1):
+                r = await http.post(
+                    "/api/agent/messages",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "include_trace": bad_trace},
+                    },
+                )
+                assert r.status_code == 400
+                assert r.json()["error"]["code"] == "INVALID_PARAMS"
+
+            r_missing = await http.post(
+                "/api/agent/messages",
+                json={"backend": "codex", "params": {"agent_id": aid, "before": "turn_nope"}},
+            )
+            assert r_missing.status_code == 400
+            assert r_missing.json()["error"]["code"] == "TURN_NOT_FOUND"
+
+            # 3. Seed 5 turns with large tool traces + message entry + native rollback metadata
+            store = Sessions(paths)
+            try:
+                tids: list[str] = []
+                store.bind_session(sid, "thr_orig")
+                with store.write():
+                    for idx in range(1, 6):
+                        tid = store.reserve(aid, f"prompt-{idx}", "send")
+                        store.db.execute(
+                            "UPDATE turns SET created_at=?, previous=?, native_turn=? WHERE turn_id=?",
+                            (
+                                f"2026-12-13T01:00:0{idx}+00:00",
+                                "thr_orig",
+                                f"nt_{idx}",
+                                tid,
+                            ),
+                        )
+                        trace = [
+                            {
+                                "kind": "commandExecution",
+                                "id": f"cmd_{idx}",
+                                "tool": "bash",
+                                "server": "",
+                                "status": "completed",
+                                "arguments": '{"command":"cat big_' + str(idx) + '"}',
+                                "output": ("X" * 4096) + f"-{idx}",
+                            },
+                            {
+                                "kind": "message",
+                                "id": f"msg_{idx}",
+                                "tool": "message",
+                                "server": "",
+                                "status": "completed",
+                                "arguments": "discard",
+                                "output": f"process-note-{idx}",
+                            },
+                        ]
+                        store.finish(tid, "completed", answer=f"ans-{idx}", trace=trace)
+                        tids.append(tid)
+            finally:
+                store.close()
+
+            # 4. Paginate via HTTP with include_trace="outline"
+            p1 = (
+                await http.post(
+                    "/api/agent/messages",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "limit": 2, "include_trace": "outline"},
+                    },
+                )
+            ).json()
+            assert [t["turn_id"] for t in p1["items"]] == tids[3:5]
+            assert p1["has_more"] is True
+            assert p1["total"] == 5
+            for item in p1["items"]:
+                tool_entry, msg_entry = item["trace"]
+                assert set(tool_entry.keys()) == {"kind", "id", "tool", "server", "status"}
+                assert "arguments" not in tool_entry and "output" not in tool_entry
+                assert set(msg_entry.keys()) == {
+                    "kind",
+                    "id",
+                    "tool",
+                    "server",
+                    "status",
+                    "output",
+                }
+                assert msg_entry["output"].startswith("process-note-")
+
+            p2 = (
+                await http.post(
+                    "/api/agent/messages",
+                    json={
+                        "backend": "codex",
+                        "params": {
+                            "agent_id": aid,
+                            "limit": 2,
+                            "before": p1["items"][0]["turn_id"],
+                            "include_trace": "outline",
+                        },
+                    },
+                )
+            ).json()
+            assert [t["turn_id"] for t in p2["items"]] == tids[1:3]
+            assert p2["has_more"] is True
+            assert p2["total"] == 5
+
+            p3 = (
+                await http.post(
+                    "/api/agent/messages",
+                    json={
+                        "backend": "codex",
+                        "params": {
+                            "agent_id": aid,
+                            "limit": 2,
+                            "before": p2["items"][0]["turn_id"],
+                            "include_trace": "outline",
+                        },
+                    },
+                )
+            ).json()
+            assert [t["turn_id"] for t in p3["items"]] == tids[0:1]
+            assert p3["has_more"] is False
+            assert p3["total"] == 5
+
+            # 5. Single-turn full trace via existing turn_id entry (zero new endpoint)
+            single = (
+                await http.post(
+                    "/api/agent/messages",
+                    json={
+                        "backend": "codex",
+                        "params": {
+                            "agent_id": aid,
+                            "turn_id": tids[4],
+                            "include_trace": True,
+                        },
+                    },
+                )
+            ).json()
+            assert len(single["items"]) == 1
+            assert ("X" * 4096) + "-5" == single["items"][0]["trace"][0]["output"]
+            assert "cat big_5" in single["items"][0]["trace"][0]["arguments"]
+
+            # turn_id + before rejected with 400 INVALID_PARAMS
+            r_both = await http.post(
+                "/api/agent/messages",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "turn_id": tids[4], "before": tids[3]},
+                },
+            )
+            assert r_both.status_code == 400
+            assert r_both.json()["error"]["code"] == "INVALID_PARAMS"
+
+            # 6. Backward compatibility without new params (default include_trace=True & False)
+            compat_default = (
+                await http.post(
+                    "/api/agent/messages",
+                    json={"backend": "codex", "params": {"agent_id": aid, "limit": 2}},
+                )
+            ).json()
+            assert [t["turn_id"] for t in compat_default["items"]] == tids[3:5]
+            assert ("X" * 4096) + "-5" == compat_default["items"][1]["trace"][0]["output"]
+            assert compat_default["has_more"] is True and compat_default["total"] == 5
+
+            compat_false = (
+                await http.post(
+                    "/api/agent/messages",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "limit": 1, "include_trace": False},
+                    },
+                )
+            ).json()
+            assert "trace" not in compat_false["items"][0]
+            assert compat_false["has_more"] is True and compat_false["total"] == 5
+
+            # 7. MCP entry parity (before, has_more, total, outline, single-turn, help schema)
+            mcp_page = await ask(
+                mcp,
+                "agent",
+                "messages",
+                "codex",
+                agent_id=aid,
+                limit=2,
+                before=tids[3],
+                include_trace="outline",
+            )
+            assert [t["turn_id"] for t in mcp_page["items"]] == tids[1:3]
+            assert mcp_page["has_more"] is True and mcp_page["total"] == 5
+            assert "output" not in mcp_page["items"][0]["trace"][0]
+            assert mcp_page["items"][0]["trace"][1]["output"] == "process-note-2"
+
+            mcp_single = await ask(
+                mcp,
+                "agent",
+                "messages",
+                "codex",
+                agent_id=aid,
+                turn_id=tids[1],
+                include_trace=True,
+            )
+            assert ("X" * 4096) + "-2" == mcp_single["items"][0]["trace"][0]["output"]
+
+            help_res = await mcp.call_tool(
+                "agent", {"op": "help", "backend": "codex", "params": {"op": "messages"}}
+            )
+            assert not help_res.isError
+            props = help_res.structuredContent["operations"]["messages"]["properties"]
+            assert "before" in props
+            assert any(
+                sub.get("const") == "outline" for sub in props["include_trace"].get("anyOf", [])
+            )
+
+            # 8. Rollback invalidates cursor pointing to rolled-back turn
+            rb = await http.post(
+                "/api/session/rollback",
+                json={"backend": "codex", "params": {"agent_id": aid, "turn_id": tids[3]}},
+            )
+            assert rb.status_code == 200, rb.text
+            stale = await http.post(
+                "/api/agent/messages",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "limit": 2, "before": tids[3]},
+                },
+            )
+            assert stale.status_code == 400
+            assert stale.json()["error"]["code"] == "TURN_NOT_FOUND"
+
+            after_rb = (
+                await http.post(
+                    "/api/agent/messages",
+                    json={"backend": "codex", "params": {"agent_id": aid, "limit": 10}},
+                )
+            ).json()
+            assert [t["turn_id"] for t in after_rb["items"]] == tids[0:3]
+            assert after_rb["has_more"] is False and after_rb["total"] == 3
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+async def test_http_messages_220_turns_pagination_outline_bytes(paths):
+    """R1–R3 real HTTP 220-turn payload measurement: outline + before eliminates cumulative re-downloads."""
+    from httpx import ASGITransport
+
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    store = Sessions(paths)
+    try:
+        agent = store.create("LongChat", {"backend": "agy", "profile": {"name": "LongChat"}})
+        aid = agent["agent_id"]
+
+        # 220 turns, each with 3 tool calls (~16KB payload/tool => ~50KB/turn, ~11MB full session)
+        arg_blob = '{"path":"src/mod.py","payload":"' + ("A" * 4000) + '"}'
+        out_blob = "O" * 12000
+        tids: list[str] = []
+        with store.write():
+            for idx in range(220):
+                tid = store.reserve(aid, f"turn-{idx:03d}", "send")
+                store.db.execute(
+                    "UPDATE turns SET created_at=? WHERE turn_id=?",
+                    (f"2026-12-13T02:{idx // 60:02d}:{idx % 60:02d}+00:00", tid),
+                )
+                trace = [
+                    {
+                        "id": f"tc_{idx}_{j}",
+                        "tool": "read_file",
+                        "status": "completed",
+                        "arguments": arg_blob,
+                        "output": out_blob,
+                        "at": j * 10,
+                    }
+                    for j in range(3)
+                ]
+                store.finish(
+                    tid,
+                    "completed",
+                    answer=f"Answer paragraph for turn {idx:03d}.",
+                    trace=trace,
+                )
+                tids.append(tid)
+    finally:
+        store.close()
+
+    async def _approve(_msg: str) -> bool:
+        return True
+
+    svc = Service(Sessions(paths), confirm=_approve)
+    app = http_app(svc, write_token=False)
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            reg = await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            assert reg.status_code == 200, reg.text
+            # Unpaginated full download (old full load)
+            full_resp = await http.post(
+                "/api/agent/messages",
+                json={
+                    "backend": "agy",
+                    "params": {"agent_id": aid, "limit": 220, "include_trace": True},
+                },
+            )
+            assert full_resp.status_code == 200, full_resp.text
+            full_bytes = len(full_resp.content)
+
+            # New R1-R3 paginated outline walk: 11 pages of 20
+            seen: list[str] = []
+            page_bytes: list[int] = []
+            cursor: str | None = None
+            while True:
+                params: dict[str, object] = {
+                    "agent_id": aid,
+                    "limit": 20,
+                    "include_trace": "outline",
+                }
+                if cursor is not None:
+                    params["before"] = cursor
+                resp = await http.post(
+                    "/api/agent/messages", json={"backend": "agy", "params": params}
+                )
+                assert resp.status_code == 200
+                page_bytes.append(len(resp.content))
+                body = resp.json()
+                assert body["total"] == 220
+                chunk_ids = [t["turn_id"] for t in body["items"]]
+                seen = chunk_ids + seen
+                if not body["has_more"]:
+                    break
+                cursor = chunk_ids[0]
+
+            assert len(page_bytes) == 11
+            assert seen == tids
+            # Every outline page is tiny and constant (~8KB vs ~11MB full download)
+            assert page_bytes[0] < full_bytes // 100
+            assert max(page_bytes) < full_bytes // 100
+            assert sum(page_bytes) < full_bytes // 50
+
+            # Expanding one card fetches only that single turn's full trace
+            one_resp = await http.post(
+                "/api/agent/messages",
+                json={
+                    "backend": "agy",
+                    "params": {"agent_id": aid, "turn_id": tids[-1], "include_trace": True},
+                },
+            )
+            assert one_resp.status_code == 200
+            assert len(one_resp.content) < full_bytes // 100
+            assert one_resp.json()["items"][0]["trace"][0]["output"] == out_blob
+    finally:
+        app.state.projects.close()

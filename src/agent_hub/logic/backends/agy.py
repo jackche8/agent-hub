@@ -369,6 +369,7 @@ class Agy(Backend):
         prompt: str,
         *,
         compact: bool = False,
+        commands_verified: bool = False,
         progress: Callable[[str, list[Object]], None] | None = None,
         on_ops: Callable[[list[ProjectionOp]], None] | None = None,
         cancel_event: asyncio.Event | None = None,
@@ -379,9 +380,14 @@ class Agy(Backend):
     ) -> Result:
         """Run one AGY turn (or structured /compact) over an open ACP session without turn timeout."""
         if compact:
-            await self.ensure_compact_supported(
-                cli, sid, timeout=commands_timeout, cancel_event=cancel_event
-            )
+            if commands_verified:
+                cmds = cli.commands_for(sid) if hasattr(cli, "commands_for") else None
+                if cmds is None or not any(c.get("name") == "compact" for c in cmds):
+                    raise HubError("COMPACT_UNAVAILABLE", "当前 AGY Agent 不支持原生 /compact 命令")
+            else:
+                await self.ensure_compact_supported(
+                    cli, sid, timeout=commands_timeout, cancel_event=cancel_event
+                )
             actual_prompt = "/compact"
         else:
             actual_prompt = prompt
@@ -434,17 +440,21 @@ class Agy(Backend):
                 for params in updates:
                     ingest(params)
 
-            consumer = asyncio.create_task(pump())
+            # R2-1: Synchronously register pending request + marker and write stdin in this exact
+            # event-loop step (zero await after caller's final verification gate).
             req_kwargs: dict[str, object] = {"timeout": None, "marker": boundary}
             if sink is not None:
                 req_kwargs["sink"] = sink
-            prompt_task = asyncio.create_task(
-                cli.request(
-                    "session/prompt",
-                    {"sessionId": sid, "prompt": [{"type": "text", "text": actual_prompt}]},
-                    **req_kwargs,
-                )
-            )
+            req_params: Object = {
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": actual_prompt}],
+            }
+            if hasattr(cli, "start_request"):
+                req_coro = cli.start_request("session/prompt", req_params, **req_kwargs)
+            else:
+                req_coro = cli.request("session/prompt", req_params, **req_kwargs)
+            consumer = asyncio.create_task(pump())
+            prompt_task = asyncio.create_task(req_coro)
             try:
                 done, _ = await asyncio.wait(
                     {prompt_task, consumer}, return_when=asyncio.FIRST_COMPLETED
@@ -460,8 +470,8 @@ class Agy(Backend):
             except asyncio.CancelledError:
                 if not prompt_task.done():
                     prompt_task.cancel()
-                    with suppress(BaseException):
-                        await prompt_task
+                with suppress(BaseException):
+                    await prompt_task
                 with suppress(HubError, TimeoutError):
                     if isinstance(cli, Rpc):
                         await cli.notify(
@@ -470,7 +480,8 @@ class Agy(Backend):
                     else:
                         async with asyncio.timeout(cancel_timeout):
                             await cli.notify("session/cancel", {"sessionId": sid})
-                consumer.cancel()
+                if not consumer.done():
+                    consumer.cancel()
                 with suppress(asyncio.CancelledError, HubError):
                     await consumer
                 if not reached_boundary:
@@ -480,12 +491,12 @@ class Agy(Backend):
             except BaseException:
                 if not prompt_task.done():
                     prompt_task.cancel()
-                    with suppress(BaseException):
-                        await prompt_task
+                with suppress(BaseException):
+                    await prompt_task
                 consumer_failed = False
                 if not consumer.done():
                     consumer.cancel()
-                    with suppress(asyncio.CancelledError):
+                    with suppress(asyncio.CancelledError, HubError):
                         await consumer
                 elif not consumer.cancelled():
                     consumer_failed = consumer.exception() is not None
@@ -494,10 +505,28 @@ class Agy(Backend):
                         drain_remaining()
                 raise
             finally:
+                for task in (prompt_task, consumer):
+                    if not task.done():
+                        task.cancel()
+                        with suppress(BaseException):
+                            await task
+                    elif not task.cancelled():
+                        task.exception()
                 if boundary_state is not None:
                     boundary_state["confirmed"] = reached_boundary
 
-        result = projection.result(reply.get("stopReason", "end_turn"))
+        if compact:
+            stop = reply.get("stopReason")
+            if stop == "cancelled":
+                return projection.result("cancelled")
+            if stop != "end_turn":
+                raise HubError(
+                    "PROTOCOL_ERROR",
+                    f"AGY 原生压缩未返回明确的 end_turn（收到 {stop!r}）",
+                )
+            result = projection.result("end_turn")
+        else:
+            result = projection.result(reply.get("stopReason", "end_turn"))
         if compact and result.status == "completed" and result.answer == "":
             note = "已运行 AGY 原生会话压缩"
             if on_ops is not None:

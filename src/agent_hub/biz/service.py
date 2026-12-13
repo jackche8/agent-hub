@@ -148,17 +148,11 @@ class Service:
         conflict: Object | None = None,
         deleted: bool = False,
     ) -> None:
-        model = agent.get("model")
-        if model is None and isinstance(agent.get("profile"), dict):
-            models = agent["profile"].get("models")
-            if isinstance(models, dict):
-                model = models.get(agent.get("backend"))
-        payload_agent = agent if model is None else {**agent, "model": model}
         self.events.publish(
             "agent.updated",
             _agent_summary_payload(
                 self.store.paths.key,
-                payload_agent,
+                agent,
                 status=agent.get("status"),
                 active_turn_id=agent.get("active_turn_id"),
                 active_started_at=agent.get("active_started_at"),

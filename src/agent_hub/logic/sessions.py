@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 from .common import HubError, Paths
 from .common import Object as Record
-from .preset_store import Store, ident
+from .preset_store import RUNTIME_BUSY_TIMEOUT_MS, Store, ident
 
 _SCHEMA_STMTS = (
     """CREATE TABLE IF NOT EXISTS agents(
@@ -109,6 +109,7 @@ class Sessions(Store):
     def __init__(self, paths: Paths):
         super().__init__(paths)
         self._init_schema()
+        self.set_busy_timeout(RUNTIME_BUSY_TIMEOUT_MS)
 
     def _init_schema(self):
         turn_needed = ("workspace_changed", "workspace_note", "source")

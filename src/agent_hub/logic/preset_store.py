@@ -3,7 +3,7 @@
 import hashlib
 import json
 import sqlite3
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,10 +27,16 @@ def _baseline_json(raw) -> str:
     return json.dumps({"permissions": perms.model_dump()})
 
 
+INIT_BUSY_TIMEOUT_SEC = 5.0
+RUNTIME_BUSY_TIMEOUT_MS = 15
+
+
 class Store:
     def __init__(self, paths: Paths):
         self.paths = paths
-        self.db = sqlite3.connect(paths.directory / "hub.db", isolation_level=None, timeout=5)
+        self.db = sqlite3.connect(
+            paths.directory / "hub.db", isolation_level=None, timeout=INIT_BUSY_TIMEOUT_SEC
+        )
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         if self.db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
@@ -74,6 +80,22 @@ class Store:
             "CREATE TABLE IF NOT EXISTS global_settings.prompt_sync("
             "name TEXT PRIMARY KEY, digest TEXT NOT NULL)"
         )
+        if type(self) is Store:
+            self.set_busy_timeout(RUNTIME_BUSY_TIMEOUT_MS)
+
+    def set_busy_timeout(self, ms: int) -> None:
+        self.db.execute(f"PRAGMA busy_timeout={int(ms)}")
+
+    @contextmanager
+    def lock_timeout(self, ms: int):
+        """Temporarily bound SQLite busy_timeout for non-blocking event-loop writes."""
+        prev = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.db.execute(f"PRAGMA busy_timeout={int(ms)}")
+        try:
+            yield
+        finally:
+            with suppress(sqlite3.Error):
+                self.db.execute(f"PRAGMA busy_timeout={int(prev)}")
 
     def register(self, paths: Paths):
         self.db.execute(

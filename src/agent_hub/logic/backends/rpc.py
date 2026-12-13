@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import signal
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
 from typing import Self
 
@@ -65,6 +65,7 @@ class Rpc:
         self._commands_events: dict[str, asyncio.Event] = {}
         self._exit_event = asyncio.Event()
         self._fatal: HubError | None = None
+        self._close_task: asyncio.Task[None] | None = None
 
     @property
     def is_alive(self) -> bool:
@@ -115,14 +116,22 @@ class Rpc:
         await self.close()
 
     async def close(self) -> None:
+        if not hasattr(self, "proc"):
+            return
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_impl())
+        await asyncio.shield(self._close_task)
+
+    async def _close_impl(self) -> None:
         if self.proc.stdin:
-            self.proc.stdin.close()
+            with suppress(OSError):
+                self.proc.stdin.close()
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 await asyncio.wait_for(self._proc_exited.wait(), 1.5)
                 break
             except TimeoutError:
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, PermissionError, OSError):
                     os.killpg(self.proc.pid, sig)
         await self._proc_exited.wait()
         for task in (getattr(self, "_waiter", None), getattr(self, "_reader", None)):
@@ -132,6 +141,9 @@ class Rpc:
                     await task
         if (transport := getattr(self, "_transport", None)) is not None:
             transport.close()
+
+    async def wait_exit(self) -> None:
+        await self._exit_event.wait()
 
     def attach_sink(self) -> asyncio.Queue[object]:
         """Register an exclusive per-turn event sink before sending a turn request."""
@@ -209,7 +221,7 @@ class Rpc:
             raise self._fatal
         return None
 
-    async def _send(self, payload: Object, *, timeout: float | None = None) -> None:
+    def _write_now(self, payload: Object) -> asyncio.StreamWriter:
         if self.acp:
             payload["jsonrpc"] = "2.0"
         stream = self.proc.stdin
@@ -217,19 +229,25 @@ class Rpc:
             raise HubError("CLI_EXITED", "The CLI input stream is closed.")
         data = json.dumps(payload, ensure_ascii=False).encode() + b"\n"
         try:
+            stream.write(data)
+        except OSError as exc:
+            raise HubError("CLI_EXITED", "The CLI input stream closed.") from exc
+        return stream
+
+    async def _send(self, payload: Object, *, timeout: float | None = None) -> None:
+        stream = self._write_now(payload)
+        try:
             if timeout is None:
-                stream.write(data)
                 await stream.drain()
             else:
                 async with asyncio.timeout(timeout):
-                    stream.write(data)
                     await stream.drain()
         except TimeoutError as exc:
             raise HubError("RPC_TIMEOUT", "Timed out writing to the CLI input stream.") from exc
         except OSError as exc:
             raise HubError("CLI_EXITED", "The CLI input stream closed.") from exc
 
-    async def request(
+    def start_request(
         self,
         method: str,
         params: Object,
@@ -237,7 +255,8 @@ class Rpc:
         *,
         marker: object | None = None,
         sink: asyncio.Queue[object] | None = None,
-    ) -> Object:
+    ) -> Awaitable[Object]:
+        """Synchronously register request/marker and write to stdin in the current event-loop tick."""
         if self._fatal:
             raise self._fatal
         self._seq += 1
@@ -248,14 +267,40 @@ class Rpc:
             target = sink if sink is not None else (self._active_sink or self._events)
             self._markers[key] = (marker, target)
         try:
-            async with asyncio.timeout(timeout):
-                await self._send({"id": key, "method": method, "params": params})
-                return await fut
-        except TimeoutError as exc:
-            raise HubError("RPC_TIMEOUT", f"CLI did not respond to {method} in time.") from exc
-        finally:
+            stream = self._write_now({"id": key, "method": method, "params": params})
+        except BaseException:
             self._pending.pop(key, None)
             self._markers.pop(key, None)
+            raise
+
+        async def _finish() -> Object:
+            try:
+                async with asyncio.timeout(timeout):
+                    try:
+                        await stream.drain()
+                    except OSError as exc:
+                        raise HubError("CLI_EXITED", "The CLI input stream closed.") from exc
+                    return await fut
+            except TimeoutError as exc:
+                raise HubError("RPC_TIMEOUT", f"CLI did not respond to {method} in time.") from exc
+            finally:
+                self._pending.pop(key, None)
+                self._markers.pop(key, None)
+                if fut.done() and not fut.cancelled():
+                    fut.exception()
+
+        return _finish()
+
+    async def request(
+        self,
+        method: str,
+        params: Object,
+        timeout: float | None = 30,
+        *,
+        marker: object | None = None,
+        sink: asyncio.Queue[object] | None = None,
+    ) -> Object:
+        return await self.start_request(method, params, timeout, marker=marker, sink=sink)
 
     async def notify(self, method: str, params: Object, *, timeout: float | None = None) -> None:
         await self._send({"method": method, "params": params}, timeout=timeout)

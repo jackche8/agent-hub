@@ -18,6 +18,7 @@ from .base import (
     Result,
     TraceSpliceOp,
     describe,
+    diff_trace_splice,
     trace_id,
 )
 from .rpc import Rpc
@@ -96,23 +97,6 @@ def _tool_entry(item: Object, *, started: bool, previous: Object | None = None) 
     if entry_id:
         entry["id"] = entry_id
     return entry
-
-
-def _diff_trace_splice(
-    old: list[Object], new: list[Object]
-) -> tuple[int, int, list[Object]] | None:
-    if old == new:
-        return None
-    start = 0
-    limit = min(len(old), len(new))
-    while start < limit and old[start] == new[start]:
-        start += 1
-    old_end = len(old)
-    new_end = len(new)
-    while old_end > start and new_end > start and old[old_end - 1] == new[new_end - 1]:
-        old_end -= 1
-        new_end -= 1
-    return start, old_end - start, [dict(e) for e in new[start:new_end]]
 
 
 @dataclass
@@ -352,7 +336,7 @@ class Turn:
         splice: tuple[int, int, list[Object]] | None = None
         if self._trace_dirty:
             new_trace = self.trace
-            splice = _diff_trace_splice(self._emitted_trace, new_trace)
+            splice = diff_trace_splice(self._emitted_trace, new_trace)
             self._emitted_trace = [dict(e) for e in new_trace]
         if splice is not None:
             index, delete_count, entries = splice
@@ -553,14 +537,16 @@ class Codex(Backend):
         )
 
     def connect_resident(self, *, on_exit: Callable[[HubError], None] | None = None) -> Rpc:
-        profile, _ = self.prepare_home()
-        return Rpc(
+        profile, version = self.prepare_home()
+        rpc = Rpc(
             ["codex", "app-server", "--listen", "stdio://"],
             str(self.paths.project),
             self._env_for(profile),
             resident=True,
             on_exit=on_exit,
         )
+        rpc.spawn_auth_version = version  # type: ignore[attr-defined]
+        return rpc
 
     async def thread(
         self,

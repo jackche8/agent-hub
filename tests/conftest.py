@@ -138,7 +138,7 @@ def start_test_serve(paths: Paths, *, entry: str = TEST_ENTRY) -> tuple[subproce
     env = {k: v for k, v in os.environ.items() if k != "AGENT_HUB_CHILD"}
     token_path = paths.data / "service.token"
     last_err = ""
-    for attempt in range(5):
+    for attempt in range(8):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -160,14 +160,16 @@ def start_test_serve(paths: Paths, *, entry: str = TEST_ENTRY) -> tuple[subproce
             stdout=subprocess.DEVNULL,
             stderr=stderr_file,
         )
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 30.0
         try:
             retry_port = False
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     stderr_file.seek(0)
                     last_err = stderr_file.read().decode("utf-8", errors="replace").strip()
-                    if "PORT_IN_USE" in last_err and attempt < 4:
+                    if (
+                        "PORT_IN_USE" in last_err or "Address already in use" in last_err
+                    ) and attempt < 7:
                         retry_port = True
                         break
                     pytest.fail(f"Console exited early with code {proc.returncode}: {last_err}")

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 
 from agent_hub.biz.events import EventBus
-from agent_hub.biz.runner import DEFAULT_IDLE_MINUTES, PooledCli, Runner
+from agent_hub.biz.runner import DEFAULT_IDLE_MINUTES, OpHandle, PooledCli, Runner
 from agent_hub.logic.common import HubError, Object
 from agent_hub.logic.tool_policy import Plan
 
@@ -296,10 +297,16 @@ async def test_runner_exclusive_eviction_and_single_process_invariant():
     assert proc2.on_exit is not None
     proc2.on_exit(HubError("CLI_EXITED", "stale exit"))
     assert runner.pooled_for(key) is not None and runner.pooled_for(key).rpc is proc3
-    # Real on_exit from proc3 clears slot.pooled cleanly.
+    # Real on_exit from proc3 enters EXCLUSIVE close ownership, closes proc3, then clears slot.pooled.
     assert proc3.on_exit is not None
     proc3.on_exit(HubError("CLI_EXITED", "real exit"))
+    assert runner.slot(key).state == "EXCLUSIVE"
+    evict_owner = runner.slot(key).owner
+    assert evict_owner is not None
+    await asyncio.wait_for(evict_owner.done_event.wait(), timeout=1.0)
+    assert proc3.closed
     assert runner.pooled_for(key) is None
+    assert runner.slot(key).state == "IDLE"
 
 
 async def test_runner_r2_1_zero_await_final_verify_and_config_changed():
@@ -1420,3 +1427,731 @@ async def test_runner_signal_begin_shutdown_and_graceful_teardown(paths):
         assert final_row["answer"] == "partial-before-shutdown"
     finally:
         store.close()
+
+
+# ------------------------------------------------------------------
+# R1 review regressions: real Runner -> Rpc -> fake CLI subprocess -> SQLite chain
+# ------------------------------------------------------------------
+
+_REAL_CLI_STUB = r"""
+import json, os, sys, time
+from pathlib import Path
+
+root = Path(os.environ["HUB_GATE_DIR"])
+mode = os.environ.get("HUB_CLI_MODE", "normal")
+is_agy = Path(sys.argv[0]).name == "agy"
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def upd(u):
+    emit({"method": "session/update", "params": {"sessionId": "s1", "update": u}})
+
+
+def notice(name, turn_id, **kw):
+    emit({"method": name, "params": {"threadId": "h1", "turn": {"id": turn_id, **kw}}})
+
+
+def gate(name):
+    (root / name).touch()
+    end = time.monotonic() + 8.0
+    while not (root / f"{name}-ok").exists() and time.monotonic() < end:
+        time.sleep(0.002)
+
+
+def note(line):
+    with (root / "cli.log").open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+if is_agy:
+    tag = "custom" if "--agent" in sys.argv else "all"
+else:
+    auth_file = Path(os.environ["CODEX_HOME"]) / "auth.json"
+    tag = auth_file.read_text(encoding="utf-8").strip() if auth_file.is_file() else "none"
+
+turn_num = 0
+for raw in sys.stdin:
+    req = json.loads(raw)
+    method = req["method"]
+    params = req.get("params") or {}
+    note(f"{method} {tag}")
+
+    def reply(res):
+        emit({"id": req["id"], "result": res})
+
+    if method == "initialize":
+        reply({"agentCapabilities": {}})
+    elif method == "session/set_model":
+        reply({})
+    elif method in ("session/new", "session/resume"):
+        reply({"sessionId": "s1"})
+        upd(
+            {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "compact"}],
+            }
+        )
+    elif method in ("thread/start", "thread/resume"):
+        if mode == "auth" and method == "thread/start":
+            gate("open")
+        sb = "workspaceWrite" if params.get("sandbox") == "workspace-write" else "readOnly"
+        reply({"thread": {"id": "h1"}, "sandbox": {"type": sb}})
+    elif method == "session/prompt":
+        turn_num += 1
+        prompt_text = params["prompt"][0]["text"]
+        if prompt_text == "/compact" and mode == "empty_compact":
+            reply({})
+            continue
+        upd({"sessionUpdate": "agent_message_chunk", "content": {"text": "A😀"}})
+        upd({"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "t", "rawInput": 0})
+        upd({"sessionUpdate": "agent_message_chunk", "content": {"text": "B"}})
+        upd(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc1",
+                "status": "completed",
+                "rawOutput": False,
+            }
+        )
+        if mode == "hang":
+            continue
+        if mode == "after":
+            print(
+                json.dumps({"id": req["id"], "result": {"stopReason": "end_turn"}}) + "\ninvalid",
+                flush=True,
+            )
+            continue
+        reply({"stopReason": "end_turn"})
+        if mode == "badidle" and turn_num == 1:
+            gate("idle")
+            print("invalid", flush=True)
+    elif method == "turn/start":
+        turn_num += 1
+        tid = f"t{turn_num}"
+        if mode == "preid":
+            gate("bind")
+        reply({"turn": {"id": tid}})
+        notice("turn/started", tid)
+        emit(
+            {
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": "h1", "turnId": tid, "itemId": "m1", "delta": "A"},
+            }
+        )
+        if mode in ("preid", "hang"):
+            continue
+        if mode == "hold":
+            gate("finish")
+        notice(
+            "turn/completed",
+            tid,
+            status="completed",
+            items=[{"type": "agentMessage", "id": "m1", "phase": "final_answer", "text": "A😀B"}],
+        )
+    elif method == "turn/interrupt":
+        reply({})
+        notice("turn/completed", params["turnId"], status="interrupted", items=[])
+    elif method == "session/cancel":
+        if mode != "hang":
+            pass
+
+if mode in ("tail", "after"):
+    gate("close")
+"""
+
+
+async def _wait_until(predicate, *, timeout: float = 3.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.002)
+
+
+def _install_fake_cli(bin_dir, backend_name: str) -> None:
+    import sys
+
+    exe = bin_dir / backend_name
+    exe.write_text(f"#!{sys.executable} -B\n{_REAL_CLI_STUB}", encoding="utf-8")
+    exe.chmod(0o700)
+
+
+async def test_runner_real_chain_r2_1_agy_zero_window_and_codex_auth_version(
+    paths, tmp_path, monkeypatch
+):
+    from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.sessions import Sessions
+    from agent_hub.logic.tool_policy import Permissions, Settings
+
+    # --- Blocker #1: AGY final verify, request registration, and stdin write share ONE loop step ---
+    bin_agy = tmp_path / "bin_agy"
+    gate_agy = tmp_path / "gate_agy"
+    bin_agy.mkdir()
+    gate_agy.mkdir()
+    _install_fake_cli(bin_agy, "agy")
+    monkeypatch.setenv("PATH", f"{bin_agy}:{os.environ['PATH']}")
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_agy))
+    monkeypatch.setenv("HUB_CLI_MODE", "normal")
+
+    store = Sessions(paths)
+    runner = Runner(EventBus())
+    try:
+        aid = store.create(
+            "AGY", {"backend": "agy", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        key = ("p1", aid)
+        d1 = await runner.dispatch_turn(key, store, aid, "warm", "send")
+        r1 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d1["turn_id"], 3.0), 3.5)
+        assert r1["status"] == "completed" and r1["answer"] == "A😀B"
+
+        cli = runner.pooled_for(key).rpc  # type: ignore[union-attr]
+        prev_seq = cli._seq
+        d2 = await runner.dispatch_turn(key, store, aid, "second", "send")
+        h2 = runner.slot(key).owner
+        assert h2 is not None
+        await asyncio.sleep(0)
+        # Immediately upon entering RUNNING, session/prompt MUST already be registered & written!
+        assert h2.state == "RUNNING"
+        assert cli._seq > prev_seq
+        assert cli._active_sink is not None
+
+        # Permission narrowing after send only affects the next turn; active turn finishes cleanly.
+        store.configure(Settings(permissions=Permissions(builtins={"agy": []})))
+        assert await runner.evict_all_idle() == 0
+        await asyncio.wait_for(h2.done_event.wait(), 3.0)
+        assert store.turn(aid, d2["turn_id"])["status"] == "completed"
+
+        d3 = await runner.dispatch_turn(key, store, aid, "third", "send")
+        r3 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d3["turn_id"], 3.0), 3.5)
+        assert r3["status"] == "completed"
+        assert (gate_agy / "cli.log").read_text(encoding="utf-8").splitlines()[-1] == (
+            "session/prompt custom"
+        )
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+    # --- Blocker #2: Codex login source change during thread/start triggers rebuild before turn/start ---
+    bin_codex = tmp_path / "bin_codex"
+    gate_codex = tmp_path / "gate_codex"
+    codex_home = tmp_path / "codex_src"
+    bin_codex.mkdir()
+    gate_codex.mkdir()
+    codex_home.mkdir()
+    _install_fake_cli(bin_codex, "codex")
+    source_auth = codex_home / "auth.json"
+    source_auth.write_text("A", encoding="utf-8")
+    monkeypatch.setenv("PATH", f"{bin_codex}:{os.environ['PATH']}")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_codex))
+    monkeypatch.setenv("HUB_CLI_MODE", "auth")
+
+    store_c = Sessions(paths)
+    runner_c = Runner(EventBus())
+    try:
+        aid_c = store_c.create(
+            "Codex", {"backend": "codex", "profile": {"name": "c"}, "deny_write": False}
+        )["agent_id"]
+        key_c = ("p1", aid_c)
+        d1 = await runner_c.dispatch_turn(key_c, store_c, aid_c, "first", "send")
+        h1 = runner_c.slot(key_c).owner
+        assert h1 is not None
+        await _wait_until((gate_codex / "open").exists)
+        # Rotate login source while thread/start is in flight.
+        source_auth.rename(codex_home / "stale.json")
+        source_auth.write_text("B", encoding="utf-8")
+        (gate_codex / "open-ok").touch()
+        await asyncio.wait_for(h1.done_event.wait(), 3.0)
+        assert store_c.turn(aid_c, d1["turn_id"])["status"] == "completed"
+
+        lines = (gate_codex / "cli.log").read_text(encoding="utf-8").splitlines()
+        assert "turn/start A" not in lines
+        assert "turn/start B" in lines
+        assert (
+            runner_c.pooled_for(key_c).launch_config[1]  # type: ignore[union-attr]
+            == Codex(store_c.paths, aid_c).auth_version()
+        )
+        assert (store_c.paths.directory / "codex" / "auth.json").read_text(encoding="utf-8") == "B"
+    finally:
+        (gate_codex / "open-ok").touch()
+        await runner_c.shutdown(grace_sec=0.2)
+        store_c.close()
+
+
+async def test_runner_real_chain_process_close_ownership_and_idle_protocol_error(
+    paths, tmp_path, monkeypatch
+):
+    from contextlib import suppress
+
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "bin_close"
+    gate_dir = tmp_path / "gate_close"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    _install_fake_cli(bin_dir, "agy")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_dir))
+
+    # --- Case A: Idle CLI emits invalid JSON -> EXCLUSIVE close ownership terminates living child ---
+    monkeypatch.setenv("HUB_CLI_MODE", "badidle")
+    store = Sessions(paths)
+    runner = Runner(EventBus())
+    older = None
+    try:
+        aid = store.create(
+            "BadIdle", {"backend": "agy", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        key = ("p1", aid)
+        d1 = await runner.dispatch_turn(key, store, aid, "hi", "send")
+        r1 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d1["turn_id"], 3.0), 3.5)
+        assert r1["status"] == "completed"
+        older = runner.pooled_for(key).rpc  # type: ignore[union-attr]
+
+        (gate_dir / "idle-ok").touch()
+        await _wait_until(lambda: older._fatal is not None)
+        # Wait for the EXCLUSIVE close owner to confirm process exit and release slot cleanly.
+        await _wait_until(lambda: runner.slot(key).state == "IDLE")
+        assert older.proc.returncode is not None
+        assert runner.pooled_processes == 0
+
+        # Subsequent turn spawns a clean replacement with no surviving old CLI.
+        monkeypatch.setenv("HUB_CLI_MODE", "normal")
+        d2 = await runner.dispatch_turn(key, store, aid, "after", "send")
+        r2 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d2["turn_id"], 3.0), 3.5)
+        assert r2["status"] == "completed"
+        newer = runner.pooled_for(key).rpc  # type: ignore[union-attr]
+        assert older.proc.returncode is not None and newer.proc.returncode is None
+    finally:
+        (gate_dir / "idle-ok").touch()
+        await runner.shutdown(grace_sec=0.2)
+        if older is not None and older.proc.returncode is None:
+            await older.close()
+        store.close()
+
+    # --- Case B: Cancelling evict_slot mid-close MUST NOT release slot before child exits ---
+    gate_tail = tmp_path / "gate_tail"
+    gate_tail.mkdir()
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_tail))
+    monkeypatch.setenv("HUB_CLI_MODE", "tail")
+    store2 = Sessions(paths)
+    runner2 = Runner(EventBus())
+    older2 = None
+    try:
+        aid2 = store2.create(
+            "Tail", {"backend": "agy", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        key2 = ("p1", aid2)
+        d1 = await runner2.dispatch_turn(key2, store2, aid2, "hi", "send")
+        r1 = await asyncio.wait_for(runner2.wait_turn(key2, store2, aid2, d1["turn_id"], 3.0), 3.5)
+        assert r1["status"] == "completed"
+        older2 = runner2.pooled_for(key2).rpc  # type: ignore[union-attr]
+
+        evict_job = asyncio.create_task(runner2.evict_slot(key2))
+        await _wait_until((gate_tail / "close").exists)
+        assert runner2.slot(key2).state == "EXCLUSIVE"
+        evict_job.cancel()
+        with suppress(asyncio.CancelledError):
+            await evict_job
+
+        # Even after caller cancellation, slot stays EXCLUSIVE and rejects concurrent dispatch.
+        assert runner2.slot(key2).state == "EXCLUSIVE"
+        assert runner2.pooled_processes == 1
+        assert older2.proc.returncode is None
+        with pytest.raises(HubError) as busy_exc:
+            await runner2.acquire_turn(key2, "send", turn_id="t-race", interrupt=True)
+        assert busy_exc.value.code == "AGENT_BUSY"
+
+        (gate_tail / "close-ok").touch()
+        await _wait_until(lambda: runner2.slot(key2).state == "IDLE")
+        assert older2.proc.returncode is not None
+        assert runner2.pooled_processes == 0
+    finally:
+        (gate_tail / "close-ok").touch()
+        await runner2.shutdown(grace_sec=0.2)
+        if older2 is not None and older2.proc.returncode is None:
+            await older2.close()
+        store2.close()
+
+
+async def test_runner_real_chain_concurrent_interrupt_and_codex_preid_cancel(
+    paths, tmp_path, monkeypatch
+):
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "bin_int"
+    gate_dir = tmp_path / "gate_int"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    _install_fake_cli(bin_dir, "codex")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_dir))
+
+    # --- Blocker #4: Two concurrent interrupt=True callers only cancel the original owner ---
+    monkeypatch.setenv("HUB_CLI_MODE", "hang")
+    store = Sessions(paths)
+    runner = Runner(EventBus(), cancel_grace_sec=0.4)
+    try:
+        aid = store.create(
+            "CodexInt", {"backend": "codex", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        key = ("p1", aid)
+        d0 = await runner.dispatch_turn(key, store, aid, "first", "send")
+        h0 = runner.slot(key).owner
+        assert h0 is not None
+        await _wait_until(lambda: bool(h0.live_turn and h0.live_turn.answer))
+
+        accepted: list[tuple[OpHandle, str]] = []
+        rejected: list[str] = []
+
+        async def contender(label: str) -> None:
+            try:
+                job = await runner.dispatch_turn(key, store, aid, label, "send", interrupt=True)
+                owner = runner.slot(key).owner
+                assert owner is not None
+                accepted.append((owner, job["turn_id"]))
+            except HubError as exc:
+                rejected.append(exc.code)
+
+        await asyncio.gather(contender("a"), contender("b"))
+        assert len(accepted) == 1
+        assert rejected == ["AGENT_BUSY"]
+        assert store.turn(aid, d0["turn_id"])["status"] == "cancelled"
+        winner_handle, winner_tid = accepted[0]
+        assert not winner_handle.cancel_event.is_set()
+        assert store.turn(aid, winner_tid)["status"] == "running"
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+    # --- Blocker #5: Codex cancel before native_turn_id binds sends turn/interrupt once it arrives ---
+    gate_pre = tmp_path / "gate_preid"
+    gate_pre.mkdir()
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_pre))
+    monkeypatch.setenv("HUB_CLI_MODE", "preid")
+    store2 = Sessions(paths)
+    runner2 = Runner(EventBus(), cancel_grace_sec=0.5)
+    try:
+        aid2 = store2.create(
+            "PreId", {"backend": "codex", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        key2 = ("p1", aid2)
+        d1 = await runner2.dispatch_turn(key2, store2, aid2, "slow-bind", "send")
+        h1 = runner2.slot(key2).owner
+        assert h1 is not None
+        await _wait_until((gate_pre / "bind").exists)
+        assert h1.native_turn_id is None
+
+        await runner2.request_cancel(key2, persist_cancel=lambda cur: store2.cancel(aid2, cur))
+        (gate_pre / "bind-ok").touch()
+        await asyncio.wait_for(h1.done_event.wait(), 2.0)
+
+        row = store2.turn(aid2, d1["turn_id"])
+        assert row["status"] == "cancelled"
+        assert row["answer"] == "A"
+        assert h1.cli is not None and h1.cli.rpc.proc.returncode is None  # Healthy CLI kept alive!
+        log_lines = (gate_pre / "cli.log").read_text(encoding="utf-8").splitlines()
+        assert sum(1 for ln in log_lines if ln.startswith("turn/interrupt ")) == 1
+    finally:
+        (gate_pre / "bind-ok").touch()
+        await runner2.shutdown(grace_sec=0.2)
+        store2.close()
+
+
+async def test_runner_real_chain_sqlite_lock_nonblocking_and_readonly_cancel(
+    paths, tmp_path, monkeypatch
+):
+    import sqlite3
+    import time
+
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "bin_sql"
+    gate_dir = tmp_path / "gate_sql"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    _install_fake_cli(bin_dir, "codex")
+    _install_fake_cli(bin_dir, "agy")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_dir))
+
+    # --- Case 6a: External SQLite write lock never stalls event loop; overlays stay consistent ---
+    monkeypatch.setenv("HUB_CLI_MODE", "hold")
+    store = Sessions(paths)
+    runner = Runner(EventBus())
+    try:
+        aid = store.create(
+            "SqlLock", {"backend": "codex", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        key = ("p1", aid)
+        d1 = await runner.dispatch_turn(key, store, aid, "go", "send")
+        h1 = runner.slot(key).owner
+        assert h1 is not None
+        await _wait_until(
+            lambda: (gate_dir / "finish").exists() and bool(h1.live_turn and h1.live_turn.answer)
+        )
+
+        ext_db = sqlite3.connect(store.paths.directory / "hub.db", isolation_level=None)
+        try:
+            ext_db.execute("BEGIN IMMEDIATE")
+            loop = asyncio.get_running_loop()
+            t0 = time.monotonic()
+            sentinel: asyncio.Future[float] = loop.create_future()
+            loop.call_later(0.02, lambda: sentinel.set_result(time.monotonic() - t0))
+            (gate_dir / "finish-ok").touch()
+            delay = await asyncio.wait_for(sentinel, 1.0)
+            assert delay < 0.15  # Never blocked for 5s!
+            msgs_ov, _ = runner.overlay_messages_sync(
+                key, store.messages(aid, None, d1["turn_id"], 1, True)
+            )
+            agent_ov = runner.overlay_agent_sync(key, store.agent(aid))
+            assert h1.state == "FINALIZING"
+            assert msgs_ov["items"][0]["status"] == "running"
+            assert agent_ov["status"] == "running"
+            assert store.turn(aid, d1["turn_id"])["status"] == "running"
+        finally:
+            ext_db.rollback()
+            ext_db.close()
+
+        await asyncio.wait_for(h1.done_event.wait(), 2.0)
+        assert store.turn(aid, d1["turn_id"])["status"] == "completed"
+    finally:
+        (gate_dir / "finish-ok").touch()
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+    # --- Case 6b: Readonly DB error on persist_cancel never blocks cancel convergence ---
+    monkeypatch.setenv("HUB_CLI_MODE", "hang")
+    store2 = Sessions(paths)
+    runner2 = Runner(EventBus(), cancel_grace_sec=0.08)
+    try:
+        aid2 = store2.create(
+            "ReadOnly", {"backend": "agy", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        key2 = ("p1", aid2)
+        d2 = await runner2.dispatch_turn(key2, store2, aid2, "hang", "send")
+        h2 = runner2.slot(key2).owner
+        assert h2 is not None
+        await _wait_until(lambda: bool(h2.live_turn and h2.live_turn.answer))
+        try:
+            store2.db.execute("PRAGMA query_only=ON")
+            with pytest.raises(HubError) as exc:
+                await runner2.dispatch_turn(key2, store2, aid2, "takeover", "send", interrupt=True)
+            assert exc.value.code == "STORAGE_UNAVAILABLE"
+            assert h2.cancel_event.is_set()
+            assert h2.cancel_task is not None
+            assert h2.done_event.is_set()
+            assert runner2.pending_finishes == 1
+        finally:
+            store2.db.execute("PRAGMA query_only=OFF")
+        assert await runner2.flush_dirty_finish(key2, force=True) is True
+        assert store2.turn(aid2, d2["turn_id"])["status"] == "cancelled"
+    finally:
+        await runner2.shutdown(grace_sec=0.2)
+        store2.close()
+
+
+async def test_runner_real_chain_shutdown_order_and_resume_drain_blocked(
+    paths, tmp_path, monkeypatch
+):
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "bin_shut"
+    gate_dir = tmp_path / "gate_shut"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    _install_fake_cli(bin_dir, "agy")
+    _install_fake_cli(bin_dir, "codex")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_dir))
+    monkeypatch.setenv("HUB_CLI_MODE", "tail")
+
+    store = Sessions(paths)
+    runner = Runner(EventBus(), reap_interval_sec=0.005, idle_minutes=0.00001)
+    try:
+        a1 = store.create(
+            "SlowReap", {"backend": "agy", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        k1 = ("p1", a1)
+        d1 = await runner.dispatch_turn(k1, store, a1, "warm", "send")
+        assert (await asyncio.wait_for(runner.wait_turn(k1, store, a1, d1["turn_id"], 3.0), 3.5))[
+            "status"
+        ] == "completed"
+
+        monkeypatch.setenv("HUB_CLI_MODE", "hang")
+        a2 = store.create(
+            "Active", {"backend": "codex", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        k2 = ("p1", a2)
+        d2 = await runner.dispatch_turn(k2, store, a2, "active", "send")
+        h2 = runner.slot(k2).owner
+        assert h2 is not None
+        await _wait_until(lambda: bool(h2.live_turn and h2.live_turn.answer))
+
+        runner.start_reaper()
+        await _wait_until((gate_dir / "close").exists)
+        assert runner.slot(k1).state == "EXCLUSIVE"
+
+        runner.begin_shutdown()
+        # resume_drain() MUST be forbidden after begin_shutdown()!
+        with pytest.raises(HubError) as res_exc:
+            runner.resume_drain()
+        assert res_exc.value.code == "SERVICE_DRAINING"
+        assert runner.draining is True
+
+        shut_task = asyncio.create_task(runner.shutdown(grace_sec=0.2))
+        # Active turn MUST receive cancel immediately even while reaper is blocked closing a1!
+        await asyncio.wait_for(h2.cancel_event.wait(), timeout=0.15)
+        await asyncio.wait_for(h2.done_event.wait(), timeout=0.5)
+        assert store.turn(a2, d2["turn_id"])["error"]["code"] == "DAEMON_RESTARTED"
+        assert runner.slot(k1).state == "EXCLUSIVE"  # Reaper still waiting on gate!
+
+        (gate_dir / "close-ok").touch()
+        await asyncio.wait_for(shut_task, timeout=2.0)
+        assert runner.active_ops == 0
+        assert runner.pooled_processes == 0
+    finally:
+        (gate_dir / "close-ok").touch()
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+
+async def test_runner_real_chain_agy_compact_empty_ack_and_nonblocking_fixes(
+    paths, tmp_path, monkeypatch
+):
+    import json
+
+    from agent_hub.biz.runner import PendingFinish
+    from agent_hub.biz.service import Service
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "bin_nb"
+    gate_dir = tmp_path / "gate_nb"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    _install_fake_cli(bin_dir, "agy")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_dir))
+
+    # --- Blocker #8: AGY structured compact empty {} ack fails with PROTOCOL_ERROR ---
+    monkeypatch.setenv("HUB_CLI_MODE", "empty_compact")
+    bus = EventBus()
+    store = Sessions(paths)
+    runner = Runner(bus)
+    svc = Service(store, runner=runner, events=bus)
+    try:
+        created = await svc.agent_create("agy", name="ModelAgent", model="chosen-model")
+        aid = created["agent_id"]
+        key = (store.paths.key, aid)
+
+        stream = bus.stream(project_key=store.paths.key, agent_id=aid)
+        assert "connected" in await anext(stream)
+
+        d1 = await runner.dispatch_turn(key, store, aid, "hi", "send")
+        r1 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d1["turn_id"], 3.0), 3.5)
+        assert r1["status"] == "completed"
+
+        seen: list[tuple[str, dict]] = []
+        while True:
+            raw = await asyncio.wait_for(anext(stream), 1.0)
+            ev_name = raw.split("event: ")[1].splitlines()[0]
+            ev_data = json.loads(raw.split("data: ")[1])
+            seen.append((ev_name, ev_data))
+            if ev_name == "agent.updated" and ev_data["status"] == "idle":
+                break
+        await stream.aclose()
+
+        # Non-blocking #1: agent.updated carries resolved model AND early agent.commands is published.
+        updated_models = [d.get("model") for n, d in seen if n == "agent.updated"]
+        assert updated_models and all(m == "chosen-model" for m in updated_models)
+        assert any(n == "agent.commands" for n, _ in seen)
+
+        # Blocker #8: structured compact with empty {} ack -> PROTOCOL_ERROR, no fake success note.
+        d2 = await runner.dispatch_turn(key, store, aid, "/compact", "compact")
+        r2 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d2["turn_id"], 3.0), 3.5)
+        assert r2["status"] == "error"
+        assert r2["error"]["code"] == "PROTOCOL_ERROR"
+        assert r2["answer"] == ""
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+    # --- Non-blocking #2: finished_at captured BEFORE waiting on abnormal CLI close (§5.5) ---
+    gate_after = tmp_path / "gate_after"
+    gate_after.mkdir()
+    monkeypatch.setenv("HUB_GATE_DIR", str(gate_after))
+    monkeypatch.setenv("HUB_CLI_MODE", "after")
+    phase = ["before_close"]
+    calls: list[str] = []
+
+    def fake_now() -> str:
+        calls.append(phase[0])
+        return phase[0]
+
+    store2 = Sessions(paths)
+    runner2 = Runner(EventBus(), now_fn=fake_now)
+    try:
+        aid2 = store2.create(
+            "AfterClose", {"backend": "agy", "profile": {"name": "p"}, "deny_write": False}
+        )["agent_id"]
+        key2 = ("p1", aid2)
+        d1 = await runner2.dispatch_turn(key2, store2, aid2, "hi", "send")
+        h1 = runner2.slot(key2).owner
+        assert h1 is not None
+        await _wait_until((gate_after / "close").exists)
+        assert h1.state == "FINALIZING"
+        assert len(calls) == 1
+        phase[0] = "after_close"
+        (gate_after / "close-ok").touch()
+        await asyncio.wait_for(h1.done_event.wait(), 2.0)
+        row = store2.turn(aid2, d1["turn_id"])
+        assert row["status"] == "completed"
+        assert row["finished_at"] == "before_close"
+
+        # --- Non-blocking #3: cancelling one waiter on shared slot.flush_task never cancels peer ---
+        with store2.write():
+            t_dirty = store2.reserve(aid2, "dirty", "send")
+        runner2.slot(key2).dirty_finish = PendingFinish(
+            store=store2,
+            project_key="p1",
+            agent_id=aid2,
+            session_id=store2.agent(aid2)["active_session_id"],
+            turn_id=t_dirty,
+            status="completed",
+            answer="shielded",
+            trace=[],
+            usage=None,
+            error=None,
+            workspace_changed=None,
+            workspace_note=None,
+            finished_at="2026-12-13T08:00:00+00:00",
+            is_lock_error=True,
+            last_error="locked",
+            next_retry_at=0.0,
+        )
+        flush_started = asyncio.Event()
+        flush_release = asyncio.Event()
+        orig_flush_dirty = runner2._run_flush_dirty
+
+        async def gated_flush_dirty(*args, **kwargs):
+            flush_started.set()
+            await flush_release.wait()
+            return await orig_flush_dirty(*args, **kwargs)
+
+        runner2._run_flush_dirty = gated_flush_dirty  # type: ignore[method-assign]
+        w1 = asyncio.create_task(runner2.flush_dirty_finish(key2, force=True))
+        w2 = asyncio.create_task(runner2.flush_dirty_finish(key2, force=True))
+        await asyncio.wait_for(flush_started.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+        w1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w1
+        flush_release.set()
+        assert await asyncio.wait_for(w2, timeout=1.0) is True
+        assert store2.turn(aid2, t_dirty)["status"] == "completed"
+        assert store2.turn(aid2, t_dirty)["answer"] == "shielded"
+    finally:
+        (gate_after / "close-ok").touch()
+        await runner2.shutdown(grace_sec=0.2)
+        store2.close()

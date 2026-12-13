@@ -4149,3 +4149,164 @@ async def test_r10_agy_same_pgid_proxy_watchdog_sigterm_then_sigkill_reaps_upstr
                     fn(p, 9)
                 except ProcessLookupError:
                     pass
+
+
+async def test_r11_b1_watchdog_sigterm_during_agy_proxy_spawn_window_leaves_no_orphan(tmp_path):
+    """R11 B1 via real Runner._shutdown_watchdog: simulated AGY spawns filter_mcp in AGY's PGID; watchdog SIGTERM hits during open_process -> register_owned_pgid window and still reaps AGY, proxy, stubborn upstream, and helper."""
+    import subprocess
+    import sys
+    import time
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.logic.subproc import register_owned_pgid, release_owned_pgid
+
+    md = tmp_path / "r11_wd"
+    md.mkdir()
+
+    upstream_py = tmp_path / "r11_wd_upstream.py"
+    upstream_py.write_text(
+        "import json, os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R11_WD_DIR'])\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "helper = subprocess.Popen(\n"
+        "    [sys.executable, '-B', '-c',\n"
+        "     'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "info = {'pid': os.getpid(), 'ppid': os.getppid(), 'pgid': os.getpgrp(), 'helper': helper.pid}\n"
+        "(md / 'upstream.json').write_text(json.dumps(info), encoding='utf-8')\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw)\n"
+        "    if req.get('method') == 'initialize':\n"
+        "        (md / 'init-seen').touch()\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    cfg = md / "filter.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "command": sys.executable,
+                "args": ["-B", str(upstream_py)],
+                "env": {"R11_WD_DIR": str(md)},
+                "enabled_tools": ["fs_read"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Hold inside open_process after creating upstream PGID, releasing once SIGTERM sets _DEFERRED_EXIT_CODE.
+    wd_proxy = tmp_path / "r11_wd_proxy.py"
+    wd_proxy.write_text(
+        "import asyncio, json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "import anyio\n"
+        "from agent_hub.logic import filter_mcp, subproc\n"
+        "md = Path(os.environ['R11_WD_DIR'])\n"
+        "_orig = anyio.open_process\n"
+        "async def _gated(*a, **kw):\n"
+        "    proc = await _orig(*a, **kw)\n"
+        "    (md / 'window.json').write_text(json.dumps({\n"
+        "        'proxy_pid': os.getpid(), 'proxy_pgid': os.getpgrp(),\n"
+        "        'upstream_pid': proc.pid, 'upstream_pgid': os.getpgid(proc.pid),\n"
+        "    }), encoding='utf-8')\n"
+        "    dl = time.monotonic() + 4.0\n"
+        "    while subproc._DEFERRED_EXIT_CODE is None and time.monotonic() < dl:\n"
+        "        await asyncio.sleep(0.005)\n"
+        "    return proc\n"
+        "anyio.open_process = _gated\n"
+        "asyncio.run(filter_mcp.serve(Path(sys.argv[1])))\n",
+        encoding="utf-8",
+    )
+
+    # Simulated AGY in its own PGID, ignoring SIGTERM, launching filter_mcp in AGY's PGID (start_new_session=False).
+    py_path = os.environ.get("PYTHONPATH")
+    agy_env = {**os.environ, "R11_WD_DIR": str(md), **({"PYTHONPATH": py_path} if py_path else {})}
+    sim_agy = subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import json, os, signal, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "md = Path(os.environ['R11_WD_DIR'])\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"proxy = subprocess.Popen([sys.executable, '-B', {str(wd_proxy)!r}, {str(cfg)!r}], "
+                "stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=False)\n"
+                "(md / 'agy.json').write_text(json.dumps({'agy_pid': os.getpid(), 'agy_pgid': os.getpgrp(), 'proxy_pid': proxy.pid}), encoding='utf-8')\n"
+                "time.sleep(60)\n"
+            ),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=agy_env,
+        start_new_session=True,
+    )
+    register_owned_pgid(sim_agy.pid)
+    tracked_pids = [sim_agy.pid]
+    try:
+        await _r2_wait_until(
+            lambda: (
+                (md / "agy.json").exists()
+                and (md / "window.json").exists()
+                and (md / "upstream.json").exists()
+            ),
+            timeout=5.0,
+        )
+        agy_info = json.loads((md / "agy.json").read_text(encoding="utf-8"))
+        win_info = json.loads((md / "window.json").read_text(encoding="utf-8"))
+        up_info = json.loads((md / "upstream.json").read_text(encoding="utf-8"))
+        tracked_pids.extend([agy_info["proxy_pid"], up_info["pid"], up_info["helper"]])
+
+        assert win_info["proxy_pgid"] == agy_info["agy_pgid"]
+        assert up_info["pgid"] == up_info["pid"]
+        assert up_info["pgid"] != agy_info["agy_pgid"]
+
+        runner = Runner(EventBus())
+        t0 = time.monotonic()
+        runner.begin_shutdown(grace_sec=0.05)
+        assert runner._shutdown_watchdog_task is not None
+        await runner._shutdown_watchdog_task
+        await runner.shutdown(grace_sec=0.05)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0, f"watchdog shutdown took {elapsed:.3f}s"
+
+        await asyncio.to_thread(sim_agy.wait, 2.0)
+        await _r2_wait_until(
+            lambda: (
+                not any(
+                    _r4_pid_or_pgid_alive(p)
+                    for p in (
+                        agy_info["agy_pid"],
+                        agy_info["proxy_pid"],
+                        up_info["pid"],
+                        up_info["helper"],
+                    )
+                )
+            ),
+            timeout=1.0,
+        )
+        assert not (md / "init-seen").exists()
+        for label, pid in (
+            ("agy", agy_info["agy_pid"]),
+            ("filter_mcp", agy_info["proxy_pid"]),
+            ("upstream", up_info["pid"]),
+            ("helper", up_info["helper"]),
+        ):
+            assert not _r4_pid_or_pgid_alive(pid), f"R11 watchdog {label} pid/pgid {pid} leaked"
+    finally:
+        release_owned_pgid(sim_agy.pid)
+        for p in tracked_pids:
+            for fn in (os.killpg, os.kill):
+                try:
+                    fn(p, 9)
+                except ProcessLookupError:
+                    pass
+        if sim_agy.poll() is None:
+            sim_agy.kill()
+            sim_agy.wait(timeout=2)

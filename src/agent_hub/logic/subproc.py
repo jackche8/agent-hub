@@ -24,6 +24,8 @@ _ACTIVE_CLEANUPS: set[asyncio.Task[None]] = set()
 _PGID_LOCK = threading.Lock()
 _OWNED_PGIDS: set[int] = set()
 _OWNED_PGIDS_LOCKFREE: tuple[int, ...] = ()
+_SPAWNING_COUNT = 0
+_DEFERRED_EXIT_CODE: int | None = None
 _ORIG_CREATE_SUBPROCESS_EXEC = asyncio.create_subprocess_exec
 _PROC_TRANSPORTS: WeakKeyDictionary[asyncio.subprocess.Process, asyncio.SubprocessTransport] = (
     WeakKeyDictionary()
@@ -61,6 +63,24 @@ def owned_pgids_snapshot() -> list[int]:
 def owned_pgids_lockfree() -> tuple[int, ...]:
     """Lock-free immutable snapshot safe to read inside synchronous signal handlers."""
     return _OWNED_PGIDS_LOCKFREE
+
+
+def _kill_owned_and_exit(exit_code: int) -> None:
+    for pgid in _OWNED_PGIDS_LOCKFREE:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    os._exit(exit_code)
+
+
+def handle_sigterm_exit(exit_code: int = 143) -> None:
+    """Synchronous SIGTERM helper: kill all owned PGIDs and _exit, or defer while a spawn is in flight."""
+    global _DEFERRED_EXIT_CODE
+    if _SPAWNING_COUNT > 0:
+        _DEFERRED_EXIT_CODE = exit_code
+        return
+    _kill_owned_and_exit(exit_code)
 
 
 def signal_owned_pgid(pgid: int, sig: int) -> bool:
@@ -294,19 +314,29 @@ async def spawn_anyio_process(
 ) -> anyio.abc.Process:
     """Unified anyio.open_process launcher: starts a new session and registers PGID ownership.
 
+    Tracks in-flight spawns with `_SPAWNING_COUNT` so a SIGTERM arriving between process creation
+    and PGID registration defers exit until registration (or failure) completes, then immediately
+    SIGKILLs all owned PGIDs and exits.
     anyio's Process.wait() watches protocol.exited directly (independent of stdout/stderr pipe EOF).
     """
-    proc = await anyio.open_process(
-        list(command),
-        stdin=stdin,
-        stdout=stdout,
-        stderr=stderr,
-        cwd=cwd,
-        env=env,
-        start_new_session=True,
-    )
-    register_owned_pgid(proc.pid)
-    return proc
+    global _SPAWNING_COUNT
+    _SPAWNING_COUNT += 1
+    try:
+        proc = await anyio.open_process(
+            list(command),
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            cwd=cwd,
+            env=env,
+            start_new_session=True,
+        )
+        register_owned_pgid(proc.pid)
+        return proc
+    finally:
+        _SPAWNING_COUNT -= 1
+        if _DEFERRED_EXIT_CODE is not None and _SPAWNING_COUNT == 0:
+            _kill_owned_and_exit(_DEFERRED_EXIT_CODE)
 
 
 def close_process_pipes(

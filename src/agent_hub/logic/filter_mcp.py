@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import signal
 import sys
 from contextlib import suppress
@@ -13,7 +12,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent
 
 from .mcp_catalog import allowed, connect, list_tools
-from .subproc import owned_pgids_lockfree
+from .subproc import handle_sigterm_exit
 
 # Shorter inner budgets so the proxy reaps stubborn upstreams within the outer 2s EOF grace.
 _PROXY_EOF_GRACE = 0.5
@@ -21,10 +20,7 @@ _PROXY_TERM_GRACE = 0.5
 
 
 def _on_sigterm(_signum: int, _frame: object) -> None:
-    for pgid in owned_pgids_lockfree():
-        with suppress(OSError):
-            os.killpg(pgid, signal.SIGKILL)
-    os._exit(143)
+    handle_sigterm_exit(143)
 
 
 async def serve(path: Path):

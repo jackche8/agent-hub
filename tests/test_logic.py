@@ -5092,8 +5092,8 @@ async def test_r8_owned_stdio_client_matches_sdk_differential(scenario, tmp_path
         "            tools = [{'name': f'big_{i:03d}', 'description': pad, 'inputSchema': {'type': 'object'}} for i in range(600)]\n"
         "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': tools}})\n"
         "        elif sc == 'broken_stdin_keep_stdout':\n"
-        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 'p1', 'inputSchema': {'type': 'object'}}], 'nextCursor': 'c2'}})\n"
         "            os.close(0)\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 'p1', 'inputSchema': {'type': 'object'}}], 'nextCursor': 'c2'}})\n"
         "            time.sleep(10)\n"
         "            break\n"
         "        elif sc == 'eof_no_newline':\n"
@@ -5589,3 +5589,203 @@ async def test_r10_b1_b2_filter_proxy_descendant_cleanup_and_32mib_call(tmp_path
             if key in info:
                 with suppress(ProcessLookupError, OSError):
                     os.kill(info[key], signal.SIGKILL)
+
+
+async def test_r11_b1_sigterm_during_spawn_registration_window_kills_upstream_and_handles_failure(
+    tmp_path,
+):
+    """R11 B1: SIGTERM arriving after open_process creates upstream PGID but before register_owned_pgid must defer exit, register PGID, immediately SIGKILL upstream+helper (before MCP init), and also honor deferred exit on spawn failure."""
+    import asyncio
+    import json
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    from contextlib import suppress
+
+    from agent_hub.logic.subproc import release_owned_pgid, spawn_anyio_process
+
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    py_path = os.environ.get("PYTHONPATH")
+    base_env = {**os.environ, **({"PYTHONPATH": py_path} if py_path else {})}
+    created_pids: list[int] = []
+
+    try:
+        # --- Case A: Direct SIGTERM to filter_mcp inside the open_process -> register_owned_pgid window ---
+        md_a = tmp_path / "r11_direct"
+        md_a.mkdir()
+
+        upstream_py = tmp_path / "r11_upstream.py"
+        upstream_py.write_text(
+            "import json, os, signal, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "md = Path(os.environ['R11_DIR'])\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "helper = subprocess.Popen(\n"
+            "    [sys.executable, '-B', '-c',\n"
+            "     'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],\n"
+            "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+            ")\n"
+            "info = {'pid': os.getpid(), 'ppid': os.getppid(), 'pgid': os.getpgrp(), 'helper': helper.pid}\n"
+            "(md / 'upstream.json').write_text(json.dumps(info), encoding='utf-8')\n"
+            "for raw in sys.stdin:\n"
+            "    req = json.loads(raw)\n"
+            "    if req.get('method') == 'initialize':\n"
+            "        (md / 'init-seen').touch()\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+
+        cfg_a = md_a / "filter.json"
+        cfg_a.write_text(
+            json.dumps(
+                {
+                    "command": sys.executable,
+                    "args": ["-B", str(upstream_py)],
+                    "env": {"R11_DIR": str(md_a)},
+                    "enabled_tools": ["ok_tool"],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        race_proxy = tmp_path / "r11_race_proxy.py"
+        race_proxy.write_text(
+            "import asyncio, json, os, sys\n"
+            "from pathlib import Path\n"
+            "import anyio\n"
+            "from agent_hub.logic import filter_mcp\n"
+            "md = Path(os.environ['R11_DIR'])\n"
+            "_orig = anyio.open_process\n"
+            "async def _gated(*a, **kw):\n"
+            "    proc = await _orig(*a, **kw)\n"
+            "    (md / 'window.json').write_text(json.dumps({\n"
+            "        'proxy_pid': os.getpid(), 'upstream_pid': proc.pid, 'upstream_pgid': os.getpgid(proc.pid)\n"
+            "    }), encoding='utf-8')\n"
+            "    while not (md / 'release').exists():\n"
+            "        await asyncio.sleep(0.005)\n"
+            "    return proc\n"
+            "anyio.open_process = _gated\n"
+            "asyncio.run(filter_mcp.serve(Path(sys.argv[1])))\n",
+            encoding="utf-8",
+        )
+
+        proxy = await spawn_anyio_process(
+            [sys.executable, "-B", str(race_proxy), str(cfg_a)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={**base_env, "R11_DIR": str(md_a)},
+        )
+        created_pids.append(proxy.pid)
+        try:
+            deadline = time.monotonic() + 5.0
+            while (
+                not (md_a / "window.json").exists() or not (md_a / "upstream.json").exists()
+            ) and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert (md_a / "window.json").exists() and (md_a / "upstream.json").exists()
+            up_info = json.loads((md_a / "upstream.json").read_text(encoding="utf-8"))
+            created_pids.extend([up_info["pid"], up_info["helper"]])
+            assert up_info["pgid"] == up_info["pid"]
+            assert up_info["pgid"] != proxy.pid
+
+            # Deliver SIGTERM while open_process has created upstream PGID but has NOT returned to register_owned_pgid.
+            os.kill(proxy.pid, signal.SIGTERM)
+            await asyncio.sleep(0.05)
+            assert proxy.returncode is None, (
+                "proxy must defer _exit until spawn finishes registration"
+            )
+
+            t_rel = time.monotonic()
+            (md_a / "release").touch()
+            rc = await asyncio.wait_for(proxy.wait(), timeout=1.5)
+            assert rc == 143, f"expected deferred os._exit(143), got rc={rc}"
+            assert time.monotonic() - t_rel < 0.8
+            assert not (md_a / "init-seen").exists(), (
+                "deferred exit must fire right after registration, before MCP initialize"
+            )
+            reap_dl = time.monotonic() + 1.0
+            while (
+                _pid_alive(up_info["pid"]) or _pid_alive(up_info["helper"])
+            ) and time.monotonic() < reap_dl:
+                await asyncio.sleep(0.01)
+            assert not _pid_alive(up_info["pid"]), f"upstream {up_info['pid']} escaped SIGTERM"
+            assert not _pid_alive(up_info["helper"]), f"helper {up_info['helper']} escaped SIGTERM"
+        finally:
+            if proxy.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    os.killpg(proxy.pid, signal.SIGKILL)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(proxy.wait(), timeout=1.0)
+            await proxy.aclose()
+            release_owned_pgid(proxy.pid)
+
+        # --- Case B: Spawn failure branch while SIGTERM is deferred must still kill existing owned PGIDs and _exit(143) ---
+        md_b = tmp_path / "r11_fail"
+        md_b.mkdir()
+        fail_runner = tmp_path / "r11_fail_runner.py"
+        fail_runner.write_text(
+            "import asyncio, json, os, signal, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "import anyio\n"
+            "from agent_hub.logic import filter_mcp, subproc\n"
+            "md = Path(os.environ['R11_DIR'])\n"
+            "dummy = subprocess.Popen(\n"
+            "    [sys.executable, '-B', '-c',\n"
+            "     'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],\n"
+            "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+            "    start_new_session=True,\n"
+            ")\n"
+            "subproc.register_owned_pgid(dummy.pid)\n"
+            "(md / 'dummy.pid').write_text(str(dummy.pid), encoding='utf-8')\n"
+            "async def _fail_open(*a, **kw):\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    await asyncio.sleep(0)\n"
+            "    raise FileNotFoundError('missing upstream binary')\n"
+            "anyio.open_process = _fail_open\n"
+            "cfg = md / 'filter.json'\n"
+            "cfg.write_text(json.dumps({'command': 'nonexistent-mcp-bin', 'args': []}), encoding='utf-8')\n"
+            "asyncio.run(filter_mcp.serve(cfg))\n",
+            encoding="utf-8",
+        )
+        fail_proc = await spawn_anyio_process(
+            [sys.executable, "-B", str(fail_runner)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={**base_env, "R11_DIR": str(md_b)},
+        )
+        created_pids.append(fail_proc.pid)
+        try:
+            rc_b = await asyncio.wait_for(fail_proc.wait(), timeout=3.0)
+            assert rc_b == 143, f"spawn failure with pending SIGTERM must exit 143, got {rc_b}"
+            dummy_pid = int((md_b / "dummy.pid").read_text(encoding="utf-8").strip())
+            created_pids.append(dummy_pid)
+            reap_dl = time.monotonic() + 1.0
+            while _pid_alive(dummy_pid) and time.monotonic() < reap_dl:
+                await asyncio.sleep(0.01)
+            assert not _pid_alive(dummy_pid), (
+                f"dummy owned PGID {dummy_pid} survived spawn-failure deferred exit"
+            )
+        finally:
+            if fail_proc.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    os.killpg(fail_proc.pid, signal.SIGKILL)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(fail_proc.wait(), timeout=1.0)
+            await fail_proc.aclose()
+            release_owned_pgid(fail_proc.pid)
+    finally:
+        for pid in created_pids:
+            with suppress(ProcessLookupError, OSError):
+                os.killpg(pid, signal.SIGKILL)
+            with suppress(ProcessLookupError, OSError):
+                os.kill(pid, signal.SIGKILL)

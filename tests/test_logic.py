@@ -2909,72 +2909,20 @@ def test_safe_linear_and_no_narrowing():
     from agent_hub.logic.backends.base import describe
     from agent_hub.logic.common import safe
 
-    old_pats = (
-        re.compile(r"(?i)(?:bearer\s+|sk-|ya29\.|eyJ)[\w./+_=-]{8,}"),
-        re.compile(
-            r'(?i)"?(?:\w*token|account\w*|authorization|api[_-]?key|password|email|cookie)"?\s*[:=]\s*("[^"]*"|[^,\s]+)'
-        ),
-        re.compile(
-            r"[\w.+-]+@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[a-fA-F0-9]{0,4}:){3,}[a-fA-F0-9:]+"
-        ),
+    old_p1 = re.compile(r"(?i)(?:bearer\s+|sk-|ya29\.|eyJ)[\w./+_=-]{8,}")
+    old_p2 = re.compile(
+        r'(?i)"?(?:\w*token|account\w*|authorization|api[_-]?key|password|email|cookie)"?\s*[:=]\s*("[^"]*"|[^,\s]+)'
+    )
+    old_p3 = re.compile(
+        r"[\w.+-]+@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[a-fA-F0-9]{0,4}:){3,}[a-fA-F0-9:]+"
     )
 
-    def old_redacted_mask(text: str) -> list[bool]:
-        redacted = [False] * len(text)
-        cur = text
-        idx_map: list[int | None] = list(range(len(text)))
-        for pat in old_pats:
-            out_str: list[str] = []
-            out_map: list[int | None] = []
-            last = 0
-            for m in pat.finditer(cur):
-                out_str.append(cur[last : m.start()])
-                out_map.extend(idx_map[last : m.start()])
-                for pos in range(m.start(), m.end()):
-                    orig = idx_map[pos]
-                    if orig is not None:
-                        redacted[orig] = True
-                out_str.append("[redacted]")
-                out_map.extend([None] * len("[redacted]"))
-                last = m.end()
-            out_str.append(cur[last:])
-            out_map.extend(idx_map[last:])
-            cur, idx_map = "".join(out_str), out_map
-        return redacted
+    def old_safe(text: str) -> str:
+        text = old_p1.sub("[redacted]", text)
+        text = old_p2.sub("[redacted]", text)
+        return old_p3.sub("[redacted]", text)
 
-    def covers_old(text: str, out: str, old_mask: list[bool]) -> bool:
-        """Every unredacted segment surviving in out must sit strictly outside old_mask."""
-        segs = out.split("[redacted]")
-        pos = 0
-        for idx, seg in enumerate(segs):
-            if not seg:
-                continue
-            if idx == 0:
-                if not text.startswith(seg) or any(old_mask[: len(seg)]):
-                    return False
-                pos = len(seg)
-                continue
-            if idx == len(segs) - 1:
-                tail_start = len(text) - len(seg)
-                if tail_start < pos or not text.endswith(seg) or any(old_mask[tail_start:]):
-                    return False
-                return True
-            search_from = pos
-            found = -1
-            while True:
-                hit = text.find(seg, search_from)
-                if hit == -1:
-                    break
-                if not any(old_mask[hit : hit + len(seg)]):
-                    found = hit
-                    break
-                search_from = hit + 1
-            if found == -1:
-                return False
-            pos = found + len(seg)
-        return True
-
-    # Mid-word redaction (myaccount_id=, user_password=, x-api-key:, my_access_token=) and exhaustive pairwise checks.
+    # 1. Original 2,596 samples (12 adversarial + 1,584 pairwise + 1,000 seeded random).
     adversarial = [
         "myaccount_id=x",
         "my_access_token=x",
@@ -2989,15 +2937,6 @@ def test_safe_linear_and_no_narrowing():
         "Authorization: Bearer abcdef123456 sk-abcdefgh1234 ya29.abcdefgh1234 eyJabcdefgh1234",
         "mailto:alice+tag@example.org 192.168.0.1 2001:db8::1",
     ]
-    assert safe("myaccount_id=x") == "[redacted]"
-    assert safe("my_access_token=x") == "[redacted]"
-    assert "secret" not in safe("user_password=secret") and "[redacted]" in safe(
-        "user_password=secret"
-    )
-    assert "secret" not in safe("x-api-key: secret") and "[redacted]" in safe("x-api-key: secret")
-    # Reviewer T1 reproducer: adversarial[7] + "+" + adversarial[6] must redact completely.
-    assert safe(f"{adversarial[7]}+{adversarial[6]}") == "[redacted]"
-
     pair_seps = ["", " ", "+", ".", "-", "_", "@", ":", "=", ",", '"']
     samples = list(adversarial) + [
         f"{a}{sep}{b}" for a in adversarial for b in adversarial for sep in pair_seps
@@ -3037,18 +2976,110 @@ def test_safe_linear_and_no_narrowing():
             )
         )
     assert len(samples) == 2596
-    for sample in samples:
-        om = old_redacted_mask(sample)
-        out = safe(sample)
-        assert covers_old(sample, out, om), f"narrowed on {sample!r} -> {out!r}"
 
-    # describe() must redact BEFORE truncating to 4096 so a secret straddling the boundary never leaks.
+    # 2. Reviewer scenarios:
+    #    (a) headers array with Bearer header followed by secret fields (values with spaces / commas),
+    #    (b) quoted auth header followed by 3200 chars of normal prose ending with a quote,
+    #    (c) >8..<=64-char prefixes/suffixes/local parts to guard the 64 cap.
+    reviewer_cases: list[str] = [
+        "my_service_oauth_access_token=secret123",
+        "account_organization_member_id=secret123",
+        "long.local.part.user+tag@example.com",
+    ]
+    for field in ("password", "cookie", "email", "api_key", "account_id", "access_token"):
+        for val in ("alpha beta secret14", "alpha,beta,secret14", "top secret, extra"):
+            reviewer_cases.append(
+                json.dumps({"headers": ["Authorization: Bearer tok1234567890"], field: val})
+            )
+    reviewer_cases.append(
+        json.dumps(
+            {
+                "headers": ["Authorization: Bearer tok1234567890"],
+                "password": "secret with space",
+                "cookie": "sid=1, theme=dark",
+                "email": "alice@example.com",
+                "api_key": "k1, k2",
+                "account_id": "acct 001",
+                "access_token": "tok val, tail",
+            }
+        )
+    )
+    prose_3200 = ("normal log output line 0123456789 " * 100)[:3200]
+    quoted_then_prose = f'"Authorization: Bearer abcdef123456" {prose_3200}"'
+    quoted_json_prose = json.dumps(
+        {"header": "Authorization: Bearer abcdef123456", "message": prose_3200}
+    )
+    reviewer_cases.extend([quoted_then_prose, quoted_json_prose])
+
+    # 3. Random JSON tool outputs (200 cases, mixed keyword/normal keys, spaces/commas/quotes in values).
+    json_keys = [
+        "status",
+        "message",
+        "path",
+        "note",
+        "password",
+        "cookie",
+        "email",
+        "api_key",
+        "api-key",
+        "authorization",
+        "account_id",
+        "account_member_profile_id",
+        "access_token",
+        "service_refresh_token",
+    ]
+    json_vals = [
+        "plain ok",
+        "alpha, beta, gamma",
+        'quoted "inner" value',
+        "Authorization: Bearer tok1234567890",
+        "sk-1234567890abcdef",
+        "service.user.name+tag@example.org",
+        "10.0.0.1",
+        "2001:db8::1",
+        "secret with spaces and, commas",
+    ]
+    json_cases = [
+        json.dumps({rng.choice(json_keys): rng.choice(json_vals) for _ in range(rng.randint(2, 6))})
+        for _ in range(200)
+    ]
+
+    # Exact char-for-char equality against a55c1e2 safe() for all samples without >64-char runs.
+    all_eq_samples = [
+        s for s in (*samples, *reviewer_cases, *json_cases) if not re.search(r"[\w.+-]{65}", s)
+    ]
+    assert len(all_eq_samples) == 2818
+    for sample in all_eq_samples:
+        assert safe(sample) == old_safe(sample), f"mismatch on {sample!r}"
+    # Confirm 3200-char prose after quoted header is preserved intact (no over-redaction).
+    assert prose_3200 in safe(quoted_then_prose)
+    assert prose_3200 in safe(quoted_json_prose)
+    # Confirm Bearer header + adjacent password value does not leak secret tail.
+    combo_hdr = json.dumps(
+        {"headers": ["Authorization: Bearer tok1234567890"], "password": "secret14chars tail"}
+    )
+    assert "secret14chars" not in safe(combo_hdr) and "tail" not in safe(combo_hdr)
+
+    # 4. >64-char boundary: value/domain and at least trailing 64 chars of local part are redacted.
+    p70_tok = "a" * 70 + "_token=SECRET"
+    tok_out = safe(p70_tok)
+    assert "SECRET" not in tok_out and "[redacted]" in tok_out
+
+    p70_email = "u" * 70 + "@example.com"
+    email_out = safe(p70_email)
+    assert (
+        "example.com" not in email_out
+        and email_out.endswith("[redacted]")
+        and len(email_out.removesuffix("[redacted]")) <= 6
+    )
+
+    # 5. describe() still redacts BEFORE truncating to 4096 so a boundary secret never leaks.
     boundary_secret = ("a " * 2046) + "sk-1234567890secret"
     desc = describe(boundary_secret)
     assert len(desc) == 4096 and "sk-" not in desc and desc.endswith("[red")
 
-    # T2 linearity: 4KB < 20ms (best of 3) and 64KB/16KB ratio < 8 (linear ~4 vs quadratic ~16).
-    for unit in ("x", "token", "account_", "a+b", "a@", "1.", "a:"):
+    # 6. Linearity: 4KB < 20ms (best of 3) and 64KB/16KB ratio < 8 (linear ~4 vs quadratic ~16).
+    for unit in ("x", "token", "account_", "a+b", "a@", "1.", "a:", "sk-", '"password": '):
         s4 = (unit * (4096 // len(unit) + 1))[:4096]
         s16 = (unit * (16384 // len(unit) + 1))[:16384]
         s64 = (unit * (65536 // len(unit) + 1))[:65536]

@@ -11,43 +11,23 @@ type Object = dict[str, Any]
 type Engine = Literal["agy", "codex"]
 
 
-_VAL_CHUNK = r'(?:[^",\s]++|"[^"]*"|")'
-_KV_VAL = rf'(?:"[^"]*"|[^,\s]++(?:(?<=bearer)\s++[\w./+_=-]{{8,}}{_VAL_CHUNK}*+)*)'
-_SAFE_PATTERNS = (
-    re.compile(r"(?i)(?:bearer\s++|sk-|ya29\.|eyJ)[\w./+_=-]{8,}"),
-    re.compile(rf'(?i)(?:"|(?<!\w))(?>\w*token)"?\s*+[:=]\s*+{_KV_VAL}'),
-    re.compile(rf'(?i)(?:"|(?<!\w))(?>\w*account\w*+)"?\s*+[:=]\s*+{_KV_VAL}'),
-    re.compile(
-        rf'(?i)"?(?:authorization|api[_-]?key|password|email|cookie)"?\s*+[:=]\s*+{_KV_VAL}'
-    ),
-    re.compile(r"(?<![\w.+-])[\w.+-]++(?:@[\w.-]+|\+[\w.+-]++@[\w.-]+)+"),
-    re.compile(r"(?<!\d)(?:\d{1,3}\.){3,}\d{1,3}(?!\d)"),
-    re.compile(r"(?:[a-fA-F0-9]{0,4}:){3,}[a-fA-F0-9:]+"),
+# Cap the three unbounded prefix/suffix/local-part quantifiers at 64 so matching stays O(n);
+# results differ from unbounded regexes only when a key prefix/suffix or email local part exceeds
+# 64 chars (RFC 5321 caps email local parts at 64 octets).
+_TOKEN_RE = re.compile(r"(?i)(?:bearer\s+|sk-|ya29\.|eyJ)[\w./+_=-]{8,}")
+_KV_RE = re.compile(
+    r'(?i)"?(?:\w{0,64}token|account\w{0,64}|authorization|api[_-]?key|password|email|cookie)"?\s*[:=]\s*("[^"]*"|[^,\s]+)'
+)
+_NET_RE = re.compile(
+    r"[\w.+-]{1,64}@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[a-fA-F0-9]{0,4}:){3,}[a-fA-F0-9:]+"
 )
 
 
 def safe(text: str) -> str:
     """Keep diagnostics and tool traces free of common authentication and account data."""
-    spans = [m.span() for pat in _SAFE_PATTERNS for m in pat.finditer(text)]
-    if not spans:
-        return text
-    spans.sort()
-    parts: list[str] = []
-    pos = 0
-    cur_start, cur_end = spans[0]
-    for start, end in spans[1:]:
-        if start <= cur_end:
-            if end > cur_end:
-                cur_end = end
-        else:
-            parts.append(text[pos:cur_start])
-            parts.append("[redacted]")
-            pos = cur_end
-            cur_start, cur_end = start, end
-    parts.append(text[pos:cur_start])
-    parts.append("[redacted]")
-    parts.append(text[cur_end:])
-    return "".join(parts)
+    text = _TOKEN_RE.sub("[redacted]", text)
+    text = _KV_RE.sub("[redacted]", text)
+    return _NET_RE.sub("[redacted]", text)
 
 
 class HubError(Exception):

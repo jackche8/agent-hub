@@ -16,7 +16,6 @@ from .runtime import driver, plan_for, require_files
 
 WORKSPACE_TIMEOUT = BUDGET_SEC
 PROGRESS_INTERVAL = 0.3
-TURN_TIMEOUT = 1800
 
 
 def _is_lock_error(exc: sqlite3.Error) -> bool:
@@ -195,9 +194,8 @@ async def execute(store, aid, key):
     status, kwargs = "error", {}
     completed = False
     try:
-        done, _ = await asyncio.wait(
-            {work, cancel}, timeout=TURN_TIMEOUT, return_when=asyncio.FIRST_COMPLETED
-        )
+        # A turn has no time limit (#29); it ends when the CLI finishes or the user cancels.
+        done, _ = await asyncio.wait({work, cancel}, return_when=asyncio.FIRST_COMPLETED)
         if work in done:
             result = await work
             status = result.status
@@ -206,10 +204,7 @@ async def execute(store, aid, key):
         else:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
-            if cancel in done:
-                status = "cancelled"
-            else:
-                raise HubError("TURN_TIMEOUT", "回合超过 1800 秒")
+            status = "cancelled"
     except HubError as exc:
         status, kwargs = "error", {"error": exc.payload()}
     except Exception as exc:

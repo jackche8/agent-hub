@@ -20,6 +20,8 @@ QUOTA = re.compile(
     r"^(.+?)\s{1,}(Five\s+Hour|Weekly)\s+Limit\s+Remaining\s+(\d{1,3})%\s*(.*)$", re.I
 )
 MODEL = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\t+|\s{2,})(.+)$")
+COMMAND_TIMEOUT = 35  # models and usage only. Compaction runs until the CLI exits (#29).
+CANCEL_TIMEOUT = 3  # A CLI that stopped reading input is killed when the connection closes.
 
 
 def parse_usage(raw: str) -> Object:
@@ -159,24 +161,26 @@ class Agy(Backend):
             "AGENT_HUB_CHILD": "1",
         }
 
-    async def command(self, *args):
-        with tempfile.TemporaryFile() as err_file:
+    async def command(self, *args, bounded: bool = True):
+        # Files, not pipes: a descendant that inherits them cannot delay the result.
+        with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
             proc = await asyncio.create_subprocess_exec(
                 "agy",
                 *args,
                 env=self.env(),
                 cwd=self.home,
                 stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
+                stdout=out_file,
                 stderr=err_file,
             )
             try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), 35)
+                await asyncio.wait_for(proc.wait(), COMMAND_TIMEOUT if bounded else None)
             finally:
                 if proc.returncode is None:
                     proc.kill()
                     await proc.wait()
-            out_text = stdout.decode(errors="replace")
+            out_file.seek(0)
+            out_text = out_file.read().decode(errors="replace")
             if proc.returncode:
                 err_file.seek(0)
                 err_text = err_file.read().decode(errors="replace")
@@ -311,17 +315,27 @@ class Agy(Backend):
                             ingest(event.get("params"))
 
                 consumer = asyncio.create_task(pump())
-                try:
-                    reply = await cli.request(
+                reply = asyncio.create_task(
+                    cli.request(
                         "session/prompt",
                         {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
-                        timeout=1800,
+                        timeout=None,
                         marker=boundary,
                     )
+                )
+                try:
+                    # A failed consumer ends the wait for the reply and keeps its own error.
+                    await asyncio.wait({reply, consumer}, return_when=asyncio.FIRST_EXCEPTION)
+                    if not reply.done():
+                        consumer.result()
+                    stop = reply.result().get("stopReason", "end_turn")
                     await consumer
                 except asyncio.CancelledError:
+                    reply.cancel()
                     with suppress(HubError):
-                        await cli.notify("session/cancel", {"sessionId": sid})
+                        await cli.notify(
+                            "session/cancel", {"sessionId": sid}, timeout=CANCEL_TIMEOUT
+                        )
                     consumer.cancel()
                     with suppress(asyncio.CancelledError):
                         await consumer
@@ -330,6 +344,7 @@ class Agy(Backend):
                             ingest(params)
                     raise
                 except BaseException:
+                    reply.cancel()
                     consumer_failed = False
                     if not consumer.done():
                         consumer.cancel()
@@ -342,6 +357,6 @@ class Agy(Backend):
                             for params in cli.drain_updates(stop_at=boundary):
                                 ingest(params)
                     raise
-                return projection.result(reply.get("stopReason", "end_turn"))
-        await self.command("conversations", "compact", "--yes", sid)
+                return projection.result(stop)
+        await self.command("conversations", "compact", "--yes", sid, bounded=False)
         return Result("completed", "已运行 AGY 原生会话压缩", [], None)

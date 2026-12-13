@@ -2304,6 +2304,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
             if method == "session/new":
                 return {"sessionId": "sid-1"}
             if method == "session/prompt":
+                self.prompt_timeout = timeout
                 self.prompt_started.set()
                 await self.release.wait()
                 if self.pre_err is not None:
@@ -2313,7 +2314,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
                 return {"stopReason": "end_turn"}
             return {}
 
-        async def notify(self, method: str, params: dict):
+        async def notify(self, method: str, params: dict, timeout: float | None = None):
             self.notifications.append((method, params))
 
     rel = asyncio.Event()
@@ -2367,6 +2368,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     rel.set()
     result = await task
     assert result == project_events([*updates, tail, usage], "end_turn")
+    assert cli.prompt_timeout is None  # #29: an AGY turn has no time limit
 
     # Pre-boundary HubError on consumer must NOT be suppressed.
     err_rel = asyncio.Event()
@@ -2739,7 +2741,7 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
         real_progress(tid, answer="LATE_ANS_ONLY", trace=None)
         assert store.turn(aid, tid) == done
 
-        # 4. Cancel, timeout (TURN_TIMEOUT), HubError, RuntimeError, and recover() all preserve partial progress.
+        # 4. Cancel, HubError, RuntimeError, and recover() all preserve partial progress; no time limit.
         with store.write():
             cancel_tid = store.reserve(aid, "cancel", "send")
 
@@ -2757,23 +2759,31 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
         assert cancelled["status"] == "cancelled" and cancelled["answer"] == "part-1+pending"
         assert cancelled["trace"][0]["tool"] == "shell"
 
-        with monkeypatch.context() as mp:
-            mp.setattr(worker, "TURN_TIMEOUT", 0.08)
-            with store.write():
-                timeout_tid = store.reserve(aid, "slow", "send")
+        # #29: the worker never puts a time limit on a turn.
+        waits: list[object] = []
+        real_wait = asyncio.wait
 
-            class TimeoutDriver:
+        async def spy_wait(fs, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+            waits.append(timeout)
+            return await real_wait(fs, timeout=timeout, return_when=return_when)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(worker.asyncio, "wait", spy_wait)
+            with store.write():
+                slow_tid = store.reserve(aid, "slow", "send")
+
+            class SlowDriver:
                 async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
                     t = [{"tool": "grep", "status": "completed", "arguments": "x", "output": "1"}]
-                    progress("before-timeout", t)
-                    progress("before-timeout-2", t)
-                    await asyncio.Event().wait()
+                    progress("slow", t)
+                    await asyncio.sleep(0.05)
+                    return Result("completed", "slow done", t, None)
 
-            mp.setattr(worker, "driver", lambda s, b, a: TimeoutDriver())
-            await worker.execute(store, aid, timeout_tid)
-        timed = store.turn(aid, timeout_tid)
-        assert timed["status"] == "error" and timed["error"]["code"] == "TURN_TIMEOUT"
-        assert timed["answer"] == "before-timeout-2" and timed["trace"][0]["tool"] == "grep"
+            mp.setattr(worker, "driver", lambda s, b, a: SlowDriver())
+            await worker.execute(store, aid, slow_tid)
+        slow = store.turn(aid, slow_tid)
+        assert slow["status"] == "completed" and slow["answer"] == "slow done"
+        assert waits and all(t is None for t in waits)
 
         for exc_factory, expected_code in (
             (lambda: HubError("TURN_FAILED", "upstream boom"), "TURN_FAILED"),
@@ -3699,3 +3709,230 @@ async def test_agy_command_error_output_and_stderr_isolation(paths, monkeypatch)
         if pid_file.exists():
             with suppress(ValueError, ProcessLookupError, PermissionError):
                 os.killpg(int(pid_file.read_text().strip()), signal.SIGKILL)
+
+
+# #29 hotfix: with no turn time limit, every stuck CLI path must still end the turn by itself.
+_FAKE_CLI = r"""
+import json, os, signal, subprocess, sys, threading
+safety = threading.Timer(20, os._exit, (3,))  # Safety net only. Tests end far earlier.
+safety.daemon = True
+safety.start()
+mode, pid_file = sys.argv[1], sys.argv[2]
+def emit(obj):
+    sys.stdout.write(json.dumps({'jsonrpc': '2.0', **obj}) + '\n'); sys.stdout.flush()
+def spawn_holder(new_session):
+    # The descendant inherits stdin and stdout, so the Hub never sees EOF from the CLI alone.
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                             start_new_session=new_session)
+    with open(pid_file, 'w') as f: f.write(str(child.pid))
+def chunk(sid, update):
+    emit({'method': 'session/update', 'params': {'sessionId': sid, 'update': update}})
+caps = {'agentCapabilities': {'sessionCapabilities': {'fork': True}}}
+while line := sys.stdin.buffer.readline():
+    msg = json.loads(line)
+    method, params = msg.get('method'), msg.get('params') or {}
+    if method == 'initialize':
+        emit({'id': msg['id'], 'result': caps if mode.startswith('agy') else {}})
+    elif method == 'session/new':
+        emit({'id': msg['id'], 'result': {'sessionId': 'sid-1'}})
+        if mode == 'agy_deaf':
+            # Stuck for good: ignores SIGTERM, and a descendant outside its group holds stdout.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            spawn_holder(new_session=True)
+            sys.stdin.buffer.read(1)  # The prompt has started to arrive. Stop reading input.
+            chunk('sid-1', {'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'ready'}})
+            threading.Event().wait()
+    elif method == 'session/prompt' and mode == 'agy_orphan':
+        spawn_holder(new_session=False)
+        os._exit(0)
+    elif method == 'session/prompt' and mode == 'agy_bad_update':
+        chunk('sid-1', {'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'abc'}})
+        chunk('sid-1', 'not-a-dict')  # The prompt reply never comes.
+    elif method == 'thread/start':
+        sandbox = {'read-only': 'readOnly', 'workspace-write': 'workspaceWrite'}[params['sandbox']]
+        thread = {'thread': {'id': 'thr-1'}, 'sandbox': {'type': sandbox}, 'cwd': params['cwd']}
+        emit({'id': msg['id'], 'result': thread})
+    elif method == 'turn/start':
+        emit({'id': msg['id'], 'result': {'turn': {'id': 'turn-1'}}})
+        spawn_holder(new_session=False)
+        os._exit(0)
+"""
+
+
+def _fake_cli(paths, monkeypatch, backend, mode, pid_file):
+    import sys
+
+    from agent_hub.logic.backends.rpc import Rpc
+
+    script = paths.project / "fake_stuck_cli.py"
+    script.write_text(_FAKE_CLI)
+    argv = [sys.executable, "-u", str(script), mode, str(pid_file)]
+    if backend == "agy":
+        monkeypatch.setattr(
+            Agy, "connect", lambda self, _plan: Rpc(argv, self.paths.project, {}, acp=True)
+        )
+    else:
+        monkeypatch.setattr(Codex, "connect", lambda self: Rpc(argv, self.paths.project, {}))
+
+
+def _kill_pid_files(*pid_files):
+    import signal
+    from contextlib import suppress
+
+    for pid_file in pid_files:
+        if pid_file.exists():
+            with suppress(ValueError, ProcessLookupError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
+async def test_agy_compact_has_no_time_limit(paths, monkeypatch):
+    import asyncio
+    import shlex
+    import stat
+    import sys
+    from contextlib import asynccontextmanager
+
+    from agent_hub.logic.backends import agy as agy_module
+
+    fake_bin = paths.project / "fake-bin"
+    fake_bin.mkdir()
+    driver = fake_bin / "fake_agy.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, os, subprocess, sys, time",
+                "if sys.argv[1] == 'conversations':",
+                "    with open(os.environ['ARGV_FILE'], 'w') as f: json.dump(sys.argv[1:], f)",
+                "    holder = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],",
+                "                              start_new_session=True)",
+                "    with open(os.environ['HOLDER_PID'], 'w') as f: f.write(str(holder.pid))",
+                "time.sleep(0.4)",  # Longer than the patched control limit.
+                "print('gemini-x  Gemini X', flush=True)",
+            ]
+        )
+    )
+    agy_exe = fake_bin / "agy"
+    agy_exe.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(driver))} "$@"\n'
+    )
+    agy_exe.chmod(agy_exe.stat().st_mode | stat.S_IXUSR)
+    holder = paths.project / "holder.pid"
+    argv_file = paths.project / "argv.json"
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("HOLDER_PID", str(holder))
+    monkeypatch.setenv("ARGV_FILE", str(argv_file))
+    monkeypatch.setattr(agy_module, "COMMAND_TIMEOUT", 0.1)
+
+    class ForkOnly:
+        hello = {"agentCapabilities": {"sessionCapabilities": {"fork": True}}}
+
+        async def request(self, method, params, timeout=30):
+            assert method == "session/fork" and params["sessionId"] == "sid-prev"
+            return {"sessionId": "sid-fork"}
+
+    @asynccontextmanager
+    async def connect(self, _plan):
+        yield ForkOnly()
+
+    monkeypatch.setattr(Agy, "connect", connect)
+    backend = Agy(paths, "agt-compact")
+    plan = compile_plan("agy", Settings(), Profile(name="t"), {})
+    try:
+        # Compaction outlives the control limit, and a descendant keeps its stdout open.
+        result = await asyncio.wait_for(
+            backend.run(plan, "sid-prev", "", lambda s, t: None, compact=True), 5
+        )
+        assert result.status == "completed"
+        assert json.loads(argv_file.read_text()) == [
+            "conversations",
+            "compact",
+            "--yes",
+            "sid-fork",
+        ]
+        os.kill(int(holder.read_text()), 0)
+        # models and usage keep the control limit.
+        with pytest.raises(TimeoutError):
+            await backend.models()
+    finally:
+        _kill_pid_files(holder)
+
+
+async def test_agy_cancel_ends_turn_when_cli_stops_reading(paths, monkeypatch):
+    import asyncio
+
+    from agent_hub.biz import worker
+    from agent_hub.logic.backends import agy as agy_module
+
+    holder = paths.project / "holder.pid"
+    _fake_cli(paths, monkeypatch, "agy", "agy_deaf", holder)
+    monkeypatch.setattr(agy_module, "CANCEL_TIMEOUT", 0.2)
+    with closing(Sessions(paths)) as store:
+        aid = (await Service(store).agent_create("agy", name="Deaf"))["agent_id"]
+        ready, real_progress = asyncio.Event(), store.progress
+
+        def progress(turn_id, *, answer, trace):
+            real_progress(turn_id, answer=answer, trace=trace)
+            if answer == "ready":
+                ready.set()
+
+        monkeypatch.setattr(store, "progress", progress)
+        with store.write():
+            # Far beyond the pipe and transport buffers, so every later write blocks in drain().
+            tid = store.reserve(aid, "x" * (1 << 20), "send")
+        task = asyncio.create_task(worker.execute(store, aid, tid))
+        try:
+            await asyncio.wait_for(ready.wait(), 5)
+            store.cancel(aid, tid)
+            # Cancel notice gives up, then SIGTERM is ignored and SIGKILL ends the CLI.
+            await asyncio.wait_for(task, 6)
+            turn = store.turn(aid, tid)
+        finally:
+            _kill_pid_files(holder)
+    assert turn["status"] == "cancelled" and turn["answer"] == "ready"
+
+
+async def test_cli_exit_ends_turn_while_descendant_holds_stdout(paths, monkeypatch):
+    import asyncio
+
+    from agent_hub.biz import worker
+    from agent_hub.logic.backends import rpc
+
+    monkeypatch.setattr(rpc, "EXIT_GRACE", 0.2)
+    # Each CLI exits mid-turn and leaves a descendant that holds its stdout open.
+    pids = {name: paths.project / f"{name}.pid" for name in ("agy", "codex")}
+    _fake_cli(paths, monkeypatch, "agy", "agy_orphan", pids["agy"])
+    _fake_cli(paths, monkeypatch, "codex", "codex_orphan", pids["codex"])
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        turns = []
+        for backend in ("agy", "codex"):
+            aid = (await service.agent_create(backend, name=f"Exit-{backend}"))["agent_id"]
+            with store.write():
+                turns.append((aid, store.reserve(aid, "hi", "send")))
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(worker.execute(store, aid, tid) for aid, tid in turns)), 5
+            )
+            for aid, tid in turns:
+                turn = store.turn(aid, tid)
+                assert turn["status"] == "error" and turn["error"]["code"] == "CLI_EXITED"
+            for pid_file in pids.values():
+                os.kill(int(pid_file.read_text()), 0)  # Still alive and holding stdout.
+        finally:
+            _kill_pid_files(*pids.values())
+
+
+async def test_agy_consumer_error_ends_prompt_wait(paths, monkeypatch):
+    import asyncio
+
+    from agent_hub.biz import worker
+
+    _fake_cli(paths, monkeypatch, "agy", "agy_bad_update", paths.project / "unused.pid")
+    with closing(Sessions(paths)) as store:
+        aid = (await Service(store).agent_create("agy", name="BadUpdate"))["agent_id"]
+        with store.write():
+            tid = store.reserve(aid, "hi", "send")
+        await asyncio.wait_for(worker.execute(store, aid, tid), 5)
+        turn = store.turn(aid, tid)
+    assert turn["status"] == "error" and turn["answer"] == "abc"
+    assert turn["error"] == {"code": "PROTOCOL_ERROR", "message": "AGY 返回格式异常的会话更新"}

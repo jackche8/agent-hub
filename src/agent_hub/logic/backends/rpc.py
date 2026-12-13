@@ -11,6 +11,20 @@ from typing import Self
 
 from ..common import HubError, Object
 
+EXIT_GRACE = 1.0  # Seconds to read output the CLI wrote before it exited.
+
+
+class _Protocol(asyncio.subprocess.SubprocessStreamProtocol):
+    """Reports the CLI exit itself. Process.wait() can also wait for every pipe to close."""
+
+    def __init__(self, limit: int, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(limit=limit, loop=loop)
+        self.exited = asyncio.Event()
+
+    def process_exited(self) -> None:
+        super().process_exited()
+        self.exited.set()
+
 
 class Rpc:
     def __init__(
@@ -24,8 +38,10 @@ class Rpc:
         self._fatal: HubError | None = None
 
     async def __aenter__(self) -> Self:
+        loop = asyncio.get_running_loop()
         try:
-            self.proc = await asyncio.create_subprocess_exec(
+            transport, protocol = await loop.subprocess_exec(
+                lambda: _Protocol(32 * 1024 * 1024, loop),
                 *self.argv,
                 cwd=self.cwd,
                 env=self.env,
@@ -34,11 +50,13 @@ class Rpc:
                 # Never mix CLI diagnostics with the MCP client's stdout or tool results.
                 stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True,
-                limit=32 * 1024 * 1024,
             )
         except OSError as exc:
             raise HubError("CLI_START_FAILED", f"Could not start CLI. {exc}") from exc
+        self.proc = asyncio.subprocess.Process(transport, protocol, loop)
+        self._exited = protocol.exited
         self._reader = asyncio.create_task(self._read())
+        self._watcher = asyncio.create_task(self._watch())
         try:
             params: Object = {"clientInfo": {"name": "agent-hub", "version": "0.1.0"}}
             if self.acp:
@@ -66,10 +84,12 @@ class Rpc:
             except TimeoutError:
                 with suppress(ProcessLookupError):
                     os.killpg(self.proc.pid, sig)
-        await self.proc.wait()
-        self._reader.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._reader
+        # proc.wait() started before the exit also waits for pipes a descendant may hold.
+        await self._exited.wait()
+        for task in (self._watcher, self._reader):
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     async def _send(self, payload: Object) -> None:
         if self.acp:
@@ -87,7 +107,7 @@ class Rpc:
         self,
         method: str,
         params: Object,
-        timeout: float = 30,
+        timeout: float | None = 30,
         *,
         marker: object | None = None,
     ) -> Object:
@@ -109,8 +129,12 @@ class Rpc:
             self._pending.pop(key, None)
             self._markers.pop(key, None)
 
-    async def notify(self, method: str, params: Object):
-        await self._send({"method": method, "params": params})
+    async def notify(self, method: str, params: Object, timeout: float | None = None) -> None:
+        try:
+            async with asyncio.timeout(timeout):
+                await self._send({"method": method, "params": params})
+        except TimeoutError as exc:
+            raise HubError("RPC_TIMEOUT", f"CLI did not accept {method} in time.") from exc
 
     def drain_updates(self, *, stop_at: object | None = None):
         while not self._events.empty():
@@ -127,6 +151,12 @@ class Rpc:
         if isinstance(event, HubError):
             raise event
         return event
+
+    async def _watch(self) -> None:
+        # A descendant may inherit stdout, so EOF alone cannot show that the CLI exited.
+        await self._exited.wait()
+        await asyncio.wait({self._reader}, timeout=EXIT_GRACE)
+        self._reader.cancel()  # The reader then fails pending requests and events with CLI_EXITED.
 
     async def _read(self) -> None:
         stream = self.proc.stdout

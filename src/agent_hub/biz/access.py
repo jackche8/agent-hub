@@ -33,14 +33,16 @@ class Access:
                 raise HubError("POLICY_CHANGED", "全局设置已改变，请刷新后重试")
             self.store.configure(settings)
 
-    async def presets(self, apply, pid=None):
-        """Preview the actual create/import/update (including role caps), never await under a DB lock."""
+    def preset_snapshot(self):
+        active = {row["preset_id"]: row for row in self.store.presets()}
+        return active, self.store.baselines()
 
-        def snapshot():
-            active = {row["preset_id"]: row for row in self.store.presets()}
-            return active, self.store.baselines()
+    @staticmethod
+    def preset_widening(rows, settings, previous):
+        active, deleted = previous
+        active_names = {(row["scope"], row["name"]): row for row in active.values()}
 
-        def baselines_for(row, active, active_names, deleted):
+        def baselines_for(row):
             refs = []
             old = active.get(row["preset_id"])
             if old:
@@ -56,22 +58,30 @@ class Access:
                         refs.append(shared)
             return refs
 
+        widened_rows = []
+        for row in rows:
+            added = []
+            for base in baselines_for(row):
+                for item in widened(settings, settings, base, row):
+                    if item not in added:
+                        added.append(item)
+            if added:
+                widened_rows.append((row, added))
+        return widened_rows
+
+    async def presets(self, apply, pid=None):
+        """Preview the actual create/import/update (including role caps), never await under a DB lock."""
+        snapshot = self.preset_snapshot
+
         with self.store.write() as transaction:
             settings = self.store.settings()
             previous = snapshot()
-            active, deleted = previous
-            active_names = {(row["scope"], row["name"]): row for row in active.values()}
             result = apply()
-            changes = []
             rows = result["presets"] if "presets" in result else [result]
-            for row in rows:
-                added = []
-                for base in baselines_for(row, active, active_names, deleted):
-                    for item in widened(settings, settings, base, row):
-                        if item not in added:
-                            added.append(item)
-                if added:
-                    changes.append(f"{row['scope']} {row['name']!r}: " + "；".join(added))
+            changes = [
+                f"{row['scope']} {row['name']!r}: " + "；".join(added)
+                for row, added in self.preset_widening(rows, settings, previous)
+            ]
             if not changes:
                 return result
             transaction.rollback()

@@ -1092,7 +1092,8 @@ def test_concurrent_legacy_db_migration(tmp_path):
         with closing(Sessions(lp)) as store:
             agent_cols = {r["name"] for r in store.db.execute("PRAGMA table_info(agents)")}
             turn_cols = {r["name"] for r in store.db.execute("PRAGMA table_info(turns)")}
-            assert "source" in agent_cols
+            assert "source" not in agent_cols
+            assert len(agent_cols) == 7
             assert {"workspace_changed", "workspace_note", "source"} <= turn_cols
 
 
@@ -1156,3 +1157,200 @@ async def test_last_turn_follows_active_session(paths):
         assert service.agent_get("codex", aid)["last_turn"]["turn_id"] == t1
         service.session_switch("codex", aid, s2)
         assert service.agent_get("codex", aid)["last_turn"]["turn_id"] == t2
+
+
+async def test_legacy_5333db6_shared_db_compat(paths, tmp_path):
+    import sqlite3
+
+    # 1. Fresh DB opened by new Sessions must accept exact 5333db6 SQL statements (7-col agents).
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        agent_cols = [r["name"] for r in store.db.execute("PRAGMA table_info(agents)")]
+        assert agent_cols == [
+            "agent_id",
+            "name",
+            "config",
+            "active_session_id",
+            "rewind_pid",
+            "closed",
+            "created_at",
+        ]
+        new_agent = store.create(
+            "New",
+            {
+                "backend": "codex",
+                "profile": Profile(name="New").model_dump(),
+                "preset_id": None,
+                "deny_write": False,
+            },
+            source="mcp",
+        )
+        assert new_agent["source"] == "mcp"
+
+        # Simulate a running 5333db6 process using its exact SQL against the same hub.db.
+        old_cfg = json.dumps(
+            {
+                "backend": "codex",
+                "profile": Profile(name="OldProc").model_dump(),
+                "preset_id": None,
+                "deny_write": False,
+            }
+        )
+        with closing(sqlite3.connect(paths.directory / "hub.db", isolation_level=None)) as old_db:
+            old_db.execute("PRAGMA foreign_keys=ON")
+            old_db.execute("BEGIN IMMEDIATE")
+            old_db.execute(
+                "INSERT INTO agents VALUES(?,?,?,?,NULL,0,?)",
+                ("agt-5333", "OldProc", old_cfg, "ses-5333", "2026-01-01T00:00:00+00:00"),
+            )
+            old_db.execute(
+                "INSERT INTO sessions VALUES(?,?,?,NULL,?)",
+                ("ses-5333", "agt-5333", "New session", "2026-01-01T00:00:00+00:00"),
+            )
+            old_db.commit()
+            old_db.execute(
+                """INSERT INTO turns(turn_id,agent_id,session_id,action,prompt,status,created_at,previous)
+                   VALUES (?,?,?,?,?,'running',?,?)""",
+                (
+                    "turn-5333",
+                    "agt-5333",
+                    "ses-5333",
+                    "send",
+                    "hi from 5333db6",
+                    "2026-01-01T00:00:01+00:00",
+                    None,
+                ),
+            )
+            old_db.execute("UPDATE turns SET pid=? WHERE turn_id=?", (999999, "turn-5333"))
+            old_db.execute("UPDATE turns SET native_turn=? WHERE turn_id=?", ("nat-1", "turn-5333"))
+            old_db.execute(
+                """UPDATE turns SET status=?, answer=?, usage=?, trace=?, error=?, finished_at=?
+                   WHERE turn_id=? AND status='running'""",
+                (
+                    "completed",
+                    "old-ok",
+                    json.dumps(None),
+                    json.dumps([]),
+                    json.dumps(None),
+                    "2026-01-01T00:00:02+00:00",
+                    "turn-5333",
+                ),
+            )
+
+        got = service.agent_get("codex", "agt-5333")
+        assert got["source"] is None
+        assert got["last_turn"]["status"] == "completed"
+        assert got["last_turn"]["answer"] == "old-ok"
+        assert got["last_turn"]["source"] is None
+        assert got["last_turn"]["workspace_changed"] is None
+        assert got["last_turn"]["workspace_note"] is None
+
+        # Deleting an agent cascades to agent_sources.
+        store.lifecycle(new_agent["agent_id"], "delete")
+        assert (
+            store.db.execute(
+                "SELECT 1 FROM agent_sources WHERE agent_id=?", (new_agent["agent_id"],)
+            ).fetchone()
+            is None
+        )
+
+    # 2. Dev DB already migrated to 8-column agents.source migrates rows to agent_sources and drops the column.
+    dev_proj = tmp_path / "dev_8col_proj"
+    dev_proj.mkdir()
+    dev_paths = Paths(dev_proj, tmp_path / "dev_8col_state")
+    with closing(sqlite3.connect(dev_paths.directory / "hub.db")) as raw:
+        raw.executescript(
+            """
+            CREATE TABLE agents(
+                agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL,
+                active_session_id TEXT NOT NULL, rewind_pid INTEGER, closed INTEGER NOT NULL DEFAULT 0,
+                source TEXT, created_at TEXT NOT NULL
+            );
+            CREATE TABLE sessions(
+                session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+                title TEXT NOT NULL, thread_id TEXT UNIQUE, created_at TEXT NOT NULL
+            );
+            CREATE TABLE turns(
+                turn_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+                session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE, action TEXT NOT NULL,
+                prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
+                previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
+                workspace_changed TEXT, workspace_note TEXT, source TEXT,
+                created_at TEXT NOT NULL, finished_at TEXT
+            );
+            INSERT INTO agents VALUES('agt-mcp','M','{"backend":"codex","profile":{"name":"M","models":{},"permissions":{}},"preset_id":null,"deny_write":false}','ses-m',NULL,0,'mcp','2026-01-01T00:00:00+00:00');
+            INSERT INTO agents VALUES('agt-con','C','{"backend":"codex","profile":{"name":"C","models":{},"permissions":{}},"preset_id":null,"deny_write":false}','ses-c',NULL,0,'console','2026-01-01T00:00:01+00:00');
+            INSERT INTO agents VALUES('agt-nil','N','{"backend":"codex","profile":{"name":"N","models":{},"permissions":{}},"preset_id":null,"deny_write":false}','ses-n',NULL,0,NULL,'2026-01-01T00:00:02+00:00');
+            INSERT INTO sessions VALUES('ses-m','agt-mcp','New session',NULL,'2026-01-01T00:00:00+00:00');
+            INSERT INTO sessions VALUES('ses-c','agt-con','New session',NULL,'2026-01-01T00:00:01+00:00');
+            INSERT INTO sessions VALUES('ses-n','agt-nil','New session',NULL,'2026-01-01T00:00:02+00:00');
+            """
+        )
+    with closing(Sessions(dev_paths)) as store:
+        cols = [r["name"] for r in store.db.execute("PRAGMA table_info(agents)")]
+        assert cols == [
+            "agent_id",
+            "name",
+            "config",
+            "active_session_id",
+            "rewind_pid",
+            "closed",
+            "created_at",
+        ]
+        assert store.agent("agt-mcp")["source"] == "mcp"
+        assert store.agent("agt-con")["source"] == "console"
+        assert store.agent("agt-nil")["source"] is None
+        # Old 7-value columnless INSERT now works on the migrated dev DB too.
+        with closing(sqlite3.connect(dev_paths.directory / "hub.db", isolation_level=None)) as old:
+            old.execute(
+                "INSERT INTO agents VALUES(?,?,?,?,NULL,0,?)",
+                ("agt-after", "Old", old_cfg, "ses-after", "2026-01-02T00:00:00+00:00"),
+            )
+            old.execute(
+                "INSERT INTO sessions VALUES(?,?,?,NULL,?)",
+                ("ses-after", "agt-after", "New session", "2026-01-02T00:00:00+00:00"),
+            )
+        assert store.agent("agt-after")["source"] is None
+
+
+def test_baseline_trim_transactional_race(tmp_path, monkeypatch):
+    import sqlite3
+
+    proj = tmp_path / "race_baseline_proj"
+    proj.mkdir()
+    race_paths = Paths(proj, tmp_path / "race_baseline_state")
+    stale_full = Profile(
+        name="coder",
+        description="OLD",
+        system_prompt="OLD PROMPT",
+        permissions=Permissions(mcp_servers=["old_srv"]),
+    ).model_dump_json()
+    newer_trimmed = json.dumps({"permissions": Permissions(mcp_servers=[]).model_dump()})
+    with closing(sqlite3.connect(race_paths.data / "operator.db")) as raw:
+        raw.execute(
+            "CREATE TABLE preset_baselines(name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL)"
+        )
+        raw.execute("INSERT INTO preset_baselines VALUES(?,?,?)", ("coder", stale_full, 0))
+        raw.commit()
+
+    real_write = Store.write
+    injected = {"done": False}
+
+    def racing_write(self):
+        if not injected["done"]:
+            injected["done"] = True
+            with closing(sqlite3.connect(race_paths.data / "operator.db")) as other:
+                other.execute(
+                    "UPDATE preset_baselines SET profile=? WHERE name='coder'",
+                    (newer_trimmed,),
+                )
+                other.commit()
+        return real_write(self)
+
+    monkeypatch.setattr(Store, "write", racing_write)
+    with closing(Store(race_paths)) as store:
+        assert injected["done"]
+        row = store.db.execute(
+            "SELECT profile FROM global_settings.preset_baselines WHERE name='coder'"
+        ).fetchone()
+        assert json.loads(row["profile"])["permissions"]["mcp_servers"] == []

@@ -447,17 +447,50 @@ class Service:
             raise validation(exc) from exc
         raise HubError("INVALID_OPERATION", "不支持的全局预设操作")
 
-    async def sync_roles(self, *, check=False, accept_existing=False, keep_custom=False):
+    async def sync_roles_report(
+        self, *, check=False, accept_existing=False, keep_custom=False
+    ) -> Object:
+        roles = claude_presets.installed_roles()
+        if keep_custom:
+            with self.store.write() as transaction:
+                settings = self.store.settings()
+                previous = self.access.preset_snapshot()
+                self.store.db.execute("SAVEPOINT sync_preview")
+                changed, conflicts = self.store.sync_roles(
+                    check=False, accept_existing=False, keep_custom=True, roles=roles
+                )
+                saved = [
+                    p
+                    for p in self.store.presets()
+                    if p["scope"] == "global" and p["name"] in changed
+                ]
+                widened_rows = self.access.preset_widening(saved, settings, previous)
+                skipped = {row["name"]: added for row, added in widened_rows}
+                if check:
+                    changed = [name for name in changed if name not in skipped]
+                    transaction.rollback()
+                elif skipped:
+                    self.store.db.execute("ROLLBACK TO SAVEPOINT sync_preview")
+                    self.store.db.execute("RELEASE SAVEPOINT sync_preview")
+                    safe_roles = {k: v for k, v in roles.items() if k not in skipped}
+                    changed, conflicts = self.store.sync_roles(
+                        check=False, accept_existing=False, keep_custom=True, roles=safe_roles
+                    )
+                else:
+                    self.store.db.execute("RELEASE SAVEPOINT sync_preview")
+            return {"changed": changed, "conflicts": conflicts, "skipped_widening": skipped}
+
         if check:
-            return self.store.sync_roles(
-                check=True, accept_existing=accept_existing, keep_custom=keep_custom
+            changed, conflicts = self.store.sync_roles(
+                check=True, accept_existing=accept_existing, keep_custom=False, roles=roles
             )
+            return {"changed": changed, "conflicts": conflicts, "skipped_widening": {}}
 
         def apply():
             changed, conflicts = self.store.sync_roles(
-                check=False, accept_existing=accept_existing, keep_custom=keep_custom
+                check=False, accept_existing=accept_existing, keep_custom=False, roles=roles
             )
-            wrote = not conflicts or accept_existing or keep_custom
+            wrote = not conflicts or accept_existing
             saved = (
                 [p for p in self.store.presets() if p["scope"] == "global" and p["name"] in changed]
                 if wrote
@@ -466,7 +499,17 @@ class Service:
             return {"presets": saved, "changed": changed, "conflicts": conflicts}
 
         result = await self.access.presets(apply)
-        return result["changed"], result["conflicts"]
+        return {
+            "changed": result["changed"],
+            "conflicts": result["conflicts"],
+            "skipped_widening": {},
+        }
+
+    async def sync_roles(self, *, check=False, accept_existing=False, keep_custom=False):
+        report = await self.sync_roles_report(
+            check=check, accept_existing=accept_existing, keep_custom=keep_custom
+        )
+        return report["changed"], report["conflicts"]
 
     async def operator(self, settings: Object | None = None):
         # Deliberately outside OPS. The operator owns the global ceiling, never the MCP caller.
@@ -475,9 +518,17 @@ class Service:
                 await self.access.configure(Settings.model_validate(settings))
             except ValidationError as exc:
                 raise validation(exc) from exc
-        catalog, _ = read_catalog(self.store.paths.project)
-        return {
+        catalog, catalog_error = {}, None
+        try:
+            catalog, _ = read_catalog(self.store.paths.project)
+        except HubError as exc:
+            catalog_error = exc.payload()
+        result: Object = {
             **self.hub_settings("agy"),
             "servers": list(catalog),
             "project": self.store.paths.project.name,
         }
+        if catalog_error:
+            result["catalog_error"] = catalog_error
+            result["warnings"] = [catalog_error["message"]]
+        return result

@@ -33,7 +33,8 @@ class Store:
         self.db = sqlite3.connect(paths.directory / "hub.db", isolation_level=None, timeout=5)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.execute("PRAGMA journal_mode=WAL")
+        if self.db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("ATTACH DATABASE ? AS global_settings", (str(paths.data / "operator.db"),))
         for db in ("main", "global_settings"):
             self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.presets(
@@ -43,16 +44,23 @@ class Store:
             self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.preset_baselines(
                     name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL
                 )""")
-            stale = []
-            for row in self.db.execute(f"SELECT name, profile FROM {db}.preset_baselines"):
-                trimmed = _baseline_json(row["profile"])
-                if trimmed != row["profile"]:
-                    stale.append((trimmed, row["name"]))
-            if stale:
+            if any(
+                _baseline_json(row["profile"]) != row["profile"]
+                for row in self.db.execute(f"SELECT profile FROM {db}.preset_baselines")
+            ):
                 with self.write():
-                    self.db.executemany(
-                        f"UPDATE {db}.preset_baselines SET profile=? WHERE name=?", stale
-                    )
+                    stale = [
+                        (trimmed, row["name"], row["profile"])
+                        for row in self.db.execute(
+                            f"SELECT name, profile FROM {db}.preset_baselines"
+                        ).fetchall()
+                        if (trimmed := _baseline_json(row["profile"])) != row["profile"]
+                    ]
+                    if stale:
+                        self.db.executemany(
+                            f"UPDATE {db}.preset_baselines SET profile=? WHERE name=? AND profile=?",
+                            stale,
+                        )
         self.db.execute("""CREATE TEMP VIEW visible_presets AS
             SELECT *, 'global' AS scope FROM global_settings.presets
             UNION ALL SELECT *, 'project' AS scope FROM main.presets""")
@@ -225,9 +233,9 @@ class Store:
                 )
         return {"presets": synced, "skipped": skipped}
 
-    def sync_roles(self, *, check=False, accept_existing=False, keep_custom=False):
+    def sync_roles(self, *, check=False, accept_existing=False, keep_custom=False, roles=None):
         """Local operator only. Synchronize text atomically, preserving raw policy and IDs."""
-        roles = installed_roles()
+        roles = installed_roles() if roles is None else roles
         changes, conflicts = [], []
         with nullcontext() if self.db.in_transaction else self.write():
             previous = dict(self.db.execute("SELECT name, digest FROM global_settings.prompt_sync"))

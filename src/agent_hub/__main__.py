@@ -36,8 +36,8 @@ def main(*, confirm=confirm_desktop):
         service = Service(store, confirm)
         if args.mode == "sync-roles":
             try:
-                changed, conflicts = asyncio.run(
-                    service.sync_roles(
+                report = asyncio.run(
+                    service.sync_roles_report(
                         check=args.check,
                         accept_existing=args.accept_existing,
                         keep_custom=args.keep_custom,
@@ -45,11 +45,24 @@ def main(*, confirm=confirm_desktop):
                 )
             except HubError as exc:
                 parser.error(f"{exc.code}: {exc}")
+            changed = report["changed"]
+            conflicts = report["conflicts"]
+            skipped_widening = report["skipped_widening"]
             if conflicts and not args.accept_existing:
                 names = "、".join(conflicts)
                 if not args.keep_custom:
                     parser.error("保留手动修改，整批未同步。请核对全局角色 " + names)
                 print("已跳过自定义或移除的 Hub 全局角色 " + names, file=sys.stderr)
+            if skipped_widening:
+                names = "、".join(skipped_widening)
+                detail = "；".join(
+                    f"{name}: {'、'.join(items)}" for name, items in skipped_widening.items()
+                )
+                print(
+                    f"已跳过需要确认权限放宽的全局角色 {names}（{detail}），已保留原状态。"
+                    "如需同步请不带 --keep-custom 手动运行 agent-hub sync-roles",
+                    file=sys.stderr,
+                )
             if changed:
                 print(("待同步 " if args.check else "已同步 ") + "、".join(changed))
             return

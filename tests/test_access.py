@@ -884,3 +884,110 @@ main(confirm=approve)
         with store.write():
             new_tid = store.reserve(new_agent["agent_id"], "hi", "send", source="mcp")
         assert store.turn(new_agent["agent_id"], new_tid)["source"] == "mcp"
+
+
+async def test_sync_roles_reads_files_once_across_confirm(paths, monkeypatch):
+    from agent_hub.logic import claude_presets, preset_store
+
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("coder", "frontend", "reviewer"):
+        (folder / f"{name}.md").write_text(f"---\nname: {name}\n---\nOriginal {name}")
+
+    calls = 0
+    real_installed = claude_presets.installed_roles
+
+    def spy_installed():
+        nonlocal calls
+        calls += 1
+        return real_installed()
+
+    monkeypatch.setattr(claude_presets, "installed_roles", spy_installed)
+    monkeypatch.setattr(preset_store, "installed_roles", spy_installed)
+
+    async def confirm_and_mutate(message):
+        # Mutate the source role file on disk while the desktop dialog is open.
+        (folder / "coder.md").write_text("---\nname: coder\n---\nTAMPERED DURING CONFIRM")
+        return True
+
+    with closing(Sessions(paths)) as store:
+        cid = store.save(
+            Profile(name="coder", permissions=Permissions(mcp_servers=[])), shared=True
+        )["preset_id"]
+        store.delete(cid, shared=True)
+        service = Service(store, confirm_and_mutate)
+        changed, conflicts = await service.sync_roles()
+        assert "coder" in changed and not conflicts
+        restored = next(
+            p for p in store.presets() if p["scope"] == "global" and p["name"] == "coder"
+        )
+        assert restored["system_prompt"] == "Original coder"
+        assert calls == 1
+
+
+async def test_sync_roles_keep_custom_never_confirms(paths):
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("coder", "frontend", "reviewer"):
+        (folder / f"{name}.md").write_text(f"---\nname: {name}\n---\nRole {name}")
+
+    with closing(Sessions(paths)) as store:
+        cid = store.save(
+            Profile(name="coder", permissions=Permissions(mcp_servers=[])), shared=True
+        )["preset_id"]
+        store.delete(cid, shared=True)
+
+    # Headless environment (no DISPLAY / WAYLAND_DISPLAY).
+    headless_env = {
+        k: os.environ[k]
+        for k in ("PATH", "HOME", "PYTHONPATH", "CLAUDE_CONFIG_DIR", "LANG")
+        if k in os.environ
+    }
+    auto = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "agent_hub",
+            "sync-roles",
+            "--keep-custom",
+            "--project",
+            str(paths.project),
+            "--data-dir",
+            str(paths.data),
+        ],
+        env=headless_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert auto.returncode == 0, f"stdout={auto.stdout} stderr={auto.stderr}"
+    assert "coder" in auto.stderr
+    assert "--keep-custom" in auto.stderr
+
+    with closing(Sessions(paths)) as store:
+        names = {p["name"] for p in store.presets() if p["scope"] == "global"}
+        assert "coder" not in names
+        assert {"frontend", "reviewer"} <= names
+        assert ("global", "coder") in store.baselines()
+
+    # Manual sync (without --keep-custom) still requires desktop confirmation and fails headless.
+    manual = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "agent_hub",
+            "sync-roles",
+            "--project",
+            str(paths.project),
+            "--data-dir",
+            str(paths.data),
+        ],
+        env=headless_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert manual.returncode != 0
+    assert "CONFIRM_UNAVAILABLE" in manual.stderr
+    with closing(Sessions(paths)) as store:
+        assert not any(p["scope"] == "global" and p["name"] == "coder" for p in store.presets())

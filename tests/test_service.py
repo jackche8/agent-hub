@@ -155,3 +155,46 @@ async def test_background_cancel_and_rollback(paths):
             assert not (await ask(client, "agent", "messages", backend, **args))["items"]
             await ask(client, "session", "create", backend, **args)
             assert len((await ask(client, "session", "list", backend, **args))["items"]) == 2
+
+
+async def test_operator_settings_survives_corrupt_catalog(paths):
+    from contextlib import closing
+    from unittest.mock import AsyncMock
+
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    (paths.project / ".agents").mkdir(exist_ok=True)
+    (paths.project / ".agents/mcp_config.json").write_text("{broken json")
+
+    with closing(Sessions(paths)) as store:
+        store.register(paths)
+        service = Service(store, AsyncMock(return_value=True))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=http_app(service)), base_url="http://localhost"
+        ) as http:
+            res = await http.post("/api/operator/settings", json={})
+            assert res.status_code == 200
+            data = res.json()
+            assert data["project"] == paths.project.name
+            assert data["servers"] == []
+            assert "settings" in data and "builtins" in data and "safe" in data
+            assert data["catalog_error"]["code"] == "CATALOG"
+            assert data["warnings"] and data["catalog_error"]["message"] in data["warnings"][0]
+
+            # Updating global settings also succeeds despite broken project MCP config.
+            upd = await http.post("/api/operator/settings", json={"settings": {"mode": "replace"}})
+            assert upd.status_code == 200
+            upd_data = upd.json()
+            assert upd_data["settings"]["mode"] == "replace"
+            assert upd_data["servers"] == []
+            assert upd_data["catalog_error"]["code"] == "CATALOG"
+
+            # Corrupt .mcp.json behaves the same way.
+            (paths.project / ".agents/mcp_config.json").unlink()
+            (paths.project / ".mcp.json").write_text("{bad")
+            res2 = await http.post("/api/operator/settings", json={})
+            assert res2.status_code == 200
+            assert res2.json()["catalog_error"]["code"] == "CATALOG"
+            assert res2.json()["servers"] == []

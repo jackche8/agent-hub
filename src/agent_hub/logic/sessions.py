@@ -9,30 +9,41 @@ from .common import HubError, Paths
 from .common import Object as Record
 from .preset_store import Store, ident
 
-_SCHEMA = """
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
-CREATE TABLE IF NOT EXISTS agents(
-    agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL,
-    active_session_id TEXT NOT NULL, rewind_pid INTEGER, closed INTEGER NOT NULL DEFAULT 0,
-    source TEXT, created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sessions(
-    session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
-    title TEXT NOT NULL, thread_id TEXT UNIQUE, created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS session_owner ON sessions(agent_id,created_at);
-CREATE TABLE IF NOT EXISTS turns(
-    turn_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
-    session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE, action TEXT NOT NULL,
-    prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
-    previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
-    workspace_changed TEXT, workspace_note TEXT, source TEXT,
-    created_at TEXT NOT NULL, finished_at TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS one_turn ON turns(agent_id) WHERE status='running';
-CREATE INDEX IF NOT EXISTS history ON turns(session_id,created_at);
-"""
+_SCHEMA_STMTS = (
+    """CREATE TABLE IF NOT EXISTS agents(
+        agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL,
+        active_session_id TEXT NOT NULL, rewind_pid INTEGER, closed INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS agent_sources(
+        agent_id TEXT PRIMARY KEY REFERENCES agents ON DELETE CASCADE,
+        source TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS sessions(
+        session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+        title TEXT NOT NULL, thread_id TEXT UNIQUE, created_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS session_owner ON sessions(agent_id,created_at)",
+    """CREATE TABLE IF NOT EXISTS turns(
+        turn_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+        session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE, action TEXT NOT NULL,
+        prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
+        previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
+        workspace_changed TEXT, workspace_note TEXT, source TEXT,
+        created_at TEXT NOT NULL, finished_at TEXT
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS one_turn ON turns(agent_id) WHERE status='running'",
+    "CREATE INDEX IF NOT EXISTS history ON turns(session_id,created_at)",
+)
+_SCHEMA_OBJECTS = {
+    "agents",
+    "agent_sources",
+    "sessions",
+    "turns",
+    "session_owner",
+    "one_turn",
+    "history",
+}
 
 
 def now() -> str:
@@ -66,27 +77,45 @@ def _turn(row: sqlite3.Row, include_trace: bool = True) -> Record:
 class Sessions(Store):
     def __init__(self, paths: Paths):
         super().__init__(paths)
-        self.db.executescript(_SCHEMA)
-        self._migrate_columns()
+        self._init_schema()
 
-    def _migrate_columns(self):
-        required = {
-            "agents": ("source",),
-            "turns": ("workspace_changed", "workspace_note", "source"),
-        }
+    def _init_schema(self):
+        turn_needed = ("workspace_changed", "workspace_note", "source")
 
-        def missing():
-            todo = []
-            for table, needed in required.items():
-                cols = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
-                todo.extend((table, col) for col in needed if col not in cols)
-            return todo
+        def pending():
+            existing = {
+                row["name"]
+                for row in self.db.execute(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')"
+                )
+            }
+            if not _SCHEMA_OBJECTS <= existing:
+                return True, False, []
+            agent_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(agents)")}
+            turn_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(turns)")}
+            return (
+                False,
+                "source" in agent_cols,
+                [col for col in turn_needed if col not in turn_cols],
+            )
 
-        if not missing():
+        need_objects, has_agent_source, missing_turns = pending()
+        if not need_objects and not has_agent_source and not missing_turns:
             return
         with self.write():
-            for table, col in missing():
-                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
+            need_objects, has_agent_source, missing_turns = pending()
+            if need_objects:
+                for stmt in _SCHEMA_STMTS:
+                    self.db.execute(stmt)
+                _, has_agent_source, missing_turns = pending()
+            if has_agent_source:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO agent_sources(agent_id, source) "
+                    "SELECT agent_id, source FROM agents WHERE source IS NOT NULL"
+                )
+                self.db.execute("ALTER TABLE agents DROP COLUMN source")
+            for col in missing_turns:
+                self.db.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT")
 
     def recover(self):
         for row in self.db.execute(
@@ -110,7 +139,8 @@ class Sessions(Store):
 
     def agent(self, agent_id: str, *, idle: bool = False) -> Record:
         row = self.db.execute(
-            """SELECT a.*,t.turn_id AS active_turn_id FROM agents a
+            """SELECT a.*, s.source AS source, t.turn_id AS active_turn_id FROM agents a
+               LEFT JOIN agent_sources s ON a.agent_id=s.agent_id
                LEFT JOIN turns t ON a.agent_id=t.agent_id AND t.status='running'
                WHERE a.agent_id=?""",
             (agent_id,),
@@ -148,10 +178,15 @@ class Sessions(Store):
         agent_id, sid = ident("agt"), ident("ses")
         with self.write():
             self.db.execute(
-                "INSERT INTO agents(agent_id,name,config,active_session_id,rewind_pid,closed,source,created_at) "
-                "VALUES(?,?,?,?,NULL,0,?,?)",
-                (agent_id, name, json.dumps(config), sid, source, now()),
+                "INSERT INTO agents(agent_id,name,config,active_session_id,rewind_pid,closed,created_at) "
+                "VALUES(?,?,?,?,NULL,0,?)",
+                (agent_id, name, json.dumps(config), sid, now()),
             )
+            if source is not None:
+                self.db.execute(
+                    "INSERT INTO agent_sources(agent_id,source) VALUES(?,?)",
+                    (agent_id, source),
+                )
             self.db.execute(
                 "INSERT INTO sessions VALUES(?,?,?,NULL,?)", (sid, agent_id, "New session", now())
             )

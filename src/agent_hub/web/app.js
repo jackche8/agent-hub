@@ -20,6 +20,7 @@ import {
   title,
 } from './shared.js'
 import { addProject, installDrop, projectTree } from './projects.js'
+import { imageFailed, imageGap, keepOnly, markdown } from './markdown.js'
 import { drawers } from './drawers.js'
 
 document
@@ -184,6 +185,67 @@ function sender(m) {
   if (from === 'console') return `<span class="sender console">${icon('user')}你（控制台）</span>`
   return '<span class="sender">消息</span>'
 }
+// One trace entry. A replaced candidate message (kind "message") is text the agent wrote on
+// the way, shown as a step rather than as a tool call.
+function traceHTML(m, t, i) {
+  const key = esc(m.turn_id + '-' + i)
+  if (t.kind === 'message') {
+    // The summary is the first line as plain words, without Markdown marks.
+    const line = String(t.output || '').split('\n').find((l) => l.trim()) || ''
+    const words = line
+      .replace(/^\s*(?:#{1,6}\s+|>\s*|[*+-]\s+|\d+[.)]\s+)*/, '')
+      .replace(/\*\*|__|`|~~/g, '')
+    return `<details class="step" data-key="${key}"><summary class="step-title">${icon('chevronRight')}
+      <span>${esc(words)}</span><small>过程消息</small></summary>
+      <div class="a md">${markdown(m.turn_id + '#' + i, t.output || '')}</div></details>`
+  }
+  const bad = ['error', 'failed'].includes(t.status)
+  const run = t.status === 'running'
+  return `<details data-key="${key}"><summary class="tool-title">
+    ${icon('wrench')}<span>${esc([t.server, t.tool].filter(Boolean).join(' · '))}</span>
+    <small class="${bad ? 'error' : run ? 'run' : ''}">${run ? dot('running') : ''}${esc(labels[t.status] || t.status)}</small>${icon('chevronDown')}
+    </summary><pre>${esc([t.arguments, t.output].filter(Boolean).join('\n\n') || '没有额外输出')}</pre></details>`
+}
+// Replies render as filtered Markdown. The prompt stays plain text.
+function turnHTML(m, a, rewindable) {
+  const id = esc(m.turn_id)
+  const running = m.status === 'running'
+  const tools = (m.trace || []).map((t, i) => traceHTML(m, t, i)).join('')
+  const from = sourceOf(m)
+  const rewind = rewindable
+    ? button('rollback', '回退', 'history', '', `data-id="${id}" title="回到这条消息之前"`)
+    : ''
+  const user =
+    m.action === 'send'
+      ? `<div class="meta">${sender(m)}<small>${esc(time(m.created_at))}</small>${rewind}</div>
+      <p class="q user${from ? ' ' + from : ''}">${esc(m.prompt)}</p>`
+      : ''
+  const body = m.error
+    ? `<p class="a error">${esc(m.error.message || m.error)}</p>`
+    : m.answer
+      ? `<div class="a md">${markdown(m.turn_id, m.answer, running)}</div>`
+      : running
+        ? '<p class="a pending">正在处理…</p>'
+        : ''
+  return `<article class="turn${running ? ' live' : ''}" data-turn="${id}">${user}<div class="meta">${logo(a.backend)}<b>${esc(a.name)}</b>
+      <small>${m.action === 'compact' ? '压缩会话 · ' : ''}${esc(labels[m.status] || m.status)}</small>
+      ${m.answer ? button('copy', '复制', 'copy', '', `data-id="${id}"`) : ''}</div>
+      ${tools ? `<div class="tools">${tools}</div>` : ''}${body}</article>`
+}
+const openKeys = () =>
+  new Set([...thread.querySelectorAll('details[open]')].map((e) => e.dataset.key))
+const nearBottom = () => thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120
+// After a paint: reopen what the reader had open, and put the cursor at the end of a running reply.
+function settle(opened) {
+  for (const d of thread.querySelectorAll('details[data-key]'))
+    if (opened.has(d.dataset.key)) d.open = true
+  for (const body of thread.querySelectorAll('.turn.live > .a')) {
+    if (body.querySelector('.caret')) continue
+    const blocks = [...body.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, th, td, pre > code')]
+    const last = blocks.filter((b) => !b.querySelector('p, li, td, pre')).at(-1) || body
+    last.insertAdjacentHTML('beforeend', '<span class="caret" aria-hidden="true"></span>')
+  }
+}
 function renderTurns(items, a = current()) {
   if (!items.length) {
     const hint = state.missing ? '没有可显示的对话记录。' : '输入第一条消息，开始这段会话。'
@@ -194,38 +256,22 @@ function renderTurns(items, a = current()) {
     )
     return
   }
-  const opened = new Set([...thread.querySelectorAll('details[open]')].map((e) => e.dataset.key))
-  const live = !state.missing
-  const html = items
-    .map((m) => {
-      const id = esc(m.turn_id)
-      const tools = (m.trace || [])
-        .map((t, i) => {
-          const key = m.turn_id + '-' + i
-          const bad = ['error', 'failed'].includes(t.status)
-          return `<details data-key="${esc(key)}" ${opened.has(key) ? 'open' : ''}><summary class="tool-title">
-        ${icon('wrench')}<span>${esc([t.server, t.tool].filter(Boolean).join(' · '))}</span>
-        <small class="${bad ? 'error' : ''}">${esc(labels[t.status] || t.status)}</small>${icon('chevronDown')}
-        </summary><pre>${esc([t.arguments, t.output].filter(Boolean).join('\n\n') || '没有额外输出')}</pre></details>`
-        })
-        .join('')
-      const from = sourceOf(m)
-      const rewind = live
-        ? button('rollback', '回退', 'history', '', `data-id="${id}" title="回到这条消息之前"`)
-        : ''
-      const user =
-        m.action === 'send'
-          ? `<div class="meta">${sender(m)}<small>${esc(time(m.created_at))}</small>${rewind}</div>
-      <p class="q user${from ? ' ' + from : ''}">${esc(m.prompt)}</p>`
-          : ''
-      return `<article class="turn">${user}<div class="meta">${logo(a.backend)}<b>${esc(a.name)}</b>
-      <small>${m.action === 'compact' ? '压缩会话 · ' : ''}${esc(labels[m.status] || m.status)}</small>
-      ${m.answer ? button('copy', '复制', 'copy', '', `data-id="${id}"`) : ''}</div>
-      ${tools ? `<div class="tools">${tools}</div>` : ''}
-      <p class="a${m.error ? ' error' : ''}">${esc(m.error?.message || m.answer || (m.status === 'running' ? '正在处理…' : ''))}</p></article>`
-    })
-    .join('')
-  put(thread, html)
+  const opened = openKeys()
+  keepOnly(new Set(items.map((m) => m.turn_id)))
+  put(thread, items.map((m) => turnHTML(m, a, !state.missing)).join(''))
+  settle(opened)
+}
+// While a turn runs only its own article is repainted, so selections and open details in
+// other turns stay. The view follows new text only when the reader is at the bottom.
+function paintTurn(m) {
+  const el = thread.querySelector(`.turn[data-turn="${CSS.escape(m.turn_id)}"]`)
+  if (!el) return
+  const bottom = nearBottom()
+  const opened = openKeys()
+  el.outerHTML = turnHTML(m, current(), true)
+  painted.delete(thread)
+  settle(opened)
+  if (bottom) thread.scrollTop = thread.scrollHeight
 }
 // R5: the selected agent left the list. Keep its last view and never pick another agent.
 function lose(agent, turns = []) {
@@ -315,7 +361,7 @@ function apply(view, force, gone) {
     history.items.at(-1)?.status,
   ])
   if (force || switching || changed || stamp !== state.stamp) {
-    const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120
+    const bottom = nearBottom()
     state.stamp = stamp
     state.turns = history.items
     state.sessions = sessions
@@ -398,6 +444,9 @@ const remembered = (key) => state.last.get(key) || sessionStorage.getItem('last-
 const go = (key, push = true) => navigate(key, remembered(key), { mode: 'enter', push })
 const reload = (id = current()?.agent_id) =>
   navigate(state.key, id || null, { mode: id ? 'pick' : 'list' })
+// A poll asked for while one is in flight runs right after it.
+let again = false
+const refreshSoon = () => (polling ? (again = true) : poll())
 async function poll() {
   if (!state.key || navigating || polling) return
   polling = true
@@ -413,6 +462,39 @@ async function poll() {
     notice(e.message, true)
   } finally {
     polling = false
+    if (again) {
+      again = false
+      poll()
+    }
+  }
+}
+// Streaming: while the shown agent runs, fetch only its running turn and repaint that turn.
+// When the turn ends, the whole view refreshes once.
+let streaming = false
+async function stream() {
+  const a = current()
+  const turn = state.turns.findLast((t) => t.status === 'running')
+  if (!a || a.status !== 'running' || !turn || navigating || streaming || state.missing) return
+  streaming = true
+  const token = nav,
+    key = state.key,
+    session = state.session
+  try {
+    const params = { agent_id: a.agent_id, turn_id: turn.turn_id }
+    const [fresh] = (await call('agent/messages', a.backend, params, key)).items
+    if (token !== nav || navigating || key !== state.key || session !== state.session) return
+    const i = state.turns.findIndex((t) => t.turn_id === fresh.turn_id)
+    // A full refresh may already hold a newer copy of this turn.
+    if (i < 0 || state.turns[i].status !== 'running') return
+    state.turns[i] = fresh
+    paintTurn(fresh)
+    if (fresh.status !== 'running') refreshSoon()
+  } catch (e) {
+    // The turn can vanish through a rollback elsewhere; the refresh shows what is left.
+    if (e.code === 'TURN_NOT_FOUND') refreshSoon()
+    else notice(e.message, true)
+  } finally {
+    streaming = false
   }
 }
 async function select({ id, project }) {
@@ -449,11 +531,35 @@ async function rollback({ id }) {
 }
 async function send() {
   const prompt = draft.value
-  if (navigating || !prompt.trim() || !current() || current().status === 'running') return
+  const a = current()
+  if (navigating || !prompt.trim() || !a || a.status === 'running') return
   const session = state.session
-  await invoke('agent/send', { prompt, wait: false })
+  const job = await invoke('agent/send', { prompt, wait: false })
   if (session === state.session && draft.value === prompt) setDraft('')
-  await reload()
+  // Show the message and the running state at once. The refresh that follows replaces this
+  // with the stored turn.
+  if (current() === a && session === state.session) {
+    const started = new Date().toISOString()
+    Object.assign(a, { status: 'running', active_started_at: started })
+    state.turns = [
+      ...state.turns,
+      {
+        turn_id: job.turn_id,
+        action: 'send',
+        source: 'console',
+        prompt,
+        status: 'running',
+        created_at: started,
+        answer: '',
+        trace: [],
+      },
+    ]
+    tree.update(state.key, state.agents)
+    header(state.sessions)
+    renderTurns(state.turns)
+    thread.scrollTop = thread.scrollHeight
+  }
+  refreshSoon()
 }
 // Phone layout: the rail is a drawer. The page behind it is inert while it is open.
 function setRail(open, focus = true) {
@@ -631,13 +737,24 @@ const actions = {
     await navigator.clipboard.writeText(turns.find((t) => t.turn_id === id).answer)
     notice('已复制')
   },
+  copyCode: async (_, control) => {
+    const code = control.closest('.md-code').querySelector('pre').textContent
+    await navigator.clipboard.writeText(code.replace(/\n$/, ''))
+    control.innerHTML = icon('check')
+    control.title = '已复制'
+    setTimeout(() => {
+      control.innerHTML = icon('copy')
+      control.title = '复制代码'
+    }, 1500)
+    notice('已复制代码')
+  },
 }
 installDrop(actions.addProject, addAndOpen)
 document.addEventListener('click', (e) => {
   const control = e.target.closest('[data-action]')
   if (!control) return
   const fn = actions[control.dataset.action]
-  if (fn) guarded(() => fn(control.dataset), control.tagName === 'BUTTON' ? control : null)
+  if (fn) guarded(() => fn(control.dataset, control), control.tagName === 'BUTTON' ? control : null)
 })
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
@@ -667,6 +784,17 @@ window.addEventListener('popstate', () => {
   const key = new URLSearchParams(location.search).get('project') || history.state?.project
   if (key) go(key, false)
 })
+// An https image that fails to load shows its address instead, now and in later repaints.
+thread.addEventListener(
+  'error',
+  (e) => {
+    const img = e.target
+    if (img.tagName !== 'IMG' || !img.closest('.a.md')) return
+    imageFailed(img.getAttribute('src'))
+    img.replaceWith(imageGap(document, img.getAttribute('src')))
+  },
+  true,
+)
 draft.oninput = () => setDraft(draft.value)
 draft.onkeydown = (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -697,6 +825,9 @@ document.addEventListener('visibilitychange', () => {
 setInterval(() => {
   if (!document.hidden && !$('#drawer').open) poll()
 }, 2500)
+setInterval(() => {
+  if (!document.hidden) stream()
+}, 700)
 setInterval(() => {
   if (!document.hidden && tree) tree.refreshOpen()
 }, 30 * 1000)

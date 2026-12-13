@@ -14,6 +14,76 @@ import {
 
 export const addProject = (path) => post('operator/project_add', { path })
 
+// Row clock. Idle agents count up from their last finished turn, running agents show this
+// turn's elapsed time. Server times are UTC ISO; a local clock that runs behind never shows
+// a negative age.
+const pad = (n) => String(n).padStart(2, '0')
+const age = (iso, now) => Math.max(0, Math.floor((now - Date.parse(iso)) / 1000))
+const ago = (s) =>
+  s < 10
+    ? '刚刚'
+    : s < 60
+      ? s + '秒'
+      : s < 3600
+        ? Math.floor(s / 60) + '分'
+        : s < 86400
+          ? Math.floor(s / 3600) + '时'
+          : Math.floor(s / 86400) + '天'
+const watch = (s) => {
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  return h ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`
+}
+function exact(s) {
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  if (d) return `${d} 天 ${h} 小时`
+  if (h) return `${h} 小时 ${m} 分`
+  return m ? `${m} 分 ${pad(s % 60)} 秒` : `${s % 60} 秒`
+}
+const at = (iso) =>
+  new Date(iso).toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+function reading({ run, done }, now) {
+  if (run) {
+    const s = age(run, now)
+    const said = `运行中，本轮已运行 ${exact(s)}`
+    return { text: watch(s), said, when: `（${at(run)} 开始）`, kind: ' run' }
+  }
+  if (done) {
+    const s = age(done, now)
+    return { text: ago(s), said: `最后一次对话 ${exact(s)}前结束`, when: `（${at(done)}）`, kind: '' }
+  }
+  return { text: '—', said: '尚未对话', when: '', kind: ' none' }
+}
+function clock(el, now) {
+  const r = reading(el.dataset, now)
+  el.className = 'since' + r.kind
+  el.title = r.said + r.when
+  el.firstChild.textContent = r.said
+  el.lastChild.textContent = r.text
+}
+const tick = (root = document) => {
+  const now = Date.now()
+  for (const el of root.querySelectorAll('.since')) clock(el, now)
+}
+// The markup holds only timestamps, so an unchanged list still compares equal on repaint.
+function since(a) {
+  const run = a.status === 'running' && a.active_started_at
+  const stamp = run
+    ? `data-run="${esc(a.active_started_at)}"`
+    : a.last_finished_at
+      ? `data-done="${esc(a.last_finished_at)}"`
+      : ''
+  return `<span class="since" ${stamp}><span class="vh"></span><span aria-hidden="true"></span></span>`
+}
+
 // Sidebar tree. Each project loads its agents on first expansion. Search and the
 // source filter also load collapsed projects so matches are never hidden. `load`
 // decides how many requests run at once.
@@ -86,7 +156,7 @@ export function projectTree({ load, labels }) {
     if (from) tip.push(from === 'mcp' ? '由 MCP 调用创建' : '在控制台创建')
     if (a.conflict) tip.push('配置冲突：' + a.conflict.message)
     return `<button class="agent${on ? ' active' : ''}" data-action="select" data-project="${esc(key)}" data-id="${esc(a.agent_id)}" ${on ? 'aria-current="true"' : ''} title="${esc(tip.join(' · '))}">
-      ${logo(a.backend)}<span class="name">${esc(a.name)}</span>${a.conflict ? `<span class="conflict" aria-label="配置冲突">${icon('alert')}</span>` : ''}${sourceBadge(from)}${dot(a.status, labels[a.status])}</button>`
+      ${dot(a.status, labels[a.status])}${logo(a.backend)}<span class="name">${esc(a.name)}</span>${a.conflict ? `<span class="conflict" aria-label="配置冲突">${icon('alert')}</span>` : ''}${sourceBadge(from)}${since(a)}</button>`
   }
 
   function body(v) {
@@ -130,6 +200,7 @@ export function projectTree({ load, labels }) {
     const mark = focus && ['action', 'project', 'id'].map((k) => CSS.escape(focus.dataset[k] || ''))
     list.innerHTML = html
     painted = html
+    tick(list)
     if (mark) {
       const [action, key, id] = mark
       const by = `[data-action="${action}"][data-project="${key}"]${id ? `[data-id="${id}"]` : ''}`
@@ -141,6 +212,7 @@ export function projectTree({ load, labels }) {
     if (active(query())) for (const p of projects) if (node(p.key).status === 'idle') fetch(p.key)
     render()
   }
+  setInterval(() => document.hidden || tick(list), 1000)
   let timer
   filter.addEventListener('input', () => {
     clearTimeout(timer)

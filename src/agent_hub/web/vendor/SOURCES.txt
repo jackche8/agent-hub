@@ -1,0 +1,16 @@
+Third-party browser modules, copied unmodified from the npm registry tarballs.
+No CDN is used; the console loads these from its own origin.
+
+marked 18.4.1 (MIT)
+  source:  https://registry.npmjs.org/marked/-/marked-18.4.1.tgz
+  tarball sha256: 1fff39e398ee8031cdb36acf7e9573885641553c69ffc60e40fc100924aeaad0
+  file:    package/lib/marked.esm.js -> marked.esm.js
+  license: package/LICENSE -> marked.LICENSE
+
+DOMPurify 3.5.1 (MPL-2.0 OR Apache-2.0)
+  source:  https://registry.npmjs.org/dompurify/-/dompurify-3.5.1.tgz
+  tarball sha256: a13c474a366d6541480de303d81602ee7c5c2f1f4f343e8ccb0cc004a4e9e7ca
+  file:    package/dist/purify.es.mjs -> purify.es.mjs
+  license: package/LICENSE -> dompurify.LICENSE, package/LICENSE-MPL -> dompurify.LICENSE-MPL
+
+To update: npm pack marked@<v> dompurify@<v>, copy the same files, update this note.

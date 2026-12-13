@@ -69,7 +69,7 @@ export function limiter(max) {
       next()
     })
 }
-// Status dot. Running agents breathe; reduced motion shows a static ring.
+// Status dot. Running agents breathe; with reduced motion only the opacity changes, slowly.
 export const dot = (status, label = '') =>
   `<span class="dot ${esc(status || '')}"${label ? ` title="${esc(label)}"` : ''}></span>`
 // Creation or message entry. Missing or null means older data without a recorded source.

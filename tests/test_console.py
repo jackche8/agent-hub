@@ -1,12 +1,17 @@
 import asyncio
+import base64
 import json
 import os
 import re
 import time
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from conftest import ask, bridge
 from playwright.async_api import expect
+
+from agent_hub.logic.sessions import Sessions
 
 
 async def shot(page, name):
@@ -460,14 +465,17 @@ async def test_project_tree(page, paths, console):
     await page.locator('#sources [data-source="all"]').click()
     await expect(page.locator("#noMatches")).to_be_hidden()
 
-    # Running agents breathe. Reduced motion keeps a static highlight.
-    probe_html = '<i id="probe" class="dot running"></i>'
+    # Running agents breathe. With reduced motion the light still breathes, by opacity only,
+    # while every other animation stops.
+    probe_html = '<i id="probe" class="dot running"></i><i id="spinner" class="spin"></i>'
     await page.evaluate("html => document.body.insertAdjacentHTML('beforeend', html)", probe_html)
     probe = page.locator("#probe")
     assert await probe.evaluate("el => getComputedStyle(el).animationName") == "breathe"
     await page.emulate_media(reduced_motion="reduce")
-    assert await probe.evaluate("el => getComputedStyle(el).animationName") == "none"
+    assert await probe.evaluate("el => getComputedStyle(el).animationName") == "calm"
     assert await probe.evaluate("el => getComputedStyle(el).boxShadow") != "none"
+    spinner = page.locator("#spinner")
+    assert await spinner.evaluate("el => getComputedStyle(el).animationName") == "none"
     await page.emulate_media(reduced_motion="no-preference")
 
     await page.set_viewport_size({"width": 375, "height": 740})
@@ -1036,3 +1044,241 @@ async def test_native_directory_drop(page, paths, console):
     await page.fill("#projectPath", str(other))
     await page.locator("#actions .primary").click()
     await expect(page.locator("#projectCount")).to_have_text("3")
+
+
+# Replies are written straight into the console's database, as a worker would: no model runs.
+CODE = "print('hello')\nprint('a long line ' * 12)"
+REPLY = f"""## 结论
+
+正文**加粗**，[文档](https://example.com/docs) 与 [坏链接](javascript:window.pwned=3)。
+
+| 列一 | 列二 |
+|---|---|
+| a | b |
+
+```py
+{CODE}
+```
+
+![图](https://img.test/chart.png) ![旧](http://img.test/old.png) ![内嵌](data:image/png;base64,AAAA)
+
+<script>window.pwned = 1</script><img src="x" onerror="window.pwned = 2">
+<a href="javascript:window.pwned = 4">只剩文字</a><button data-action="stop">停</button>
+<span data-action="stop">停止</span>
+<div id="send" style="position:fixed;inset:0">占位</div><iframe src="https://example.com"></iframe>
+<style>body {{ display: none }}</style>
+
+<details><summary>更多</summary>
+
+按 <kbd>/</kbd> 聚焦搜索
+
+</details>
+"""
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+STEP = {"kind": "message", "tool": "message", "server": "", "status": "completed"}
+TOOL = {"kind": "commandExecution", "tool": "commandExecution", "server": ""}
+
+
+def finished(store, aid, prompt, answer="", *, ago=None, trace=None, source="console"):
+    with store.write():
+        tid = store.reserve(aid, prompt, "send", source=source)
+    store.finish(tid, "completed", answer=answer, trace=trace or [])
+    if ago is not None:
+        stamp = (datetime.now(UTC) - timedelta(seconds=ago)).isoformat()
+        store.db.execute("UPDATE turns SET finished_at=? WHERE turn_id=?", (stamp, tid))
+    return tid
+
+
+async def test_reply_rendering(page, paths, console):
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Writer"))["agent_id"]
+    with closing(Sessions(paths)) as store:
+        step = {**STEP, "arguments": "", "output": "先看看 **样式**"}
+        tool = {**TOOL, "status": "completed", "arguments": "rg -n a", "output": "1: a"}
+        tid = finished(store, aid, "**粗体** <b>原样</b>", REPLY, trace=[step, tool])
+    await page.route("https://img.test/**", lambda r: r.fulfill(body=PNG, content_type="image/png"))
+    await page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=console)
+    fetched = []
+    page.on("request", lambda r: fetched.append(r.url))
+    await page.goto(console)
+    turn = page.locator(f'.turn[data-turn="{tid}"]')
+    body = turn.locator(":scope > .a.md")
+    await expect(body.locator("h2")).to_have_text("结论")
+    await expect(body.locator(".md-table table td")).to_have_text(["a", "b"])
+    await expect(body.locator("kbd")).to_have_text("/")
+    # The prompt is plain text.
+    await expect(turn.locator(".q.user")).to_have_text("**粗体** <b>原样</b>")
+    assert await turn.locator(".q.user b, .q.user strong").count() == 0
+    # Scripts, handlers, unsafe links, ids, styles, frames and page actions are removed.
+    assert await page.evaluate("window.pwned === undefined")
+    for bad in (
+        "script",
+        "style",
+        "iframe",
+        "button:not(.code-copy)",
+        "[onerror]",
+        "[id]",
+        "[style]",
+        "[data-action]:not(.code-copy)",
+        "a[href^='javascript']",
+    ):
+        assert await body.locator(bad).count() == 0, bad
+    await expect(body.locator("a:not([href])")).to_have_text(["坏链接", "只剩文字"])
+    link = body.locator("a[href='https://example.com/docs']")
+    await expect(link).to_have_attribute("target", "_blank")
+    await expect(link).to_have_attribute("rel", "noopener noreferrer")
+    # Only https images load; other addresses show where the image would come from.
+    img = body.locator("img")
+    await expect(img).to_have_attribute("src", "https://img.test/chart.png")
+    for name, value in (
+        ("loading", "lazy"),
+        ("decoding", "async"),
+        ("referrerpolicy", "no-referrer"),
+    ):
+        await expect(img).to_have_attribute(name, value)
+    await img.scroll_into_view_if_needed()
+    await expect(img).to_have_js_property("naturalWidth", 1)
+    gaps = body.locator(".img-gap > span")
+    await expect(gaps).to_have_text(["http://img.test/old.png", "data:image/png;base64,AAAA", "x"])
+    assert not [u for u in fetched if u.startswith("http://img.test") or u.endswith("/x")]
+    # A replaced candidate message is a step, not a tool call.
+    shown = turn.locator(".tools .step")
+    await expect(shown.locator("summary")).to_have_text(
+        re.compile(r"^\s*先看看 样式\s*过程消息\s*$")
+    )
+    await expect(shown).not_to_contain_text("message")
+    assert "M14.7 6.3" not in await shown.locator("summary").inner_html()
+    await shown.locator("summary").click()
+    await expect(shown.locator(".a.md strong")).to_have_text("样式")
+    # Copy keeps the original Markdown; the code button copies only the code.
+    await turn.hover()
+    await turn.get_by_role("button", name="复制", exact=True).click()
+    assert await page.evaluate("navigator.clipboard.readText()") == REPLY
+    # Keyboard users reach the code button by Tab, and it shows while focused.
+    code = turn.get_by_role("button", name="复制代码")
+    await body.locator(".md-table").focus()
+    await page.keyboard.press("Tab")
+    await expect(code).to_be_focused()
+    await expect(code).to_have_css("opacity", "1")
+    await page.keyboard.press("Enter")
+    await expect(code).to_have_attribute("title", "已复制")
+    assert await page.evaluate("navigator.clipboard.readText()") == CODE
+    await page.set_viewport_size({"width": 390, "height": 844})
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert await page.locator("#thread").evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
+async def test_streaming_turn(page, paths, console):
+    api = await api_for(page, console)
+    ids = {}
+    for name in ("Never", "Earlier", "Ahead", "Streamer"):
+        ids[name] = (await api("agent/create", name=name))["agent_id"]
+    store = Sessions(paths)
+    try:
+        finished(store, ids["Earlier"], "q", "a", ago=200)
+        # A local clock behind the server never shows a negative age.
+        finished(store, ids["Ahead"], "q", "a", ago=-90)
+        done = finished(store, ids["Streamer"], "上一轮", "## 上一轮\n" + "完成的内容。\n\n" * 30)
+        with store.write():
+            live = store.reserve(ids["Streamer"], "检查窄屏", "send", source="mcp")
+        asked = []
+        page.on(
+            "request",
+            lambda r: (
+                asked.append(json.loads(r.post_data)["params"])
+                if r.url.endswith("/api/agent/messages")
+                else None
+            ),
+        )
+        await page.set_viewport_size({"width": 1280, "height": 600})
+        await page.goto(console)
+        clocks = page.locator("#agents .agent .since [aria-hidden]")
+        rows = page.locator("#agents .agent")
+        await expect(rows.locator(".name")).to_have_text(["Streamer", "Ahead", "Earlier", "Never"])
+        order = await rows.first.evaluate("r => [...r.children].map((c) => c.classList[0])")
+        assert order == ["dot", "logo", "name", "src", "since"]
+        await expect(clocks).to_have_text([re.compile(r"^0:0\d$"), "刚刚", "3分", "—"])
+        tick = await clocks.first.text_content()
+        await expect(clocks.first).not_to_have_text(tick)
+        assert "本轮已运行" in await rows.first.locator(".since .vh").text_content()
+
+        turn = page.locator(f'.turn[data-turn="{live}"]')
+        await expect(turn.locator(".a.pending")).to_have_text("正在处理…")
+        await expect(turn.locator(".caret")).to_have_count(1)
+        running = {**TOOL, "status": "running", "arguments": "rg -n b", "output": ""}
+        store.progress(live, answer="## 进展\n第一段", trace=[running])
+        await expect(turn.locator(".a.md h2")).to_have_text("进展")
+        await expect(turn.locator(".tool-title small.run")).to_have_text("运行中")
+        await expect(turn.locator(".caret")).to_have_count(1)
+        await turn.locator(".tool-title").click()
+        # Keep a handle and a text selection in the earlier turn.
+        await page.evaluate(
+            """id => {
+              const el = document.querySelector(`.turn[data-turn="${id}"]`)
+              window.kept = el
+              getSelection().selectAllChildren(el.querySelector('.a.md p'))
+            }""",
+            done,
+        )
+        selected = await page.evaluate("getSelection().toString()")
+        assert selected
+        # Reduced motion: the running light still breathes, the cursor stops blinking.
+        await page.emulate_media(reduced_motion="reduce")
+        for light in (rows.first.locator(".dot"), page.locator("#chatbar .dot")):
+            assert await light.evaluate("el => getComputedStyle(el).animationName") == "calm"
+        caret = turn.locator(".caret")
+        assert await caret.evaluate("el => getComputedStyle(el).animationName") == "none"
+        await page.emulate_media(reduced_motion="no-preference")
+        # Reading earlier text: new output does not pull the view down.
+        await page.locator("#thread").evaluate("el => (el.scrollTop = 0)")
+        step = {**STEP, "arguments": "", "output": "换个思路"}
+        store.progress(
+            live,
+            answer="## 进展\n第一段\n\n- 第二段",
+            trace=[{**running, "status": "completed", "output": "2: b"}, step],
+        )
+        await expect(turn.locator(".a.md li")).to_have_text("第二段")
+        await expect(turn.locator(".tool-title small")).to_have_text("完成")
+        await expect(turn.locator(".tools .step")).to_have_count(1)
+        assert await page.locator("#thread").evaluate("el => el.scrollTop") == 0
+        # Only the running turn was repainted.
+        same = 'id => window.kept === document.querySelector(`.turn[data-turn="${id}"]`)'
+        assert await page.evaluate(same, done)
+        assert await page.evaluate("getSelection().toString()") == selected
+        await expect(turn.locator(".tools details[open]")).to_have_count(1)
+        assert any(p.get("turn_id") == live for p in asked)
+        # At the bottom, the view follows the reply.
+        await page.locator("#thread").evaluate("el => (el.scrollTop = el.scrollHeight)")
+        store.progress(live, answer="## 进展\n第一段\n\n- 第二段\n- 第三段", trace=[])
+        await expect(turn.locator(".a.md li")).to_have_count(2)
+        follows = "el => el.scrollHeight - el.scrollTop - el.clientHeight < 120"
+        assert await page.locator("#thread").evaluate(follows)
+
+        store.finish(live, "completed", answer="## 完成\n全部检查通过。")
+        await expect(turn.locator(".a.md h2")).to_have_text("完成")
+        await expect(page.locator(".caret")).to_have_count(0)
+        await expect(clocks.first).to_have_text("刚刚")
+        await expect(rows.first.locator(".dot")).not_to_have_class(re.compile("running"))
+        await expect(page.locator("#send")).to_have_attribute("data-action", "send")
+
+        # A sent message and the running state show before any list refresh answers.
+        release = asyncio.Event()
+
+        async def held(route):
+            await release.wait()
+            await route.continue_()
+
+        await page.route("**/api/agent/list", held)
+        await page.fill("#draft", "再看一眼")
+        await page.locator("#send").click()
+        await expect(page.locator(".turn.live .q.user")).to_have_text("再看一眼")
+        await expect(page.locator("#send")).to_have_attribute("data-action", "stop")
+        await expect(rows.first.locator(".dot")).to_have_class(re.compile("running"))
+        await expect(clocks.first).to_have_text(re.compile(r"^0:0\d$"))
+        release.set()
+        await page.locator('#send[data-action="stop"]').click()
+        await expect(page.locator(".turn.live")).to_have_count(0, timeout=30000)
+    finally:
+        store.close()

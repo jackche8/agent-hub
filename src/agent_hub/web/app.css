@@ -389,7 +389,7 @@ kbd {
   gap: 7px;
   height: 30px;
   min-height: 0;
-  padding: 0 8px 0 21px;
+  padding: 0 8px 0 7px;
   font-weight: 400;
   font-size: 12.5px;
   text-align: left;
@@ -408,7 +408,7 @@ kbd {
 .agent.active::before {
   content: '';
   position: absolute;
-  left: 10px;
+  left: 1px;
   top: 7px;
   bottom: 7px;
   width: 2px;
@@ -422,6 +422,30 @@ kbd {
 .agent .conflict svg {
   width: 13px;
   height: 13px;
+}
+/* Row clock: time since the last finished turn, or this turn's stopwatch while running. */
+.agent .since {
+  flex-shrink: 0;
+  min-width: 30px;
+  text-align: right;
+  font: 400 11px/1 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: #8a9794;
+}
+.agent .since.run {
+  color: var(--teal);
+  font: 600 11px/1 ui-monospace, monospace;
+}
+.agent .since.none {
+  color: #b9c5c2;
+}
+.vh {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .src {
   font: 600 10px/1 system-ui, sans-serif;
@@ -506,7 +530,7 @@ kbd {
   color: #335f98;
   font-size: 8.5px;
 }
-/* Status dot. Running agents breathe; reduced motion keeps a static highlight. */
+/* Status dot. Running agents breathe; with reduced motion only the opacity changes, slowly. */
 .dot {
   width: 7px;
   height: 7px;
@@ -529,6 +553,11 @@ kbd {
   50% {
     opacity: 0.45;
     box-shadow: 0 0 0 4px #16836000;
+  }
+}
+@keyframes calm {
+  50% {
+    opacity: 0.4;
   }
 }
 
@@ -1047,13 +1076,200 @@ main.busy :is(.tools-r, #banner, #thread, #bottom) {
   white-space: pre-wrap;
   line-height: 1.7;
 }
+.a.pending {
+  color: var(--muted);
+}
+/* Markdown replies, compact to match the surrounding text. */
+.a.md {
+  white-space: normal;
+  line-height: 1.65;
+}
+.a.md > :first-child {
+  margin-top: 0;
+}
+.a.md > :last-child {
+  margin-bottom: 0;
+}
+.a.md :where(p, ul, ol, blockquote, .md-table, .md-code, details, hr) {
+  margin: 0 0 8px;
+}
+.a.md :is(h1, h2, h3, h4, h5, h6) {
+  margin: 12px 0 4px;
+  line-height: 1.4;
+  font-size: 14px;
+  letter-spacing: 0;
+}
+.a.md h1 {
+  font-size: 16px;
+}
+.a.md h2 {
+  font-size: 15px;
+}
+.a.md :is(ul, ol) {
+  padding-left: 1.5em;
+}
+.a.md li > :is(ul, ol) {
+  margin: 2px 0 0;
+}
+.a.md :not(pre) > code {
+  font: 12.5px ui-monospace, monospace;
+  background: #eef3f1;
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.a.md a {
+  color: var(--teal);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+/* A link whose unsafe address was removed reads as plain text. */
+.a.md a:not([href]) {
+  color: inherit;
+  text-decoration: none;
+}
+.a.md a:focus-visible,
+.a.md .md-table:focus-visible {
+  outline: 2px solid #379883;
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.a.md blockquote {
+  margin-left: 0;
+  padding: 1px 0 1px 12px;
+  border-left: 3px solid #cfdcd8;
+  color: #4d5f5a;
+}
+.a.md hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+.a.md img {
+  display: block;
+  max-width: 100%;
+  max-height: 300px;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.a.md .md-table {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.a.md table {
+  border-collapse: collapse;
+  overflow-wrap: break-word;
+  font-size: 13px;
+}
+.a.md :is(th, td) {
+  min-width: 6em;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+.a.md th {
+  background: var(--paper);
+  font-weight: 600;
+}
+.a.md .md-code {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--paper);
+}
+.a.md pre {
+  margin: 0;
+  padding: 9px 38px 9px 12px;
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  scrollbar-width: thin;
+  font: 12.5px/1.6 ui-monospace, monospace;
+}
+.a.md pre code {
+  font: inherit;
+}
+.a.md .code-copy {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border-color: var(--line);
+  background: white;
+  color: var(--muted);
+  opacity: 0;
+}
+.a.md .code-copy svg {
+  width: 13px;
+  height: 13px;
+}
+.a.md .md-code:hover .code-copy,
+.a.md .code-copy:focus-visible {
+  opacity: 1;
+}
+.a.md details {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 5px 10px;
+}
+.a.md details[open] > summary {
+  margin-bottom: 4px;
+}
+.a.md kbd {
+  font-size: 11.5px;
+  padding: 0 5px;
+  background: white;
+  border-bottom-width: 2px;
+}
+.img-gap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px dashed #c9d6d2;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  vertical-align: middle;
+}
+.img-gap b {
+  flex-shrink: 0;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.img-gap span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, monospace;
+}
+/* The end of a reply that is still being written. */
+.caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.17em;
+  background: var(--teal);
+  animation: blink 1s steps(1) infinite;
+}
+@keyframes blink {
+  50% {
+    opacity: 0;
+  }
+}
 .tools {
   margin: 2px 0 8px;
   border: 1px solid var(--line);
   border-radius: 7px;
   overflow: hidden;
 }
-.tools summary {
+.tools > details > summary {
   list-style: none;
 }
 summary::-webkit-details-marker {
@@ -1078,10 +1294,54 @@ summary::-webkit-details-marker {
   flex-shrink: 0;
   font-family: inherit;
 }
+.tool-title small.run {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--teal);
+}
+.tool-title small.run .dot {
+  width: 6px;
+  height: 6px;
+}
+/* Text the agent wrote on the way. Plain type and a chevron, unlike tool calls. */
+.step-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  color: #4d5f5a;
+}
+.step-title > svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform 0.12s;
+}
+.step[open] .step-title > svg {
+  transform: rotate(90deg);
+}
+.step-title span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.step-title small {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.step .a.md {
+  padding: 2px 12px 10px 29px;
+  font-size: 13px;
+}
 .tools details + details {
   border-top: 1px solid var(--line);
 }
-.tools details[open] summary {
+.tools details[open] > summary {
   background: var(--paper);
 }
 .tools pre {
@@ -1537,7 +1797,8 @@ footer button {
   #thread {
     padding: 8px 12px 18px;
   }
-  .meta button {
+  .meta button,
+  .a.md .code-copy {
     opacity: 1;
   }
   .bottom {
@@ -1563,7 +1824,8 @@ footer button {
 }
 @media (pointer: coarse) {
   .project-node .create-child,
-  .meta button {
+  .meta button,
+  .a.md .code-copy {
     opacity: 1;
   }
 }
@@ -1582,6 +1844,7 @@ footer button {
   .dot.running,
   .dot.rewinding {
     box-shadow: 0 0 0 3px #bfded2;
+    animation: calm 3.2s ease-in-out infinite !important;
   }
   main.busy::after {
     background-size: 100% 100%;

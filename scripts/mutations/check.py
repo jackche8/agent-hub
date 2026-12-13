@@ -17,8 +17,8 @@ CASES = {
     ),
     "test_global_role_service": (
         "biz/service.py",
-        "claude_presets.discover(), operator=True",
-        "claude_presets.discover(), operator=False",
+        "import_all(entries, operator=True)",
+        "import_all(entries, operator=False)",
     ),
     "test_global_role_store": (
         "logic/tool_policy.py",
@@ -39,9 +39,9 @@ CASES = {
     "test_usage_refresh": ("web/app.js", "30 * 60 * 1000", "35 * 60 * 1000"),
     "test_rollback_in_console": ("web/app.js", "setDraft(result.draft)", "setDraft('')"),
     "test_drawers_and_mobile": (
-        "web/permissions.js",
-        "intersect(list, global.mcp_tools[name], role.mcp_tools[name])",
-        "intersect(list, role.mcp_tools[name])",
+        "biz/service.py",
+        "acl = narrow(settings.permissions, preview.role)",
+        "acl = preview.role",
     ),
     "test_codex_visible_tools": (
         "logic/tool_policy.py",
@@ -63,10 +63,52 @@ CASES = {
         '"draft": row["prompt"]',
         '"draft": ""',
     ),
-    "test_model_scenario": (
+    "test_global_confirmation": (
+        "biz/access.py",
+        "if changes := widened(previous, settings):",
+        "if changes := []:",
+    ),
+    "test_project_confirmation": (
+        "biz/access.py",
+        'await self.require(f"允许 Agent Hub 添加项目？\\n{str(paths.project)!r}")',
+        "pass",
+    ),
+    "test_preset_confirmation": ("biz/access.py", "if not changes:", "if True:"),
+    "test_import_confirmation": (
         "logic/tool_policy.py",
-        '"mcp_only": self.mcp_only',
-        '"mcp_only": False',
+        "and was_denied and not denied",
+        "and False",
+    ),
+    "test_stale_confirmation": (
+        "biz/access.py",
+        "if self.store.settings() != settings or snapshot() != previous:",
+        "if snapshot() != previous:",
+    ),
+    "test_desktop_errors": ("logic/desktop.py", "return code == 0", "return True"),
+    "test_agy_workspace_filter": (
+        "logic/mcp_catalog.py",
+        "if excluded := workspace.difference(servers):",
+        "if excluded := set():",
+    ),
+    "test_agy_append_guard": (
+        "logic/backends/agy.py",
+        "exclude = plan.mcp_only or",
+        "exclude =",
+    ),
+    "test_no_delegation": (
+        "logic/tool_policy.py",
+        "if name not in DELEGATION",
+        "if True",
+    ),
+    "test_codex_sandbox": (
+        "logic/tool_policy.py",
+        '"sandbox": "workspace-write" if "apply_patch" in self.native else "read-only"',
+        '"sandbox": "workspace-write"',
+    ),
+    "test_codex_approval": (
+        "logic/tool_policy.py",
+        '"approvalPolicy": "never"',
+        '"approvalPolicy": "on-request"',
     ),
     "test_history_checkpoint": ("logic/sessions.py", "rowid>=?", "rowid>?"),
     "test_preset_sync": ("logic/claude_presets.py", 'metadata.get("effort")', "None"),
@@ -116,7 +158,7 @@ def run(test):
                 "-k",
                 test,
                 "-m",
-                "live" if test == "test_model_scenario" else "not live",
+                "not live",
             ],
             cwd=ROOT,
             env={**os.environ, "PYTHONPATH": str(tmp), "AGENT_HUB_MUTATION": str(tmp)},

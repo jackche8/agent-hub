@@ -8,6 +8,7 @@ from pydantic import ConfigDict, Field, StringConstraints, TypeAdapter, Validati
 
 from ..logic import claude_presets
 from ..logic.common import Engine, HubError, Object
+from ..logic.desktop import confirm_desktop
 from ..logic.mcp_catalog import discover, read_catalog
 from ..logic.sessions import Sessions
 from ..logic.tool_policy import (
@@ -19,11 +20,14 @@ from ..logic.tool_policy import (
     Permissions,
     Profile,
     Settings,
+    Strict,
+    mount_tools,
     narrow,
     permitted_servers,
     validate_prompt,
 )
 from . import jobs
+from .access import Access
 from .runtime import driver, plan_for, require_files
 
 AgentOp = Literal[
@@ -64,6 +68,13 @@ Prompt = Annotated[str, StringConstraints(min_length=1, max_length=500000, patte
 Timeout = Annotated[float, Field(gt=0, le=3600, allow_inf_nan=False)]
 
 
+class ToolPreview(Strict):
+    server: Label
+    operator_mode: bool = False
+    role: Permissions = Field(default_factory=Permissions)
+    deny_write: bool = False
+
+
 def as_profile(row):
     return Profile.model_validate({k: row[k] for k in Profile.model_fields})
 
@@ -77,8 +88,9 @@ def validation(exc):
 
 
 class Service:
-    def __init__(self, store: Sessions):
+    def __init__(self, store: Sessions, confirm=confirm_desktop):
         self.store = store
+        self.access = Access(store, confirm)
 
     def schema(self, domain, op):
         if domain not in OPS or op not in OPS[domain]:
@@ -268,6 +280,24 @@ class Service:
             raise HubError("MCP_NOT_FOUND", "请指定项目内的 MCP 名称")
         return await discover(server, catalog[server])
 
+    async def operator_preview(self, body):
+        """Display hints only. Creation and dispatch always resolve their own policy."""
+        try:
+            preview = ToolPreview.model_validate(body)
+        except ValidationError as exc:
+            raise validation(exc) from exc
+        name = preview.server
+        tools = await self.operator_tools(name)
+        settings = Settings() if preview.operator_mode else self.store.settings()
+        acl = narrow(settings.permissions, preview.role)
+        selected = permitted_servers(settings)
+        if (selected is not None and name not in selected) or (
+            acl.mcp_servers is not None and name not in acl.mcp_servers
+        ):
+            return {"tools": tools, "allowed": []}
+        spec = mount_tools(name, {"enabled_tools": tools}, acl, preview.deny_write)
+        return {"tools": tools, "allowed": spec["enabled_tools"] if spec else []}
+
     def mcp_status(self, backend: Engine, agent_id: Label):
         return self.agent_get(backend, agent_id)["effective"]
 
@@ -305,20 +335,22 @@ class Service:
         validate_prompt(backend, profile.system_prompt)
         return self.store.save(profile)
 
-    def hub_preset_update(self, backend: Engine, preset_id: Label, profile: Profile):
+    async def hub_preset_update(self, backend: Engine, preset_id: Label, profile: Profile):
         validate_prompt(backend, profile.system_prompt)
-        return self.store.save(profile, preset_id)
+        return await self.access.presets(lambda: self.store.save(profile, preset_id), preset_id)
 
     def hub_preset_delete(self, backend: Engine, preset_id: Label):
         return self.store.delete(preset_id)
 
-    def hub_preset_import(self, backend: Engine):
-        return self.store.import_all(claude_presets.discover())
+    async def hub_preset_import(self, backend: Engine):
+        entries = claude_presets.discover()
+        return await self.access.presets(lambda: self.store.import_all(entries))
 
-    def operator_preset(self, op: str, body: Object):
+    async def operator_preset(self, op: str, body: Object):
         """Global changes are explicit console actions, outside the project MCP surface."""
         if op == "preset_import":
-            return self.store.import_all(claude_presets.discover(), operator=True)
+            entries = claude_presets.discover()
+            return await self.access.presets(lambda: self.store.import_all(entries, operator=True))
         try:
             pid = TypeAdapter(Label).validate_python(body.get("preset_id"), strict=True)
             if op == "preset_delete":
@@ -326,16 +358,18 @@ class Service:
             if op == "preset_update":
                 profile = Profile.model_validate(body.get("profile"))
                 validate_prompt("agy", profile.system_prompt)
-                return self.store.save(profile, pid, shared=True)
+                return await self.access.presets(
+                    lambda: self.store.save(profile, pid, shared=True), pid
+                )
         except ValidationError as exc:
             raise validation(exc) from exc
         raise HubError("INVALID_OPERATION", "不支持的全局预设操作")
 
-    def operator(self, settings: Object | None = None):
+    async def operator(self, settings: Object | None = None):
         # Deliberately outside OPS. The operator owns the global ceiling, never the MCP caller.
         if settings is not None:
             try:
-                self.store.configure(Settings.model_validate(settings))
+                await self.access.configure(Settings.model_validate(settings))
             except ValidationError as exc:
                 raise validation(exc) from exc
         catalog, _ = read_catalog(self.store.paths.project)

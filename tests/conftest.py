@@ -114,6 +114,15 @@ for name in ("A","B"):
     return paths
 
 
+# Only subprocesses started by these fixtures get a positive desktop response.
+TEST_ENTRY = """
+from agent_hub.__main__ import main
+async def approve(message):
+    return True
+main(confirm=approve)
+"""
+
+
 def bridge(paths):
     import sys
 
@@ -140,8 +149,8 @@ def bridge(paths):
         {
             "command": sys.executable,
             "args": [
-                "-m",
-                "agent_hub",
+                "-c",
+                TEST_ENTRY,
                 "mcp",
                 "--project",
                 str(paths.project),
@@ -176,8 +185,8 @@ def console(paths):
     proc = subprocess.Popen(
         [
             sys.executable,
-            "-m",
-            "agent_hub",
+            "-c",
+            TEST_ENTRY,
             "serve",
             "--project",
             str(paths.project),

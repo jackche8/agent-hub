@@ -20,6 +20,8 @@ MYAI、ppwiki 和 Claude Code 角色文件需要自行配置。首次体验可�
 
 ### 添加项目和子代理
 
+首次用 `serve` 或 `mcp` 登记目录、在控制台添加新项目、关闭「只用 MCP 工具」或扩大全局、项目预设、全局预设的有效权限（包括重新导入时解除禁写），须在运行 Hub 的桌面通过 zenity 确认。取消、60 秒超时、缺少 zenity 或无图形桌面时拒绝。确认期间权限已改变时请刷新后重试。已登记目录无需再次确认；只收窄权限或只开启「只用 MCP 工具」无需确认。
+
 把本机文件夹拖到左侧「项目」栏即可添加并打开。浏览器提供绝对路径或本机 file URI 时直接添加。浏览器隐藏路径时，Hub 会在已知项目的同级目录中比对目录名、大小和修改时间。只有唯一匹配才自动打开。无法确定时请核对候选路径，或点击「选择本机文件夹」使用 Linux 桌面目录选择器（zenity）。也可点击「添加项目」直接填写绝对路径。Hub 不上传文件夹内容，不修改原目录。同一目录只登记一次。
 
 左侧只列出通过 Hub 启动或主动添加的项目。点任一项目名右侧的「＋」，选择 AGY 或 Codex，再选择角色预设、模型和工具权限。没有预设时，可以在创建页直接导入 Claude Code 角色。创建后的子代理按后端分组。每个项目独立加载自己的服务和对话。添加到 Hub 不会自动在 MYAI 登记。
@@ -63,10 +65,17 @@ MYAI、ppwiki 和 Claude Code 角色文件需要自行配置。首次体验可�
 2. 在「全局设置」、预设编辑页或新建子代理时，点「项目 MCP 工具 → MYAI 编辑工具 → 选择工具」。列表来自当前项目的实际服务。可以单独勾选精确编辑（`file_edit`）、写入文件（`fs_write`）、移入回收站（`fs_delete`）等工具。全局只记录服务名和工具名。更改从下一回合生效，可以手动停止当前回合。
 3. 若文件和命令都要走 MYAI，开启「只用 MCP 工具」。默认只选项目的 myai_tools 与 ppwiki，也可明确选择其他服务。没有可用的 myai_tools 文件工具时会拒绝创建和运行。仅开启你需要的服务，第三方工具遵循各自的权限规则。
 4. 「预设」可添加、编辑、删除和导入 Claude Code 角色。「使用预设」可选后端、模型、提示及工具。权限取全局、预设和创建时选项的交集。省略列表表示继承，空数组表示全关。已创建的 Agent 保留当时的角色副本，仍受当前全局上限约束。「Agent 详情」可继续缩小权限。
-5. 追加模式保留后端原生提示。AGY 使用 GEMINI.md，需白名单时改用保留默认组件的自定义角色。Codex 使用 developerInstructions。替换模式用 AGY 自定义角色或 Codex baseInstructions，提示留空时沿用后端默认。上限为 AGY 24,000 UTF-8 字节、Codex 64,000 字符。创建时依所选后端检查。
+5. AGY 普通追加使用 GEMINI.md，需白名单时使用自定义角色。「只用 MCP 工具」下，AGY 的追加与替换均设置 `excludeDefaultComponents: true`，不继承默认组件。追加把用户提示拼在 Hub 基础提示 `Assist the user in this project.` 后；替换直接使用用户提示，留空时使用基础提示。Codex 追加使用 developerInstructions，替换使用 baseInstructions。上限为 AGY 24,000 UTF-8 字节、Codex 64,000 字符。创建时依所选后端检查。
 6. 导入读取 `$CLAUDE_CONFIG_DIR/agents/*.md`，默认为 `~/.claude/agents`。未指定模型的后端沿用其默认值。effort 仅交给 Codex。Edit、Write 或 NotebookEdit 禁令会排除 MYAI 的 fs_write、file_edit、fs_mkdir 和 fs_delete。AGY 原生只有通用 MCP 调用，Hub 使用私有 stdio 转接器同时过滤枚举与调用。全局审查员额外限制为项目的 myai_tools 读取、搜索与终端工具，以及 ppwiki。要达到只读仍须限制终端和其他有写入能力的服务。
 
 限制模式下，AGY 内置白名单最多包含 ask_question、search_web、update_steps 和 read_url_content。缩小 AGY 工具范围时会一并移除原生派遣工具。Codex 关闭 shell 和 view_image、要求只读沙盒及 never 审批，保留 live 网页搜索。apply_patch 名称仍可能存在，写入由沙盒拒绝。原生 spawn_agent 可能存在，子代理继承限制。这些内置选项无法把整个操作系统变成只读。MCP 端点本身仍须落实授权。
+
+AGY 1.5.30 可能绕过私有配置中的 disabled 同名占位，直接启动项目 `.agents/mcp_config.json` 中的服务。因此该文件中存在未纳入本次计划的服务（包括管理器自身）时，AGY 拒绝创建和启动，返回 `AGY_MCP_CONFLICT` 并指出名称。可将相关声明移到 `.mcp.json`，不必放宽权限。允许的同名服务仍由 Hub 按需转接，过滤工具枚举和调用。
+
+### 已知残留
+
+- 本机 HTTP 只检查主机和 Origin，不验证调用者身份。能访问本机接口的进程（含 Agent 的终端）仍可在其他**已登记**项目建 Agent、发送消息，无需桌面确认，类似 Claude 的 SendMessage。仅登记可信项目，不要将此服务当作多用户隔离边界。
+- AGY 1.5.30 在「只用 MCP 工具」下仍可能声明 `manage_task`（包括向既有任务发送输入）。Hub 用私有 PreToolUse 钩子拒绝它，不能移除其声明；AGY 的用户级钩子在执行异常时可能放行。另有 `list_resources` 和 `read_resource`，用于枚举、读取服务提供的资源，不提供通用写入或命令执行。资源访问仍依赖服务自身的权限。模型未声明某工具不等同于已取得该工具的拒绝回执。
 
 ## MCP 操作与统一默认值
 
@@ -121,7 +130,7 @@ AGY 每次续聊先从前一个原生会话分叉，回退时验证旧会话可�
 .venv/bin/python scripts/gate.py --mutations --live
 ```
 
-单一入口限制 300 秒。需要本机两个 CLI、Chrome 或 Playwright Chromium，以及可读取的 MYAI 源代码与其虚拟环境。测试默认使用 `/data/projects/MYAI`，可用 MYAI_APP_ROOT 指定。测试在系统临时目录创建独立登记库、项目、回收站和 CLI 设置。--live 会使用已登录的模型与 Claude 的 coder 预设，每个后端一个主场景。--mutations 在临时副本故意改坏规则，检查相对应的测试确实失败。
+单一入口限制 300 秒。需要本机两个 CLI、Chrome 或 Playwright Chromium，以及可读取的 MYAI 源代码与其虚拟环境。测试默认使用 `/data/projects/MYAI`，可用 MYAI_APP_ROOT 指定。测试在系统临时目录创建独立登记库、项目、回收站和 CLI 设置。--live 会使用已登录的模型与 Claude 的 coder 预设，每个后端一个主场景。--mutations 不运行 live 测试，在临时副本故意改坏规则，检查相对应的测试确实失败。
 
 ```text
 web/  控制台  ── HTTP ──┐

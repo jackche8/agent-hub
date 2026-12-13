@@ -30,6 +30,7 @@ BUILTINS = {
 }
 SAFE = {"agy": AGY_SAFE, "codex": ["web_search"]}
 WRITE_TOOLS = {"fs_delete", "file_edit", "fs_mkdir", "fs_write"}
+FILE_TOOLS = {"fs_read", "fs_list", "fs_info", "grep", "glob", *WRITE_TOOLS}
 
 
 class Strict(BaseModel):
@@ -182,6 +183,87 @@ def permitted_servers(settings: Settings):
     return selected
 
 
+def native_tools(backend: Engine, settings: Settings, acl: Permissions, deny_write: bool):
+    native = intersection(
+        acl.builtins.get(backend), SAFE[backend] if settings.mcp_only else BUILTINS[backend]
+    )
+    if backend == "agy" and (
+        set(native) != set(BUILTINS[backend])
+        or acl.mcp_tools
+        or acl.mcp_servers is not None
+        or deny_write
+    ):
+        native = [name for name in native if name not in DELEGATION]
+    return native
+
+
+def widened(
+    before: Settings, after: Settings, old: Object | None = None, new: Object | None = None
+):
+    """Compare both backends and open-ended MCP allow-lists, not one project's catalog."""
+
+    def effective(settings, preset):
+        acl = settings.permissions
+        deny = False
+        if preset:
+            acl = narrow(acl, Permissions.model_validate(preset["permissions"]))
+            deny = preset["deny_write"]
+        return acl, deny, intersection(permitted_servers(settings), acl.mcp_servers)
+
+    previous, was_denied, prior = effective(before, old)
+    current, denied, selected = effective(after, new)
+    changes = []
+    if before.mcp_only and not after.mcp_only:
+        changes.append("关闭只用 MCP")
+    for backend in BUILTINS:
+        added = set(native_tools(backend, after, current, denied)).difference(
+            native_tools(backend, before, previous, was_denied)
+        )
+        if added:
+            changes.append(f"{backend}: {', '.join(sorted(added))}")
+    if prior is not None and selected is None:
+        changes.append("MCP 服务改为全部")
+    # None includes future names. Check every exception to inheritance as well.
+    for name in sorted(
+        set(selected or []) | previous.mcp_tools.keys() | current.mcp_tools.keys() | {"myai_tools"}
+    ):
+        if selected is not None and name not in selected:
+            continue
+        left = previous.mcp_tools.get(name)
+        if prior is not None and name not in prior:
+            left = []
+        right = current.mcp_tools.get(name)
+        if right is None:
+            if left is not None or (name == "myai_tools" and was_denied and not denied):
+                changes.append(f"{name}: 放宽工具限制")
+            continue
+        prior_spec = {"enabled_tools": left} if left is not None else {}
+        if name == "myai_tools" and was_denied:
+            prior_spec["disabled_tools"] = WRITE_TOOLS
+        added = {t for t in right if not allowed(prior_spec, t)}
+        if name == "myai_tools" and denied:
+            added -= WRITE_TOOLS
+        if added:
+            changes.append(f"{name}: {', '.join(sorted(added))}")
+    return changes
+
+
+def mount_tools(name: str, spec: Object, acl: Permissions, deny_write: bool):
+    disabled = set(spec.get("disabled_tools", []))
+    if deny_write and name == "myai_tools":
+        disabled.update(WRITE_TOOLS)
+    mounted = {**spec}
+    if disabled:
+        mounted["disabled_tools"] = sorted(disabled)
+    tools = intersection(acl.mcp_tools.get(name), spec.get("enabled_tools"))
+    if tools is not None:
+        enabled = [t for t in tools if allowed(mounted, t)]
+        if not enabled:
+            return None
+        mounted["enabled_tools"] = enabled
+    return mounted
+
+
 def compile_plan(
     backend: Engine,
     settings: Settings,
@@ -193,40 +275,17 @@ def compile_plan(
     validate_prompt(backend, profile.system_prompt)
     acl = narrow(settings.permissions, profile.permissions)
     mode = profile.mode or settings.mode
-    native = intersection(
-        acl.builtins.get(backend), SAFE[backend] if settings.mcp_only else BUILTINS[backend]
-    )
-    if backend == "agy" and (
-        set(native) != set(BUILTINS[backend])
-        or acl.mcp_tools
-        or acl.mcp_servers is not None
-        or deny_write
-    ):
-        native = [name for name in native if name not in DELEGATION]
+    native = native_tools(backend, settings, acl, deny_write)
     selected = intersection(permitted_servers(settings), acl.mcp_servers)
     servers = {}
     for name, spec in catalog.items():
         if selected is not None and name not in selected:
             continue
-        disabled = set(spec.get("disabled_tools", []))
-        if deny_write and name == "myai_tools":
-            disabled.update(WRITE_TOOLS)
-        mounted = {**spec}
-        if disabled:
-            mounted["disabled_tools"] = sorted(disabled)
-        tools = intersection(acl.mcp_tools.get(name), spec.get("enabled_tools"))
-        if tools is not None:
-            enabled = [t for t in tools if allowed(mounted, t)]
-            if not enabled:
-                continue
-            mounted["enabled_tools"] = enabled
-        servers[name] = mounted
+        if (mounted := mount_tools(name, spec, acl, deny_write)) is not None:
+            servers[name] = mounted
     if settings.mcp_only:
         spec = servers.get("myai_tools")
-        if not spec or not any(
-            allowed(spec, t)
-            for t in ("fs_read", "fs_list", "fs_info", "grep", "glob", *WRITE_TOOLS)
-        ):
+        if not spec or not any(allowed(spec, t) for t in FILE_TOOLS):
             raise HubError(
                 "MYAI_REQUIRED",
                 "只用 MCP 需要 myai_tools 和文件工具。请在项目 .mcp.json 或 .agents/mcp_config.json 设置，并在全局与预设中允许。",

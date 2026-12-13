@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import os
 import sys
 from contextlib import closing
@@ -7,10 +8,11 @@ from pathlib import Path
 from .biz.service import Service
 from .biz.transport import http_app, mcp_server
 from .logic.common import HubError, Paths
+from .logic.desktop import confirm_desktop
 from .logic.sessions import Sessions
 
 
-def main():
+def main(*, confirm=confirm_desktop):
     parser = argparse.ArgumentParser(prog="agent-hub")
     parser.add_argument("mode", choices=("mcp", "serve", "sync-roles"))
     parser.add_argument("--check", action="store_true", help="预览全局角色差异")
@@ -48,7 +50,11 @@ def main():
             if changed:
                 print(("待同步 " if args.check else "已同步 ") + "、".join(changed))
             return
-        service = Service(store)
+        service = Service(store, confirm)
+        try:
+            asyncio.run(service.access.register(store.paths))
+        except HubError as exc:
+            parser.error(str(exc))
         if args.mode == "mcp":
             mcp_server(service).run(transport="stdio")
         else:

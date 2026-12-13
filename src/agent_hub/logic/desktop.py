@@ -1,0 +1,38 @@
+"""Fail closed when the local operator cannot explicitly approve a change."""
+
+import asyncio
+import os
+
+from .common import HubError
+
+
+async def confirm_desktop(message: str) -> bool:
+    if not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+        raise HubError("CONFIRM_UNAVAILABLE", "没有图形桌面，无法确认，已拒绝变更")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "zenity",
+            "--question",
+            "--title=Agent Hub · 权限确认",
+            "--default-cancel",
+            "--no-markup",
+            "--ok-label=确认",
+            "--cancel-label=取消",
+            "--text=" + message,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            code = await asyncio.wait_for(proc.wait(), 60)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    except TimeoutError as exc:
+        raise HubError("CONFIRM_TIMEOUT", "桌面确认超时，已拒绝变更") from exc
+    except OSError as exc:
+        raise HubError("CONFIRM_UNAVAILABLE", "无法启动 zenity，已拒绝变更") from exc
+    if code not in (0, 1):
+        raise HubError("CONFIRM_UNAVAILABLE", "zenity 无法完成桌面确认，已拒绝变更")
+    return code == 0

@@ -33,7 +33,7 @@ def recursive(name: str, command: str, args: list[str]) -> bool:
 def read_catalog(project: Path) -> tuple[Object, set[str]]:
     """AGY workspace entries take precedence, including disabled declarations."""
     catalog: Object = {}
-    shadow = set()
+    workspace = set()
     for file in FILES:
         path = project / file
         if not path.exists():
@@ -52,7 +52,9 @@ def read_catalog(project: Path) -> tuple[Object, set[str]]:
                 raise HubError(
                     "CATALOG", f"{file} 的服务名称或内容无效，预期字母、数字、_ 或 - 和对象"
                 )
-            shadow.add(name)
+            # Include managers and aliases: AGY may start them even when Hub excludes them.
+            if file == ".agents/mcp_config.json" and raw.get("disabled") is not True:
+                workspace.add(name)
             catalog.pop(name, None)
             if raw.get("disabled") or raw.get("enabled") is False:
                 continue
@@ -100,7 +102,17 @@ def read_catalog(project: Path) -> tuple[Object, set[str]]:
                         raise HubError("CATALOG", f"{name}.{key} 需要工具名称数组")
                     spec[key] = raw[key]
             catalog[name] = spec
-    return catalog, shadow
+    return catalog, workspace
+
+
+def check_workspace(workspace: set[str], servers: Object):
+    # AGY 1.5.30 can start workspace commands despite a disabled private namesake.
+    if excluded := workspace.difference(servers):
+        raise HubError(
+            "AGY_MCP_CONFLICT",
+            f"AGY 可能直接启动 .agents/mcp_config.json 中被排除的服务：{', '.join(sorted(excluded))}。"
+            "请移出该文件或改用仅在 .mcp.json 中声明。",
+        )
 
 
 def allowed(spec: Object, tool: str) -> bool:

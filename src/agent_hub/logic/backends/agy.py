@@ -8,7 +8,7 @@ import sys
 from contextlib import suppress
 
 from ..common import HubError, Object
-from ..mcp_catalog import read_catalog
+from ..mcp_catalog import check_workspace, read_catalog
 from ..tool_policy import Plan
 from .base import Backend, Result, describe
 from .rpc import Rpc
@@ -84,7 +84,10 @@ def project_events(updates: list[Object], stop: str) -> Result:
 
 
 def render_agent(name: str, plan: Plan):
-    replace = plan.mode == "replace"
+    exclude = plan.mcp_only or plan.mode == "replace"
+    prompt = plan.prompt
+    if plan.mcp_only and plan.mode == "append":
+        prompt = "Assist the user in this project." + ("\n\n" + prompt if prompt else "")
     return "\n".join(
         [
             "---",
@@ -93,12 +96,13 @@ def render_agent(name: str, plan: Plan):
             "hidden: true",
             "mainAgent: true",
             "subagent: false",
-            f"excludeDefaultComponents: {str(replace).lower()}",
+            f"excludeDefaultComponents: {str(exclude).lower()}",
             "inheritCustomizations: false",
+            *(["hooks: [./hub-guard.json]"] if plan.mcp_only else []),
             f"inheritMcp: {str(bool(plan.servers)).lower()}",
             f"tools: [{', '.join(plan.native)}]",
             "---",
-            plan.prompt or "Assist the user in this project.",
+            prompt or "Assist the user in this project.",
             "",
         ]
     )
@@ -157,10 +161,9 @@ class Agy(Backend):
     def prepare(self, plan: Plan):
         profile = self.home / ".gemini"
         config = profile / "config"
-        _, shadow = read_catalog(self.paths.project)
-        payload = {
-            n: {"command": "/bin/false", "disabled": True} for n in shadow - set(plan.servers)
-        }
+        _, workspace = read_catalog(self.paths.project)
+        check_workspace(workspace, plan.servers)
+        payload = {}
         for name, spec in plan.servers.items():
             # AGY's generic MCP caller has no native per-tool permission check.
             if "enabled_tools" in spec or "disabled_tools" in spec:
@@ -178,6 +181,14 @@ class Agy(Backend):
         self.atomic(config / ".migrated", "")
         rules = profile / "GEMINI.md"
         custom = config / "agents" / f"{self.agent_id}.md"
+        if plan.mcp_only:
+            # AGY injects manage_task even when omitted from the explicit tools list.
+            deny = {"command": """printf '%s' '{"decision":"deny","reason":"HUB_MCP_ONLY"}'"""}
+            guard = {"matcher": "^manage_task$", "hooks": [deny]}
+            self.atomic(
+                custom.with_name("hub-guard.json"),
+                json.dumps({"hub-mcp-only": {"PreToolUse": [guard]}}),
+            )
         if plan.custom:
             rules.unlink(missing_ok=True)
             self.atomic(custom, render_agent(self.agent_id, plan))

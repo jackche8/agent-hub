@@ -207,9 +207,9 @@ def test_catalog_scope(paths):
     second = paths.project / ".agents/mcp_config.json"
     second.parent.mkdir()
     second.write_text(json.dumps({"mcpServers": {"tools": {"command": "prefer"}}}))
-    catalog, shadow = read_catalog(paths.project)
+    catalog, workspace = read_catalog(paths.project)
     assert list(catalog) == ["tools"] and catalog["tools"]["command"] == "prefer"
-    assert "alias" in shadow
+    assert workspace == {"tools"}
     f.write_text(
         json.dumps({"mcpServers": {"ppwiki": {"command": "x", "args": ["--project", "../B"]}}})
     )
@@ -340,3 +340,35 @@ def test_codex_visible_tools(paths):
         assert ("### `exec_command`" in tools) == (not only)
         assert "### `apply_patch`" in tools
         assert ("### `view_image`" in tools) == (not only)
+
+
+def test_no_delegation():
+    delegates = {"invoke_subagent", "define_subagent", "manage_subagents"}
+    for permissions, deny in (
+        (Permissions(mcp_servers=[]), False),
+        (Permissions(mcp_tools={"local": ["read"]}), False),
+        (Permissions(builtins={"agy": ["invoke_subagent", "ask_question"]}), False),
+        (Permissions(), True),
+    ):
+        plan = compile_plan(
+            "agy", Settings(permissions=permissions), Profile(name="test"), {}, deny_write=deny
+        )
+        assert plan.custom and not delegates.intersection(plan.native)
+
+
+def test_codex_sandbox():
+    for only, sandbox in ((True, "read-only"), (False, "workspace-write")):
+        plan = compile_plan(
+            "codex",
+            Settings(mcp_only=only),
+            Profile(name="t"),
+            {"myai_tools": {"command": "unused"}},
+        )
+        assert plan.codex_params()["sandbox"] == sandbox
+
+
+def test_codex_approval():
+    plan = compile_plan(
+        "codex", Settings(mcp_only=True), Profile(name="t"), {"myai_tools": {"command": "unused"}}
+    )
+    assert plan.codex_params()["approvalPolicy"] == "never"

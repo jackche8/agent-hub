@@ -16,7 +16,7 @@ pytestmark = pytest.mark.live
 @pytest.mark.parametrize("backend", ["agy", "codex"])
 async def test_model_scenario(managed, backend, console, page):
     store = Sessions(managed)
-    store.configure(Settings(mcp_only=True, mode="replace"))
+    store.configure(Settings(mcp_only=True, mode="append" if backend == "agy" else "replace"))
     project = managed.project
     (project / "notes.md").write_text("throwaway")
     marker = secrets.token_hex(4)

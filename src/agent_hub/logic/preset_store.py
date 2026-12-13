@@ -3,7 +3,7 @@
 import hashlib
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from uuid import uuid4
 
@@ -44,7 +44,6 @@ class Store:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS global_settings.projects(key TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL)"
         )
-        self.register(paths)
 
     def register(self, paths: Paths):
         self.db.execute(
@@ -65,7 +64,7 @@ class Store:
     def write(self):
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            yield
+            yield self.db
             self.db.commit()
         except BaseException:
             self.db.rollback()
@@ -140,7 +139,7 @@ class Store:
 
     def import_all(self, entries, *, operator=False):
         synced, skipped = [], []
-        with self.write():
+        with nullcontext() if self.db.in_transaction else self.write():
             existing = {(p["scope"], p["name"]): p for p in self.presets()}
             for profile, deny in entries:
                 shared = operator and profile.name in GLOBAL_ROLES

@@ -1,4 +1,4 @@
-"""Thin adapters. Only trusted local console requests can edit operator settings."""
+"""Thin adapters. Local requests still require business-layer permission checks."""
 
 import asyncio
 import json
@@ -121,7 +121,7 @@ def http_app(start: Service):
             if domain == "operator" and op == "projects":
                 return JSONResponse(projects.list())
             if domain == "operator" and op == "project_add":
-                return JSONResponse(projects.add(body.get("path")))
+                return JSONResponse(await projects.add(body.get("path")))
             if domain == "operator" and op == "project_candidates":
                 return JSONResponse(
                     projects.candidates(body.get("name"), body.get("size"), body.get("modified"))
@@ -137,11 +137,11 @@ def http_app(start: Service):
             ):
                 result = await quota(service, body["backend"])
             elif domain == "operator" and op == "settings":
-                result = service.operator(body.get("settings"))
+                result = await service.operator(body.get("settings"))
             elif domain == "operator" and op.startswith("preset_"):
-                result = service.operator_preset(op, body)
+                result = await service.operator_preset(op, body)
             elif domain == "operator" and op == "tools" and isinstance(body.get("server"), str):
-                result = {"tools": await service.operator_tools(body["server"])}
+                result = await service.operator_preview(body)
             else:
                 result = await service.call(domain, op, body.get("backend"), body.get("params"))
             return JSONResponse(result)

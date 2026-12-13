@@ -1,7 +1,6 @@
 import { button, engines, esc, guarded, post, title } from './shared.js'
 
 export const empty = () => ({ builtins: {}, mcp_servers: null, mcp_tools: {} })
-const writeTools = ['file_edit', 'fs_write', 'fs_delete', 'fs_mkdir']
 const myai = 'myai_tools'
 const myaiLabels = new Map([
   ['file_edit', '精确编辑'],
@@ -166,9 +165,14 @@ export function permissionEditor(
           area.hidden = false
           update()
           area.textContent = '加载工具中…'
-          let list
+          let preview
           try {
-            list = (await post('operator/tools', { server: name })).tools
+            preview = await post('operator/tools', {
+              server: name,
+              operator_mode: operatorMode,
+              role,
+              deny_write: !!preset?.deny_write,
+            })
           } catch (e) {
             area.textContent = e.message
             area.classList.add('error')
@@ -176,10 +180,8 @@ export function permissionEditor(
           }
           if (!line.isConnected || !box.checked) return
           area.classList.remove('error')
-          if (name === myai) list = prioritize(list, [...myaiLabels.keys()])
-          const allowed = intersect(list, global.mcp_tools[name], role.mcp_tools[name]).filter(
-            (t) => !(preset?.deny_write && name === myai && writeTools.includes(t)),
-          )
+          const { tools: names, allowed } = preview
+          const list = name === myai ? prioritize(names, [...myaiLabels.keys()]) : names
           area.innerHTML =
             '<div class="inline"><button class="small text" data-reset>继承</button><button class="small text" data-clear>全部关闭</button></div><div class="checkgrid"></div>'
           const tools = area.querySelector('.checkgrid')

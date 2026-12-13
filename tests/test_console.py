@@ -2276,3 +2276,266 @@ async def test_wrapped_output_keeps_place(page, paths, console):
             await expect(page.locator(".turn.live")).to_have_count(0)
     finally:
         store.close()
+
+
+def history(store, aid, n, **parts):
+    """`n` finished turns, a minute apart and older than any turn a test adds later."""
+    base = datetime.now(UTC) - timedelta(days=1)
+    ids = []
+    for i in range(n):
+        prompt = parts.get("prompt", "第 {i} 轮").format(i=i)
+        tid = finished(
+            store,
+            aid,
+            prompt,
+            parts.get("answer", "回复 {i}").format(i=i),
+            trace=parts.get("trace"),
+        )
+        stamp = (base + timedelta(minutes=i)).isoformat()
+        store.db.execute("UPDATE turns SET created_at=? WHERE turn_id=?", (stamp, tid))
+        ids.append(tid)
+    return ids
+
+
+def messages_asked(page):
+    """The params of every agent/messages request from now on."""
+    asked = []
+    page.on(
+        "request",
+        lambda r: (
+            r.url.endswith("/api/agent/messages")
+            and asked.append(json.loads(r.post_data)["params"])
+        ),
+    )
+    return asked
+
+
+async def test_idle_refresh_is_light(page, paths, console):
+    """While nothing changes, a refresh asks for the last turn only, without its trace. A change
+    brings back the turns shown, and any new one."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Quiet"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        big = {
+            **TOOL,
+            "id": "t",
+            "status": "completed",
+            "arguments": "cat",
+            "output": "x" * 200_000,
+        }
+        history(store, aid, 3, trace=[big])
+        asked = messages_asked(page)
+        await page.goto(console)
+        await expect(page.locator(".turn")).to_have_count(3)
+        # One turn more than the window is asked for, so a short session offers no earlier turns.
+        assert asked[0] == {"agent_id": aid, "session_id": asked[0]["session_id"], "limit": 21}
+        await expect(page.locator(".earlier")).to_have_count(0)
+        async with page.expect_response(lambda r: r.url.endswith("/api/agent/messages")) as got:
+            pass
+        assert asked[-1]["limit"] == 1 and asked[-1]["include_trace"] is False
+        assert len(await (await got.value).body()) < 2000
+        finished(store, aid, "新的一轮", "新回复")
+        await expect(page.locator(".turn")).to_have_count(4)
+        assert asked[-1]["limit"] == 5 and "include_trace" not in asked[-1]
+    finally:
+        store.close()
+
+
+async def test_earlier_turns(page, paths, console):
+    """A session opens with its newest 20 turns. 显示更早的 20 轮 adds earlier ones above, the turn
+    in view stays where it is, and a refresh keeps every turn shown."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Long"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        ids = history(store, aid, 45, answer="回复 {i}\n\n" + "说明。" * 40)
+        await page.goto(console)
+        turns = page.locator("#thread .turn")
+        await expect(turns).to_have_count(20)
+        await expect(turns.first).to_have_attribute("data-turn", ids[25])
+        more = page.get_by_role("button", name="显示更早的 20 轮")
+
+        # A failed load says why and offers a retry; the shown turns stay.
+        async def fail(route):
+            if json.loads(route.request.post_data)["params"].get("limit") == 41:
+                await route.fulfill(json={"status": "error", "error": {"message": "暂时不可用"}})
+            else:
+                await route.continue_()
+
+        await page.route("**/api/agent/messages", fail)
+        await more.click()
+        await expect(page.locator(".earlier.error")).to_contain_text(
+            "更早的对话加载失败：暂时不可用"
+        )
+        await expect(turns).to_have_count(20)
+        await page.unroute("**/api/agent/messages", fail)
+        await page.locator("#thread").evaluate("t => { t.scrollTop = 0 }")
+        first = page.locator(f'.turn[data-turn="{ids[25]}"]')
+        top = (await first.bounding_box())["y"]
+        await page.get_by_role("button", name="重试").click()
+        await expect(turns).to_have_count(40)
+        assert abs((await first.bounding_box())["y"] - top) <= 1
+        await expect(more).to_be_focused()
+        await page.keyboard.press("Enter")
+        await expect(turns).to_have_count(45)
+        await expect(turns.first).to_have_attribute("data-turn", ids[0])
+        await expect(page.locator(".earlier")).to_have_count(0)
+        # New turns, more than the refresh leaves room for: every earlier turn shown stays.
+        for i in range(3):
+            finished(store, aid, f"新的一轮 {i}", "新回复")
+        await expect(turns).to_have_count(48)
+        await expect(turns.first).to_have_attribute("data-turn", ids[0])
+    finally:
+        store.close()
+
+
+LONG_REPLY = (
+    "\n\n".join(f"第 {i} 段：处理结果与说明。" for i in range(60))
+    + "\n\n[详情](https://example.com/end)"
+)
+LONG_ASK = "\n".join(f"第 {i} 行要求" for i in range(20))
+LONG_NOTE = "\n\n".join(f"中途说明 {i}" for i in range(30))
+
+
+async def test_long_messages_fold(page, paths, console):
+    """Over their limit, replies show 320px, process messages 160px, prompts 5 lines; the
+    newest reply stays open. Focus moving into the hidden part opens it."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Folder"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        note = {**STEP, "id": "n1", "arguments": "", "output": LONG_NOTE}
+        tool = {**TOOL, "id": "c1", "status": "completed", "arguments": "ls", "output": "a"}
+        old = history(store, aid, 1, prompt=LONG_ASK, answer=LONG_REPLY, trace=[note, tool])[0]
+        middle = "\n\n".join(
+            "这是一段中等长度的说明文字，用来检查宽度变化后的折叠判断。" for _ in range(12)
+        )
+        short = finished(store, aid, "短", middle)
+        newest = finished(store, aid, "最后", LONG_REPLY)
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{old}"]')
+        answer, ask = turn.locator(".a.md[data-part=answer]"), turn.locator(".q")
+        await expect(answer).to_have_class(re.compile(r"\bfolded\b"))
+        bar = turn.locator('[data-part="answer/fold"]')
+        await expect(bar).to_have_text(f"展开全文共 {len(LONG_REPLY):,} 字")
+        await expect(bar).to_have_attribute("aria-expanded", "false")
+        assert (await answer.bounding_box())["height"] == 320
+        heights = await ask.evaluate(
+            "q => [q.clientHeight - 12, parseFloat(getComputedStyle(q).lineHeight)]"
+        )
+        assert abs(heights[0] - 5 * heights[1]) < 2, heights
+        await expect(turn.locator('[data-part="ask/fold"]')).to_have_text(
+            f"展开全文共 {len(LONG_ASK)} 字"
+        )
+        assert (await turn.locator(".tl-note").bounding_box())["height"] == 160
+        await expect(page.locator(f'.turn[data-turn="{short}"] .fold-bar')).to_have_count(0)
+        last = page.locator(f'.turn[data-turn="{newest}"]')
+        await expect(last.locator(".a.md")).not_to_have_class(re.compile(r"\bfolded\b"))
+        await expect(last.locator('[data-part="answer/fold"]')).to_have_text("收起")
+        # The link at the end of the closed reply is hidden; focusing it opens the reply.
+        await answer.get_by_role("link", name="详情").focus()
+        await expect(bar).to_have_attribute("aria-expanded", "true")
+        await expect(answer.get_by_role("link", name="详情")).to_be_focused()
+        # A narrower thread measures again: the middle reply is now over its limit.
+        await page.set_viewport_size({"width": 390, "height": 844})
+        await expect(page.locator(f'.turn[data-turn="{short}"] .a.md.folded')).to_have_count(1)
+        assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    finally:
+        store.close()
+
+
+async def test_fold_choice_holds(page, paths, console):
+    """The reader opens and closes a long message by keyboard. The bar keeps the focus, the
+    message or the bar keeps its place, and the choice holds through refreshes."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Chooser"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        old = history(store, aid, 1, answer=LONG_REPLY)[0]
+        newest = finished(store, aid, "下一轮", LONG_REPLY)
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{old}"]')
+        answer = turn.locator(".a.md[data-part=answer]")
+        bar = turn.locator('[data-part="answer/fold"]')
+        await bar.focus()
+        top = (await answer.bounding_box())["y"]
+        await page.keyboard.press("Enter")
+        await expect(bar).to_have_attribute("aria-expanded", "true")
+        await expect(answer).not_to_have_class(re.compile(r"\bfolded\b"))
+        await expect(bar).to_be_focused()
+        assert abs((await answer.bounding_box())["y"] - top) <= 1
+        # A refresh repaints the thread; the reply stays open and the bar keeps the focus.
+        finished(store, aid, "再一轮", "好")
+        await expect(page.locator("#thread .turn")).to_have_count(3)
+        await expect(bar).to_have_attribute("aria-expanded", "true")
+        await expect(bar).to_be_focused()
+        # The reply that was newest stays open, as the reader saw it.
+        await expect(
+            page.locator(f'.turn[data-turn="{newest}"] [data-part="answer/fold"]')
+        ).to_have_text("收起")
+        await bar.scroll_into_view_if_needed()
+        below = (await bar.bounding_box())["y"]
+        await page.keyboard.press("Space")
+        await expect(answer).to_have_class(re.compile(r"\bfolded\b"))
+        await expect(bar).to_be_focused()
+        assert abs((await bar.bounding_box())["y"] - below) <= 1
+    finally:
+        store.close()
+
+
+async def test_watched_reply_stays_open(page, paths, console):
+    """A turn the reader saw running stays open after it ends, its long prompt too, also once a
+    newer turn exists."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Watcher"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        with store.write():
+            live = store.reserve(aid, LONG_ASK, "send", source="console")
+        store.progress(live, answer=LONG_REPLY, trace=[])
+        await page.goto(console)
+        # A running reply never folds, however long.
+        await expect(page.locator(".turn.live .a.md")).to_contain_text("第 59 段")
+        await expect(page.locator(".turn.live .fold-bar")).to_have_count(0)
+        store.finish(live, "completed", answer=LONG_REPLY)
+        await expect(page.locator(".turn.live")).to_have_count(0)
+        finished(store, aid, "下一轮", "好")
+        await expect(page.locator("#thread .turn")).to_have_count(2)
+        turn = page.locator(f'.turn[data-turn="{live}"]')
+        await expect(turn.locator('[data-part="answer/fold"]')).to_have_text("收起")
+        await expect(turn.locator(".a.md")).not_to_have_class(re.compile(r"\bfolded\b"))
+        await expect(turn.locator('[data-part="ask/fold"]')).to_have_text("收起")
+    finally:
+        store.close()
+
+
+async def test_closed_cards_hold_no_rows(page, paths, console):
+    """A closed process card counts its calls and failures but holds no rows."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Cards"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        calls = [
+            {
+                **TOOL,
+                "id": f"c{i}",
+                "status": "failed" if i == 1 else "completed",
+                "arguments": f"run {i}",
+                "output": "ok",
+            }
+            for i in range(3)
+        ]
+        done = finished(store, aid, "跑三次", "好", trace=calls)
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{done}"]')
+        head = turn.locator(".proc-head")
+        await expect(head).to_have_text(re.compile(r"^\s*执行过程\s*工具 3\s*1 失败\s*$"))
+        await expect(turn.locator(".tl-row")).to_have_count(0)
+        await head.click()
+        await expect(turn.locator(".tl-row")).to_have_count(3)
+        await head.click()
+        await expect(turn.locator(".tl-row")).to_have_count(0)
+        await expect(head).to_be_focused()
+    finally:
+        store.close()

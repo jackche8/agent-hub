@@ -1,4 +1,5 @@
 import { dot, esc, icon } from './shared.js'
+import { partHTML } from './fold.js'
 import { markdown } from './markdown.js'
 
 // The trace of one turn (decision #24, template A). Tool calls in a row share one process
@@ -216,7 +217,8 @@ const domId = (key) => esc('tl:' + key.replace(/\s/g, '_'))
 function cardHTML(group, view, live) {
   const open = view.cards.get(group.key) ?? live
   const fails = group.items.filter(([t]) => failed(t)).length
-  const rows = group.items
+  // A closed card holds no rows; its head still counts the calls and failures.
+  const rows = (open ? group.items : [])
     .map(([t, key]) => {
       const shown = view.row === key
       const detail = shown
@@ -227,6 +229,17 @@ function cardHTML(group, view, live) {
     .join('')
   return `<section class="proc${live ? ' live' : ''}" data-key="${esc(group.key)}"><button type="button" class="proc-head" data-trace="card" data-key="${esc(group.key)}" aria-expanded="${open}" aria-controls="${domId(group.key + '/b')}">${icon('chevronRight')}<b>执行过程</b><span>工具 ${group.items.length}</span>${fails ? `<span class="proc-fail">${fails} 失败</span>` : ''}${live ? `<span class="proc-live">${dot('running')}运行中</span>` : ''}</button><div class="proc-body" id="${domId(group.key + '/b')}"${live ? ` data-stick="${esc(group.key)}"` : ''}>${rows}</div></section>`
 }
+// A process message reads like a reply, and folds like one when it is long.
+const noteHTML = (m, g) =>
+  partHTML(m, {
+    kind: 'note',
+    key: g.key,
+    tag: 'div',
+    cls: 'a md tl-note',
+    name: ['data-key', g.key],
+    inner: markdown(`${m.turn_id}#${g.self}`, g.note.output || ''),
+    chars: (g.note.output || '').length,
+  })
 // Trace entries carry an id that stays the same for the whole turn (Codex item id, AGY
 // toolCallId), named per kind: "t:<id>" for tool calls, "m:<id>" for messages. Older data has
 // no id and falls back to the position among id-less entries of the same kind ("t0", "m0").
@@ -259,7 +272,7 @@ export function traceHTML(m, view) {
   return groups
     .map((g, i) =>
       g.note
-        ? `<div class="a md tl-note" data-key="${esc(g.key)}">${markdown(`${m.turn_id}#${g.self}`, g.note.output || '')}</div>`
+        ? noteHTML(m, g)
         : cardHTML(g, view, running && i === groups.length - 1),
     )
     .join('')

@@ -1092,6 +1092,68 @@ main.busy :is(.tools-r, #banner, #thread, #bottom) {
 .a.md :where(p, ul, ol, blockquote, .md-table, .md-code, details, hr) {
   margin: 0 0 8px;
 }
+/* A long message folds to a fixed height: replies 320px and process messages 160px, fading
+   out at the bottom, prompts 5 lines. The bar below opens and closes it. */
+.a.md.folded {
+  max-height: 320px;
+  overflow: clip;
+  -webkit-mask-image: linear-gradient(#000 calc(100% - 72px), transparent);
+  mask-image: linear-gradient(#000 calc(100% - 72px), transparent);
+}
+.a.md.tl-note.folded {
+  max-height: 160px;
+}
+.q.folded {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 5;
+  overflow: clip;
+  overflow-clip-margin: content-box;
+}
+.fold-bar {
+  min-height: 30px;
+  padding: 2px 8px 2px 4px;
+  margin: 2px 0 6px -4px;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.fold-bar svg {
+  width: 14px;
+  height: 14px;
+  transition: transform 0.12s;
+}
+.fold-bar[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.fold-bar small {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.fold-bar small::before {
+  content: '·';
+  margin: 0 4px;
+}
+/* Above the shown turns while earlier ones exist; the same height in each state, so the turns
+   below do not move. */
+.earlier {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 8px;
+  min-height: 52px;
+  padding: 0 0 6px;
+  border-bottom: 1px solid #eff3f1;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.earlier button {
+  gap: 6px;
+}
+.earlier.error {
+  color: var(--red);
+}
 .a.md :is(h1, h2, h3, h4, h5, h6) {
   margin: 12px 0 4px;
   line-height: 1.4;
@@ -1613,6 +1675,9 @@ summary::-webkit-details-marker {
   }
   .proc-head {
     min-height: 36px;
+  }
+  .fold-bar {
+    min-height: 40px;
   }
   .td-head button.icon {
     width: 36px;

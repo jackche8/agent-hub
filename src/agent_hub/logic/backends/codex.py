@@ -476,7 +476,7 @@ class Codex(Backend):
             except asyncio.CancelledError:
                 await turn.interrupt(cli)
                 raise
-            return Result(status, turn.answer(), turn.trace, turn.usage)
+            return cli.final(Result(status, turn.answer(), turn.trace, turn.usage))
 
     async def tool_names(self, cli: Rpc, tid: str, names: list[str]) -> dict[str, list[str]]:
         """Return discovered names only. Never expose provider credentials or tool content."""

@@ -2018,8 +2018,11 @@ async def test_codex_native_interrupt_and_console_cancel(paths, monkeypatch):
 
     from agent_hub.biz import worker
     from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.backends.rpc import Rpc
 
     class FakeCodexRpc:
+        final = Rpc.final
+
         def __init__(self, events, *, block_after_events: bool = False):
             self.q: asyncio.Queue = asyncio.Queue()
             for ev in events:
@@ -2194,6 +2197,8 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
                 "            emit(upd)",
                 "            wait_gate()",
                 "            sys.stdout.write(json.dumps(rpc_err) + '\\n' + json.dumps(late) + '\\n'); sys.stdout.flush()",
+                "        elif mode == 'bad_upd_then_rpc_err':",
+                "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(bad_upd) + '\\n' + json.dumps(rpc_err) + '\\n'); sys.stdout.flush()",
                 "        elif mode == 'rpc_err_then_bad_upd':",
                 "            sys.stdout.write(json.dumps(upd) + '\\n' + json.dumps(rpc_err) + '\\n' + json.dumps(bad_upd) + '\\n'); sys.stdout.flush()",
                 "        elif mode == 'consumer_err_then_ok_and_late':",
@@ -2243,6 +2248,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
             ("rpc_err_then_late", "CLI_RPC_ERROR"),
             ("rpc_err_then_late_split", "CLI_RPC_ERROR"),
             ("rpc_err_then_bad_upd", "CLI_RPC_ERROR"),
+            ("bad_upd_then_rpc_err", "PROTOCOL_ERROR"),
             ("consumer_err_then_ok_and_late", "PROTOCOL_ERROR"),
             ("consumer_err_then_ok_and_late_split", "PROTOCOL_ERROR"),
         ):
@@ -2279,6 +2285,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     # 3. Concurrent tool streaming, verbatim content, unbounded trace, pre-boundary error propagation, and cancel.
     class FakeAgyRpc:
         drain_updates = Rpc.drain_updates
+        final = Rpc.final
 
         def __init__(self, release: asyncio.Event, *, pre_boundary_err: HubError | None = None):
             self.hello = {"agentCapabilities": {"sessionCapabilities": {"fork": True}}}
@@ -3727,6 +3734,11 @@ def spawn_holder(new_session):
     with open(pid_file, 'w') as f: f.write(str(child.pid))
 def chunk(sid, update):
     emit({'method': 'session/update', 'params': {'sessionId': sid, 'update': update}})
+def linger():
+    # The turn is done. Keep running after stdin closes, until the Hub stops this process.
+    sys.stdin.buffer.read()
+    with open(pid_file, 'w') as f: f.write(str(os.getpid()))
+    threading.Event().wait()
 caps = {'agentCapabilities': {'sessionCapabilities': {'fork': True}}}
 while line := sys.stdin.buffer.readline():
     msg = json.loads(line)
@@ -3745,6 +3757,10 @@ while line := sys.stdin.buffer.readline():
     elif method == 'session/prompt' and mode == 'agy_orphan':
         spawn_holder(new_session=False)
         os._exit(0)
+    elif method == 'session/prompt' and mode == 'agy_linger':
+        chunk('sid-1', {'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'FINAL_COMPLETE'}})
+        emit({'id': msg['id'], 'result': {'stopReason': 'end_turn'}})
+        linger()
     elif method == 'session/prompt' and mode == 'agy_bad_update':
         chunk('sid-1', {'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'abc'}})
         chunk('sid-1', 'not-a-dict')  # The prompt reply never comes.
@@ -3754,8 +3770,15 @@ while line := sys.stdin.buffer.readline():
         emit({'id': msg['id'], 'result': thread})
     elif method == 'turn/start':
         emit({'id': msg['id'], 'result': {'turn': {'id': 'turn-1'}}})
-        spawn_holder(new_session=False)
-        os._exit(0)
+        if mode == 'codex_orphan':
+            spawn_holder(new_session=False)
+            os._exit(0)
+        turn = {'threadId': 'thr-1', 'turnId': 'turn-1'}
+        emit({'method': 'item/agentMessage/delta', 'params': {**turn, 'itemId': 'm1', 'delta': 'partial'}})
+        final = {'type': 'agentMessage', 'id': 'm1', 'phase': 'final_answer', 'text': 'FINAL_COMPLETE'}
+        done = {'id': 'turn-1', 'status': 'completed', 'items': [final]}
+        emit({'method': 'turn/completed', 'params': {'threadId': 'thr-1', 'turn': done}})
+        linger()
 """
 
 
@@ -3936,3 +3959,56 @@ async def test_agy_consumer_error_ends_prompt_wait(paths, monkeypatch):
         turn = store.turn(aid, tid)
     assert turn["status"] == "error" and turn["answer"] == "abc"
     assert turn["error"] == {"code": "PROTOCOL_ERROR", "message": "AGY 返回格式异常的会话更新"}
+
+
+async def test_late_cancel_keeps_finished_turn_and_reaps_cli(paths, monkeypatch):
+    import asyncio
+
+    from agent_hub.biz import worker
+    from agent_hub.logic.backends.rpc import Rpc
+
+    pids = {name: paths.project / f"{name}.pid" for name in ("agy", "codex")}
+    _fake_cli(paths, monkeypatch, "agy", "agy_linger", pids["agy"])
+    _fake_cli(paths, monkeypatch, "codex", "codex_linger", pids["codex"])
+    cleaning = {"agy": asyncio.Event(), "codex": asyncio.Event()}
+    real_close = Rpc.close
+
+    async def close(self):
+        # The driver already has the final result and is now stopping the CLI.
+        cleaning["agy" if self.acp else "codex"].set()
+        await real_close(self)
+
+    monkeypatch.setattr(Rpc, "close", close)
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        turns = {}
+        for backend in ("agy", "codex"):
+            aid = (await service.agent_create(backend, name=f"Late-{backend}"))["agent_id"]
+            with store.write():
+                turns[backend] = (aid, store.reserve(aid, "hi", "send"))
+
+        async def cancel_during_cleanup(backend):
+            aid, tid = turns[backend]
+            await cleaning[backend].wait()
+            # The CLI keeps running until the Hub stops it, so the cancel lands in cleanup.
+            assert service.agent_cancel(backend, aid, tid) == {"cancel_requested": tid}
+
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *(worker.execute(store, aid, tid) for aid, tid in turns.values()),
+                    *(cancel_during_cleanup(backend) for backend in turns),
+                ),
+                8,
+            )
+            for backend, (aid, tid) in turns.items():
+                turn = store.turn(aid, tid)
+                assert (backend, turn["status"], turn["answer"]) == (
+                    backend,
+                    "completed",
+                    "FINAL_COMPLETE",
+                )
+                with pytest.raises(ProcessLookupError):
+                    os.kill(int(pids[backend].read_text()), 0)  # Reaped before the worker ended.
+        finally:
+            _kill_pid_files(*pids.values())

@@ -198,13 +198,17 @@ async def execute(store, aid, key):
         done, _ = await asyncio.wait({work, cancel}, return_when=asyncio.FIRST_COMPLETED)
         if work in done:
             result = await work
+        else:
+            work.cancel()
+            # A driver that already has its result finishes cleanup and still returns it.
+            (outcome,) = await asyncio.gather(work, return_exceptions=True)
+            result = None if isinstance(outcome, BaseException) else outcome
+        if result is None:
+            status = "cancelled"
+        else:
             status = result.status
             kwargs = {"answer": result.answer, "trace": result.trace, "usage": result.usage}
             completed = True
-        else:
-            work.cancel()
-            await asyncio.gather(work, return_exceptions=True)
-            status = "cancelled"
     except HubError as exc:
         status, kwargs = "error", {"error": exc.payload()}
     except Exception as exc:

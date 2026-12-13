@@ -36,6 +36,7 @@ class Rpc:
         self._markers: dict[int, object] = {}
         self._events: asyncio.Queue[object] = asyncio.Queue()
         self._fatal: HubError | None = None
+        self._final = False
 
     async def __aenter__(self) -> Self:
         loop = asyncio.get_running_loop()
@@ -53,6 +54,7 @@ class Rpc:
             )
         except OSError as exc:
             raise HubError("CLI_START_FAILED", f"Could not start CLI. {exc}") from exc
+        self._transport = transport
         self.proc = asyncio.subprocess.Process(transport, protocol, loop)
         self._exited = protocol.exited
         self._reader = asyncio.create_task(self._read())
@@ -74,7 +76,28 @@ class Rpc:
     async def __aexit__(self, *_: object) -> None:
         await self.close()
 
+    def final[T](self, value: T) -> T:
+        """Marks value as the caller's final result. A cancel during close no longer applies."""
+        self._final = True
+        return value
+
     async def close(self) -> None:
+        # Stopping and reaping the CLI always runs to the end. A cancel that arrives meanwhile
+        # is raised afterwards, unless the caller already has its final result.
+        stopping = asyncio.create_task(self._stop())
+        cancels: list[asyncio.CancelledError] = []
+        while not stopping.done():
+            try:
+                await asyncio.shield(stopping)
+            except asyncio.CancelledError as exc:
+                cancels.append(exc)
+        stopping.result()
+        if cancels and not self._final:
+            raise cancels[0]
+        for _ in cancels:
+            asyncio.current_task().uncancel()
+
+    async def _stop(self) -> None:
         if self.proc.stdin:
             self.proc.stdin.close()
         for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -86,6 +109,7 @@ class Rpc:
                     os.killpg(self.proc.pid, sig)
         # proc.wait() started before the exit also waits for pipes a descendant may hold.
         await self._exited.wait()
+        self._transport.close()  # Release our pipe ends even if a descendant still holds them.
         for task in (self._watcher, self._reader):
             task.cancel()
             with suppress(asyncio.CancelledError):

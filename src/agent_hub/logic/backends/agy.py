@@ -324,9 +324,10 @@ class Agy(Backend):
                     )
                 )
                 try:
-                    # A failed consumer ends the wait for the reply and keeps its own error.
+                    # Either side failing ends the wait. The consumer stops at the reply,
+                    # so its error, if any, came first.
                     await asyncio.wait({reply, consumer}, return_when=asyncio.FIRST_EXCEPTION)
-                    if not reply.done():
+                    if consumer.done():
                         consumer.result()
                     stop = reply.result().get("stopReason", "end_turn")
                     await consumer
@@ -357,6 +358,6 @@ class Agy(Backend):
                             for params in cli.drain_updates(stop_at=boundary):
                                 ingest(params)
                     raise
-                return projection.result(stop)
+                return cli.final(projection.result(stop))
         await self.command("conversations", "compact", "--yes", sid, bounded=False)
         return Result("completed", "已运行 AGY 原生会话压缩", [], None)

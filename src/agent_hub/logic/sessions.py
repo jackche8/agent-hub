@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS turns(
     session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE, action TEXT NOT NULL,
     prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
     previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
+    workspace_changed TEXT, workspace_note TEXT,
     created_at TEXT NOT NULL, finished_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_turn ON turns(agent_id) WHERE status='running';
@@ -55,8 +56,8 @@ def _turn(row: sqlite3.Row, include_trace: bool = True) -> Record:
     result.pop("cancel_requested")
     if not include_trace:
         result.pop("trace")
-    for name in ("trace", "error", "usage"):
-        if result.get(name):
+    for name in ("trace", "error", "usage", "workspace_changed"):
+        if result.get(name) is not None:
             result[name] = json.loads(result[name])
     return result
 
@@ -65,6 +66,10 @@ class Sessions(Store):
     def __init__(self, paths: Paths):
         super().__init__(paths)
         self.db.executescript(_SCHEMA)
+        cols = {row["name"] for row in self.db.execute("PRAGMA table_info(turns)")}
+        for col in ("workspace_changed", "workspace_note"):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT")
 
     def recover(self):
         for row in self.db.execute(
@@ -248,6 +253,16 @@ class Sessions(Store):
             raise HubError("TURN_NOT_FOUND", "No such turn for this agent.")
         return _turn(row)
 
+    def last_turn(self, agent_id: str) -> Record | None:
+        row = self.db.execute(
+            "SELECT * FROM turns WHERE agent_id=? ORDER BY rowid DESC LIMIT 1", (agent_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        turn = _turn(row, include_trace=False)
+        turn.pop("prompt", None)
+        return turn
+
     def messages(
         self,
         agent_id: str,
@@ -298,9 +313,12 @@ class Sessions(Store):
         usage: Record | None = None,
         trace: list[Record] | None = None,
         error: Record | None = None,
+        workspace_changed: list[str] | None = None,
+        workspace_note: str | None = None,
     ) -> None:
         self.db.execute(
-            """UPDATE turns SET status=?, answer=?, usage=?, trace=?, error=?, finished_at=?
+            """UPDATE turns SET status=?, answer=?, usage=?, trace=?, error=?,
+               workspace_changed=?, workspace_note=?, finished_at=?
                WHERE turn_id=? AND status='running'""",
             (
                 status,
@@ -308,6 +326,8 @@ class Sessions(Store):
                 json.dumps(usage),
                 json.dumps(trace or []),
                 json.dumps(error),
+                json.dumps(workspace_changed) if workspace_changed is not None else None,
+                workspace_note,
                 now(),
                 turn_id,
             ),

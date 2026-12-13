@@ -203,3 +203,54 @@ async def test_agy_mcp_conflict_inspect_vs_run(paths):
         assert service.agent_list("agy")["agents"][0]["conflict"] is None
         assert service.agent_get("agy", agy_id)["conflict"] is None
         assert service.mcp_status("agy", agy_id)["conflict"] is None
+
+
+async def test_myai_required_inspect_vs_run(paths):
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        agy = await service.agent_create("agy", name="Agy")
+        codex = await service.agent_create("codex", name="Codex")
+
+        # Turn on mcp_only without myai_tools configured in this project.
+        store.configure(Settings(mcp_only=True))
+
+        for backend, aid in (("agy", agy["agent_id"]), ("codex", codex["agent_id"])):
+            listed = service.agent_list(backend)["agents"]
+            assert len(listed) == 1
+            conflict = listed[0]["conflict"]
+            assert conflict["code"] == "MYAI_REQUIRED"
+            assert "myai_tools" in conflict["message"]
+
+            details = service.agent_get(backend, aid)
+            assert details["conflict"] == conflict
+            assert details["effective"]["conflict"] == conflict
+
+            status = service.mcp_status(backend, aid)
+            assert status["conflict"] == conflict
+
+            restricted = service.mcp_restrict(backend, aid, Permissions(builtins={backend: []}))
+            assert restricted["conflict"] == conflict
+
+            with pytest.raises(HubError) as create_exc:
+                await service.agent_create(backend)
+            assert create_exc.value.code == "MYAI_REQUIRED"
+
+            with pytest.raises(HubError) as send_exc:
+                await service.agent_send(backend, aid, "hello")
+            assert send_exc.value.code == "MYAI_REQUIRED"
+
+            with store.write():
+                tid = store.reserve(aid, "hello", "send")
+            await worker.execute(store, aid, tid)
+            turn = store.turn(aid, tid)
+            assert turn["status"] == "error"
+            assert turn["error"]["code"] == "MYAI_REQUIRED"
+
+        # Configuring myai_tools clears the conflict on inspect.
+        (paths.project / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"myai_tools": {"command": "unused"}}})
+        )
+        for backend, aid in (("agy", agy["agent_id"]), ("codex", codex["agent_id"])):
+            assert service.agent_list(backend)["agents"][0]["conflict"] is None
+            assert service.agent_get(backend, aid)["conflict"] is None
+            assert service.mcp_status(backend, aid)["conflict"] is None

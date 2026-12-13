@@ -154,7 +154,7 @@ def test_global_role_store(paths):
             assert {"terminal_exec", "fs_read"} <= set(allowed)
             assert not {"file_edit", "fs_delete", "fs_mkdir", "fs_write"}.intersection(allowed)
             if engine == "codex":
-                assert plan.codex_params()["sandbox"] == "read-only"
+                assert plan.codex_params()["sandbox"] == "workspace-write"
         b.delete(rid, shared=True)
         assert rid not in {p["preset_id"] for p in a.presets()}
 
@@ -360,14 +360,25 @@ def test_no_delegation():
 
 
 def test_codex_sandbox():
+    catalog = {"myai_tools": {"command": "unused"}}
     for only, sandbox in ((True, "read-only"), (False, "workspace-write")):
+        plan = compile_plan("codex", Settings(mcp_only=only), Profile(name="t"), catalog)
+        assert plan.codex_params()["sandbox"] == sandbox
+    for tools, sandbox, shell_enabled in (
+        (["web_search"], "read-only", False),
+        (["shell"], "workspace-write", True),
+        (["apply_patch"], "workspace-write", False),
+        (["shell", "apply_patch"], "workspace-write", True),
+    ):
         plan = compile_plan(
             "codex",
-            Settings(mcp_only=only),
-            Profile(name="t"),
-            {"myai_tools": {"command": "unused"}},
+            Settings(),
+            Profile(name="t", permissions=Permissions(builtins={"codex": tools})),
+            catalog,
         )
-        assert plan.codex_params()["sandbox"] == sandbox
+        params = plan.codex_params()
+        assert params["sandbox"] == sandbox
+        assert params["config"]["features"]["shell_tool"] is shell_enabled
 
 
 def test_codex_approval():
@@ -408,7 +419,7 @@ def test_project_reviewer_limit(paths):
             assert {"terminal_exec", "fs_read"} <= set(allowed)
             assert not {"file_edit", "fs_delete", "fs_mkdir", "fs_write"}.intersection(allowed)
             if engine == "codex":
-                assert plan.codex_params()["sandbox"] == "read-only"
+                assert plan.codex_params()["sandbox"] == "workspace-write"
 
         # Renaming another project preset to reviewer must also enforce REVIEW_LIMIT.
         store.delete(saved["preset_id"])
@@ -466,3 +477,272 @@ async def test_agy_rendered_prompt_utf8_limit(paths):
             await service.agent_create("agy", system_prompt=raw_24000)
         assert exc.value.code == "PROMPT_LIMIT"
         assert not store.agents(True)
+
+
+async def test_deny_write_workspace_detection(paths, tmp_path, monkeypatch):
+    import asyncio
+    import sqlite3
+    import subprocess
+
+    from agent_hub.biz import worker
+    from agent_hub.logic.backends.base import Result
+
+    project = paths.project
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-C", str(project), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    git("init")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    (project / ".gitignore").write_text(".pp/\n.pytest_cache/\n")
+    (project / "tracked.txt").write_text("v1\n")
+    git("add", ".gitignore", "tracked.txt")
+    git("commit", "-m", "init")
+
+    action = {"fn": lambda: Result("completed", "ok", [], None), "n": 0}
+
+    class FakeDriver:
+        async def run(self, plan, previous, prompt, bind, compact=False):
+            action["n"] += 1
+            bind(f"thread-{action['n']}", f"native-{action['n']}")
+            res = action["fn"]()
+            return await res if asyncio.iscoroutine(res) else res
+
+    monkeypatch.setattr(worker, "driver", lambda store, backend, aid: FakeDriver())
+
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        rev_preset = store.save(Profile(name="reviewer"))
+        reviewer = await service.agent_create(
+            "codex", name="Rev", preset_id=rev_preset["preset_id"]
+        )
+        coder = await service.agent_create("codex", name="Coder")
+        rev_id, coder_id = reviewer["agent_id"], coder["agent_id"]
+
+        async def run_turn(aid, fn):
+            action["fn"] = fn
+            with store.write():
+                tid = store.reserve(aid, "check", "send")
+            await worker.execute(store, aid, tid)
+            return tid
+
+        # 1. Modifying tracked + creating untracked file is reported on run/wait/get/messages.
+        from agent_hub.biz import jobs
+
+        def edit_files():
+            (project / "tracked.txt").write_text("v2\n")
+            (project / "new.txt").write_text("added\n")
+            return Result("completed", "done", [], None)
+
+        action["fn"] = edit_files
+
+        def inline_start(s, aid, prompt, act):
+            with s.write():
+                key = s.reserve(aid, prompt, act)
+            asyncio.get_running_loop().create_task(worker.execute(s, aid, key))
+            return key
+
+        monkeypatch.setattr(jobs, "start", inline_start)
+        ran = await service.agent_run(
+            "codex", prompt="review", preset_id=rev_preset["preset_id"], wait=True, timeout_sec=5
+        )
+        assert ran["status"] == "completed"
+        assert ran["workspace_changed"] == ["new.txt", "tracked.txt"]
+        assert "回合期间工作区有变化" in ran["workspace_note"]
+        waited = await service.agent_wait("codex", ran["agent_id"], ran["turn_id"], timeout_sec=1)
+        assert waited["workspace_changed"] == ["new.txt", "tracked.txt"]
+        assert "回合期间工作区有变化" in waited["workspace_note"]
+        got = service.agent_get("codex", ran["agent_id"])
+        assert got["last_turn"]["workspace_changed"] == ["new.txt", "tracked.txt"]
+        assert "回合期间工作区有变化" in got["last_turn"]["workspace_note"]
+        msgs = service.agent_messages("codex", ran["agent_id"])["items"]
+        assert msgs[-1]["workspace_changed"] == ["new.txt", "tracked.txt"]
+
+        # 2. Pre-existing dirty files untouched + writing only to ignored directories -> clean.
+        def touch_ignored():
+            (project / ".pp/tmp").mkdir(parents=True, exist_ok=True)
+            (project / ".pp/tmp/note.txt").write_text("ignored")
+            (project / ".pytest_cache").mkdir(exist_ok=True)
+            (project / ".pytest_cache/data").write_text("ignored")
+            return Result("completed", "clean", [], None)
+
+        tid = await run_turn(rev_id, touch_ignored)
+        waited = await service.agent_wait("codex", rev_id, tid, timeout_sec=1)
+        assert waited["status"] == "completed"
+        assert waited["workspace_changed"] == []
+        assert waited["workspace_note"] is None
+
+        # 3. Clean no-op turn -> empty list.
+        tid = await run_turn(rev_id, lambda: Result("completed", "noop", [], None))
+        waited = await service.agent_wait("codex", rev_id, tid, timeout_sec=1)
+        assert waited["status"] == "completed"
+        assert waited["workspace_changed"] == []
+        assert waited["workspace_note"] is None
+
+        # 4. Failing turn that modified an already-dirty file still reports the change.
+        def edit_then_fail():
+            (project / "tracked.txt").write_text("v3\n")
+            raise HubError("TURN_FAILED", "boom")
+
+        tid = await run_turn(rev_id, edit_then_fail)
+        waited = await service.agent_wait("codex", rev_id, tid, timeout_sec=1)
+        assert waited["status"] == "error"
+        assert waited["error"]["code"] == "TURN_FAILED"
+        assert waited["workspace_changed"] == ["tracked.txt"]
+        assert "回合期间工作区有变化" in waited["workspace_note"]
+
+        # 5. Cancelled turn that modified a file still reports the change.
+        with store.write():
+            cancel_tid = store.reserve(rev_id, "cancel-me", "send")
+
+        async def edit_then_cancel():
+            (project / "cancelled.txt").write_text("partial\n")
+            store.cancel(rev_id, cancel_tid)
+            await asyncio.sleep(5)
+
+        action["fn"] = edit_then_cancel
+        await worker.execute(store, rev_id, cancel_tid)
+        waited = await service.agent_wait("codex", rev_id, cancel_tid, timeout_sec=1)
+        assert waited["status"] == "cancelled"
+        assert waited["workspace_changed"] == ["cancelled.txt"]
+        assert "回合期间工作区有变化" in waited["workspace_note"]
+
+        # 6. Non-deny_write agent is not checked even when it modifies files.
+        def coder_edit():
+            (project / "coder.txt").write_text("ok\n")
+            return Result("completed", "edited", [], None)
+
+        tid = await run_turn(coder_id, coder_edit)
+        waited = await service.agent_wait("codex", coder_id, tid, timeout_sec=1)
+        assert waited["status"] == "completed"
+        assert waited["workspace_changed"] is None
+        assert waited["workspace_note"] is None
+
+    # 7. Non-git directory skips check and notes it in workspace_note.
+    plain_dir = tmp_path / "plain_project"
+    plain_dir.mkdir()
+    plain_paths = Paths(plain_dir, tmp_path / "plain_state")
+    with closing(Sessions(plain_paths)) as store:
+        service = Service(store)
+        rev_preset = store.save(Profile(name="reviewer"))
+        rev = await service.agent_create("codex", name="Rev", preset_id=rev_preset["preset_id"])
+        action["fn"] = lambda: Result("completed", "ok", [], None)
+        with store.write():
+            tid = store.reserve(rev["agent_id"], "check", "send")
+        await worker.execute(store, rev["agent_id"], tid)
+        waited = await service.agent_wait("codex", rev["agent_id"], tid, timeout_sec=1)
+        assert waited["status"] == "completed"
+        assert waited["workspace_changed"] is None
+        assert waited["workspace_note"] and "未检测" in waited["workspace_note"]
+
+    # 8. Legacy DB without workspace_changed / workspace_note migrates cleanly.
+    legacy_dir = tmp_path / "legacy_project"
+    legacy_dir.mkdir()
+    legacy_paths = Paths(legacy_dir, tmp_path / "legacy_state")
+    with closing(sqlite3.connect(legacy_paths.directory / "hub.db")) as raw:
+        raw.executescript(
+            """
+            CREATE TABLE agents(
+                agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL,
+                active_session_id TEXT NOT NULL, rewind_pid INTEGER, closed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+            );
+            CREATE TABLE sessions(
+                session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+                title TEXT NOT NULL, thread_id TEXT UNIQUE, created_at TEXT NOT NULL
+            );
+            CREATE TABLE turns(
+                turn_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+                session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE, action TEXT NOT NULL,
+                prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
+                previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
+                created_at TEXT NOT NULL, finished_at TEXT
+            );
+            INSERT INTO agents VALUES('agt-1','Old','{"backend":"codex","profile":{"name":"Old"},"preset_id":null,"deny_write":false}','ses-1',NULL,0,'2026-01-01T00:00:00+00:00');
+            INSERT INTO sessions VALUES('ses-1','agt-1','New session',NULL,'2026-01-01T00:00:00+00:00');
+            INSERT INTO turns VALUES('turn-1','agt-1','ses-1','send','hi','completed',NULL,0,NULL,NULL,'ok',NULL,'[]',NULL,'2026-01-01T00:00:00+00:00','2026-01-01T00:00:01+00:00');
+            """
+        )
+    with closing(Sessions(legacy_paths)) as store:
+        old_turn = store.turn("agt-1", "turn-1")
+        assert old_turn["workspace_changed"] is None
+        assert old_turn["workspace_note"] is None
+
+
+async def test_create_warns_without_file_tools(paths, monkeypatch):
+    from agent_hub.biz import jobs
+
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+
+        # AGY without native file tools and without myai_tools -> created with warning.
+        agy_search = await service.agent_create(
+            "agy", permissions=Permissions(builtins={"agy": ["search_web"]})
+        )
+        assert agy_search["agent_id"]
+        assert len(agy_search["warnings"]) == 1
+        assert agy_search["warnings"][0].startswith("该 Agent 没有文件读写工具")
+        assert (
+            ".mcp.json" in agy_search["warnings"][0] and "myai_tools" in agy_search["warnings"][0]
+        )
+
+        # Codex without shell/apply_patch and without myai_tools -> created with warning.
+        codex_search = await service.agent_create(
+            "codex", permissions=Permissions(builtins={"codex": ["web_search"]})
+        )
+        assert len(codex_search["warnings"]) == 1
+        assert codex_search["warnings"][0].startswith("该 Agent 没有文件读写工具")
+
+        # agent_run also propagates warnings.
+        def fake_start(s, aid, prompt, action):
+            with s.write():
+                return s.reserve(aid, prompt, action)
+
+        monkeypatch.setattr(jobs, "start", fake_start)
+        run_res = await service.agent_run(
+            "codex",
+            prompt="hello",
+            permissions=Permissions(builtins={"codex": ["web_search"]}),
+            wait=False,
+        )
+        assert run_res["warnings"] == codex_search["warnings"]
+
+        # Native file/shell tools clear the warning.
+        for backend, tool in (
+            ("agy", "read_file"),
+            ("agy", "run_command"),
+            ("codex", "shell"),
+            ("codex", "apply_patch"),
+        ):
+            ok = await service.agent_create(
+                backend, permissions=Permissions(builtins={backend: [tool]})
+            )
+            assert ok["warnings"] == []
+
+        # myai_tools with only terminal_exec (no FILE_TOOLS) still warns; adding fs_read clears it.
+        (paths.project / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"myai_tools": {"command": "unused"}}})
+        )
+        no_file_mcp = await service.agent_create(
+            "agy",
+            permissions=Permissions(
+                builtins={"agy": ["search_web"]},
+                mcp_servers=["myai_tools"],
+                mcp_tools={"myai_tools": ["terminal_exec"]},
+            ),
+        )
+        assert len(no_file_mcp["warnings"]) == 1
+        with_file_mcp = await service.agent_create(
+            "agy",
+            permissions=Permissions(
+                builtins={"agy": ["search_web"]},
+                mcp_servers=["myai_tools"],
+                mcp_tools={"myai_tools": ["fs_read"]},
+            ),
+        )
+        assert with_file_mcp["warnings"] == []

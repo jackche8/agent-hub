@@ -85,7 +85,7 @@ export function permissionEditor(
     const hint =
       b === 'agy'
         ? '缩小工具范围时，派遣子代理的内置工具会一起关闭。'
-        : 'shell 控制原生命令，apply_patch 控制沙盒写入。只读时工具名称仍可能显示。'
+        : 'shell 运行命令和测试（可写工作区），apply_patch 直接修改文件；两者均关闭时启用只读沙盒，只读时工具名称仍可能显示。'
     node.innerHTML = `<summary>${title(b)} <small></small></summary><p class="hint">${hint}</p>
       <div class="inline"><button class="small text" data-reset>继承</button><button class="small text" data-clear>全部关闭</button></div>
       <div class="checkgrid"></div>`

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ..logic.common import HubError, Paths
 from ..logic.sessions import Sessions
+from ..logic.workspace import compare, snapshot
 from .runtime import driver, plan_for, require_files
 
 
@@ -35,35 +36,42 @@ async def execute(store, aid, key):
     with store.write():
         if store.turn(aid, key)["status"] != "running":
             return
+        deny_write = bool(store.agent(aid)["deny_write"])
+    before = await asyncio.to_thread(snapshot, store.paths.project) if deny_write else None
     work = asyncio.create_task(perform(store, aid, key))
     cancel = asyncio.create_task(cancellation(store, key))
+    status, kwargs = "error", {}
     try:
         done, _ = await asyncio.wait(
             {work, cancel}, timeout=1800, return_when=asyncio.FIRST_COMPLETED
         )
         if work in done:
             result = await work
-            store.finish(
-                key, result.status, answer=result.answer, trace=result.trace, usage=result.usage
-            )
+            status = result.status
+            kwargs = {"answer": result.answer, "trace": result.trace, "usage": result.usage}
         else:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
             if cancel in done:
-                store.finish(key, "cancelled")
+                status = "cancelled"
             else:
                 raise HubError("TURN_TIMEOUT", "回合超过 1800 秒")
     except HubError as exc:
-        store.finish(key, "error", error=exc.payload())
+        status, kwargs = "error", {"error": exc.payload()}
     except Exception as exc:
-        store.finish(
-            key,
-            "error",
-            error={"code": "WORKER_ERROR", "message": f"后端响应异常 ({type(exc).__name__})"},
-        )
+        status = "error"
+        kwargs = {
+            "error": {"code": "WORKER_ERROR", "message": f"后端响应异常 ({type(exc).__name__})"}
+        }
     finally:
         cancel.cancel()
         await asyncio.gather(cancel, return_exceptions=True)
+    changed, note = (
+        await asyncio.to_thread(compare, store.paths.project, before)
+        if deny_write
+        else (None, None)
+    )
+    store.finish(key, status, workspace_changed=changed, workspace_note=note, **kwargs)
 
 
 if __name__ == "__main__":

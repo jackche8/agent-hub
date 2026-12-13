@@ -31,6 +31,10 @@ BUILTINS = {
 SAFE = {"agy": AGY_SAFE, "codex": ["web_search"]}
 WRITE_TOOLS = {"fs_delete", "file_edit", "fs_mkdir", "fs_write"}
 FILE_TOOLS = {"fs_read", "fs_list", "fs_info", "grep", "glob", *WRITE_TOOLS}
+NATIVE_FILE_TOOLS = {
+    "agy": {"read_file", "write_file", "edit_file", "run_command"},
+    "codex": {"shell", "apply_patch"},
+}
 AGY_BASE_PROMPT = "Assist the user in this project."
 
 
@@ -59,7 +63,9 @@ class Settings(Strict):
     permissions: Permissions = Field(default_factory=Permissions)
 
 
-# Reviewers can run tests. Direct edits are excluded, including via MYAI's generic MCP.
+# Reviewers can run tests (Codex uses workspace-write when shell is enabled;
+# workspace changes are reported after each turn). Direct edits are excluded,
+# including via MYAI's generic MCP.
 REVIEW_LIMIT = Permissions(
     builtins={
         "agy": [*AGY_SAFE, "read_file", "run_command"],
@@ -172,8 +178,9 @@ class Plan:
                 for n, s in self.servers.items()
             },
         }
+        writable = "shell" in self.native or "apply_patch" in self.native
         params: Object = {
-            "sandbox": "workspace-write" if "apply_patch" in self.native else "read-only",
+            "sandbox": "workspace-write" if writable else "read-only",
             "approvalPolicy": "never",
             "config": config,
         }
@@ -287,6 +294,35 @@ def mounted_servers(
     return servers
 
 
+def myai_conflict(settings: Settings, servers: Object) -> Object | None:
+    if settings.mcp_only:
+        spec = servers.get("myai_tools")
+        if not spec or not any(allowed(spec, t) for t in FILE_TOOLS):
+            return HubError(
+                "MYAI_REQUIRED",
+                "只用 MCP 需要 myai_tools 和文件工具。请在项目 .mcp.json 或 .agents/mcp_config.json 设置，并在全局与预设中允许。",
+            ).payload()
+    return None
+
+
+def has_file_tools(plan: Plan) -> bool:
+    if NATIVE_FILE_TOOLS[plan.backend].intersection(plan.native):
+        return True
+    spec = plan.servers.get("myai_tools")
+    return bool(spec and any(allowed(spec, t) for t in FILE_TOOLS))
+
+
+def plan_warnings(plan: Plan) -> list[str]:
+    if has_file_tools(plan):
+        return []
+    native_names = "/".join(sorted(NATIVE_FILE_TOOLS[plan.backend]))
+    return [
+        f"该 Agent 没有文件读写工具：当前有效权限未开启内置文件/命令工具（{native_names}），"
+        "且未挂载可用的 myai_tools 文件工具。如需访问项目文件，请改用带文件或终端能力的预设"
+        "（如 coder、reviewer），或放开对应内置工具，或在项目 .mcp.json 登记并允许 myai_tools。"
+    ]
+
+
 def compile_plan(
     backend: Engine,
     settings: Settings,
@@ -294,19 +330,16 @@ def compile_plan(
     catalog: Object,
     *,
     deny_write: bool = False,
+    strict: bool = True,
 ) -> Plan:
     mode = profile.mode or settings.mode
     validate_prompt(backend, profile.system_prompt, mode=mode, mcp_only=settings.mcp_only)
     acl = narrow(settings.permissions, profile.permissions)
     native = native_tools(backend, settings, acl, deny_write)
     servers = mounted_servers(settings, acl, catalog, deny_write)
-    if settings.mcp_only:
-        spec = servers.get("myai_tools")
-        if not spec or not any(allowed(spec, t) for t in FILE_TOOLS):
-            raise HubError(
-                "MYAI_REQUIRED",
-                "只用 MCP 需要 myai_tools 和文件工具。请在项目 .mcp.json 或 .agents/mcp_config.json 设置，并在全局与预设中允许。",
-            )
+    conflict = myai_conflict(settings, servers)
+    if conflict and strict:
+        raise HubError(conflict["code"], conflict["message"])
     custom = (
         mode == "replace" and bool(profile.system_prompt) or set(native) != set(BUILTINS[backend])
     )
@@ -320,4 +353,5 @@ def compile_plan(
         servers,
         settings.mcp_only,
         custom,
+        conflict,
     )

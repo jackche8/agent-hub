@@ -182,6 +182,7 @@ def console(paths):
     with socket.socket() as sock:
         sock.bind(("localhost", 0))
         port = sock.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if k != "AGENT_HUB_CHILD"}
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -195,6 +196,7 @@ def console(paths):
             "--data-dir",
             str(paths.data),
         ],
+        env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

@@ -12,7 +12,7 @@ def driver(store: Sessions, backend: Engine, agent_id: str = "catalog"):
     return {"agy": Agy, "codex": Codex}[backend](store.paths, agent_id)
 
 
-def plan_for(store: Sessions, agent: Object, *, enforce_workspace: bool = True) -> Plan:
+def plan_for(store: Sessions, agent: Object, *, enforce: bool = True) -> Plan:
     catalog, workspace = read_catalog(store.paths.project)
     plan = compile_plan(
         agent["backend"],
@@ -20,12 +20,14 @@ def plan_for(store: Sessions, agent: Object, *, enforce_workspace: bool = True) 
         Profile.model_validate(agent["profile"]),
         catalog,
         deny_write=agent["deny_write"],
+        strict=enforce,
     )
     if plan.backend == "agy":
         conflict = workspace_conflict(workspace, plan.servers, store.paths.project)
-        if conflict and enforce_workspace:
+        if conflict and enforce:
             raise HubError(conflict["code"], conflict["message"])
-        plan.conflict = conflict
+        if conflict and not plan.conflict:
+            plan.conflict = conflict
     return plan
 
 

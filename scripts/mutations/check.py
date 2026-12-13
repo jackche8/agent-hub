@@ -102,7 +102,7 @@ CASES = {
     ),
     "test_codex_sandbox": (
         "logic/tool_policy.py",
-        '"sandbox": "workspace-write" if "apply_patch" in self.native else "read-only"',
+        '"sandbox": "workspace-write" if writable else "read-only"',
         '"sandbox": "workspace-write"',
     ),
     "test_codex_approval": (

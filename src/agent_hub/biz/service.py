@@ -23,8 +23,10 @@ from ..logic.tool_policy import (
     Strict,
     mount_tools,
     mounted_servers,
+    myai_conflict,
     narrow,
     permitted_servers,
+    plan_warnings,
     validate_prompt,
 )
 from . import jobs
@@ -128,30 +130,38 @@ class Service:
 
     def agent_list(self, backend: Engine, include_closed: bool = False):
         raw = [a for a in self.store.agents(include_closed) if a["backend"] == backend]
-        has_workspace = (
-            backend == "agy"
-            and bool(raw)
-            and (self.store.paths.project / ".agents/mcp_config.json").exists()
+        settings = self.store.settings() if raw else None
+        needs_catalog = bool(raw) and (
+            settings.mcp_only
+            or (
+                backend == "agy" and (self.store.paths.project / ".agents/mcp_config.json").exists()
+            )
         )
         catalog, workspace = (
-            read_catalog(self.store.paths.project) if has_workspace else ({}, set())
+            read_catalog(self.store.paths.project) if needs_catalog else ({}, set())
         )
-        settings = self.store.settings() if workspace else None
         agents = []
         for a in raw:
             profile = a.pop("profile")
             conflict = None
-            if workspace:
+            if needs_catalog:
                 acl = narrow(settings.permissions, Profile.model_validate(profile).permissions)
                 servers = mounted_servers(settings, acl, catalog, a["deny_write"])
-                conflict = workspace_conflict(workspace, servers, self.store.paths.project)
+                conflict = myai_conflict(settings, servers)
+                if not conflict and backend == "agy" and workspace:
+                    conflict = workspace_conflict(workspace, servers, self.store.paths.project)
             agents.append({**a, "model": profile["models"].get(backend), "conflict": conflict})
         return {"agents": agents}
 
     def agent_get(self, backend: Engine, agent_id: Label):
         a = self.store.agent(agent_id)
-        effective = plan_for(self.store, a, enforce_workspace=False).public()
-        return {**a, "effective": effective, "conflict": effective["conflict"]}
+        effective = plan_for(self.store, a, enforce=False).public()
+        return {
+            **a,
+            "effective": effective,
+            "conflict": effective["conflict"],
+            "last_turn": self.store.last_turn(agent_id),
+        }
 
     async def agent_create(
         self,
@@ -182,7 +192,11 @@ class Service:
         }
         plan = plan_for(self.store, config)
         await require_files(plan)
-        return {**self.store.create(profile.name, config), "effective": plan.public()}
+        return {
+            **self.store.create(profile.name, config),
+            "effective": plan.public(),
+            "warnings": plan_warnings(plan),
+        }
 
     async def agent_run(
         self,
@@ -201,7 +215,8 @@ class Service:
         a = await self.agent_create(
             backend, name, preset_id, model, effort, system_prompt, mode, permissions
         )
-        return await self.agent_send(backend, a["agent_id"], prompt, wait, timeout_sec)
+        turn = await self.agent_send(backend, a["agent_id"], prompt, wait, timeout_sec)
+        return {**turn, "warnings": a["warnings"]}
 
     async def agent_send(
         self,
@@ -327,7 +342,7 @@ class Service:
             p = Profile.model_validate(agent["profile"])
             p.permissions = narrow(p.permissions, permissions)
             agent["profile"] = p.model_dump()
-            plan = plan_for(self.store, agent, enforce_workspace=False)
+            plan = plan_for(self.store, agent, enforce=False)
             self.store.set_profile(agent_id, agent["profile"])
         return plan.public()
 

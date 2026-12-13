@@ -70,7 +70,7 @@ MYAI、ppwiki 和 Claude Code 角色文件需要自行配置。首次体验可�
 5. AGY 普通追加使用 GEMINI.md，需白名单时使用自定义角色。「只用 MCP 工具」下，AGY 的追加与替换均设置 `excludeDefaultComponents: true`，不继承默认组件。追加把用户提示拼在 Hub 基础提示 `Assist the user in this project.` 后；替换直接使用用户提示，留空时使用基础提示。Codex 追加使用 developerInstructions，替换使用 baseInstructions。上限为 AGY 24,000 UTF-8 字节、Codex 64,000 字符。创建时依所选后端检查。
 6. 导入读取 `$CLAUDE_CONFIG_DIR/agents/*.md`，默认为 `~/.claude/agents`。未指定模型的后端沿用其默认值。effort 仅交给 Codex。Edit、Write 或 NotebookEdit 禁令会排除 MYAI 的 fs_write、file_edit、fs_mkdir 和 fs_delete。AGY 原生只有通用 MCP 调用，Hub 使用私有 stdio 转接器同时过滤枚举与调用。全局审查员额外限制为项目的 myai_tools 读取、搜索与终端工具，以及 ppwiki。要达到只读仍须限制终端和其他有写入能力的服务。
 
-限制模式下，AGY 内置白名单最多包含 ask_question、search_web、update_steps 和 read_url_content。缩小 AGY 工具范围时会一并移除原生派遣工具。Codex 关闭 shell 和 view_image、要求只读沙盒及 never 审批，保留 live 网页搜索。apply_patch 名称仍可能存在，写入由沙盒拒绝。原生 spawn_agent 可能存在，子代理继承限制。这些内置选项无法把整个操作系统变成只读。MCP 端点本身仍须落实授权。
+限制模式下，AGY 内置白名单最多包含 ask_question、search_web、update_steps 和 read_url_content。缩小 AGY 工具范围时会一并移除原生派遣工具。Codex 允许 shell 或 apply_patch 时使用 workspace-write 沙盒（便于运行命令和测试），两者均关闭时才使用 read-only 沙盒；限制模式下关闭 shell 和 view_image、使用只读沙盒及 never 审批，保留 live 网页搜索，apply_patch 名称仍可能存在但写入由沙盒拒绝。原生 spawn_agent 可能存在，子代理继承限制。这些内置选项无法把整个操作系统变成只读。MCP 端点本身仍须落实授权。
 
 AGY 1.5.30 可能绕过私有配置中的 disabled 同名占位，直接启动项目 `.agents/mcp_config.json` 中的服务。因此该文件中存在未纳入本次计划的服务（包括管理器自身）时，AGY 拒绝创建和启动，返回 `AGY_MCP_CONFLICT` 并指出名称。可将相关声明移到 `.mcp.json`，不必放宽权限。允许的同名服务仍由 Hub 按需转接，过滤工具枚举和调用。
 

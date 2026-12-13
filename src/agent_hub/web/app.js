@@ -253,35 +253,31 @@ function renderTurns(items, a = current()) {
     )
     return
   }
-  put(thread, items.map((m) => turnHTML(m, a, !state.missing)).join(''))
-  settle()
-  stick(thread)
+  const html = items.map((m) => turnHTML(m, a, !state.missing)).join('')
+  if (painted.get(thread) === html) return
+  painted.set(thread, html)
+  patch(thread, html, true)
 }
 const isElement = (n) => n.nodeType === Node.ELEMENT_NODE
-// A node's markup; for a shown element, without the cursor and the reader's open state.
-const markup = (n) => (isElement(n) ? n.outerHTML : n.nodeName + n.data)
-function rendered(n) {
-  if (!isElement(n)) return markup(n)
-  const copy = n.cloneNode(true)
-  for (const c of copy.querySelectorAll('.caret')) c.remove()
-  for (const d of [copy, ...copy.querySelectorAll('details')])
-    if (d.tagName === 'DETAILS') d.removeAttribute('open')
-  return copy.outerHTML
-}
-// Containers patched in place: the trace, reply bodies, process cards and tool rows. A kept
-// element takes the new attributes, so a focused row or card head stays focused.
-const patched = '.trace, .a.md, .proc, .proc-head, .proc-body, .tl-row, .tl-detail'
+// Containers patched in place: turns, the trace, reply bodies, process cards, tool rows and
+// their details, down to a result box, whose unchanged text blocks stay. A kept element
+// takes the new attributes, so a focused row, card head or result box stays focused and
+// keeps its scroll.
+const patched =
+  '.turn, .trace, .a.md, .proc, .proc-head, .proc-body, .tl-row, .tl-detail, .td-head, .td-k, .td-box'
 const same = (a, b) => a.tagName === b.tagName && a.matches(patched) && b.matches(patched)
 function attributes(el, from) {
   for (const { name } of [...el.attributes]) if (!from.hasAttribute(name)) el.removeAttribute(name)
   for (const { name, value } of from.attributes)
     if (el.getAttribute(name) !== value) el.setAttribute(name, value)
 }
-// Trace entries match by data-key, parts of a turn by data-part, everything else in order.
-const named = (n) => (isElement(n) && (n.dataset.key || n.dataset.part)) || ''
+// Turns match by data-turn, trace entries by data-key, parts of a turn by data-part,
+// everything else in order.
+const named = (n) => (isElement(n) && (n.dataset.turn || n.dataset.key || n.dataset.part)) || ''
 // Bring `into` to the child nodes of `from`, text included, keeping every unchanged node in
 // place. Changed text is updated in place; containers are patched one level down, so a
-// growing reply keeps its earlier paragraphs.
+// growing reply keeps its earlier paragraphs. Nodes compare natively, without serializing,
+// so a large result costs one pass.
 function morph(into, from) {
   const old = [...into.childNodes]
   const byName = new Map(old.filter(named).map((n) => [named(n), n]))
@@ -291,7 +287,7 @@ function morph(into, from) {
   const wanted = next.map((node) => {
     let keep = named(node) ? byName.get(named(node)) : loose[l++]
     if (keep && keep.nodeType !== node.nodeType) keep = null
-    else if (keep && rendered(keep) !== markup(node)) {
+    else if (keep && !keep.isEqualNode(node)) {
       if (!isElement(keep)) keep.data = node.data
       else if (same(keep, node)) {
         attributes(keep, node)
@@ -308,24 +304,34 @@ function morph(into, from) {
     if (into.childNodes[i] !== want) into.insertBefore(want, into.childNodes[i] || null)
   })
 }
+// Bring `root` (with `self`, root itself) to `html` in place. Markdown details the reader
+// opened stay open by their data-key, so an unchanged reply compares equal and a replaced
+// one opens again. Boxes marked data-stick follow their end only in a live update
+// (`follow`); after a reader's click only a box that is new starts at its end.
+function patch(root, html, follow, self = false) {
+  const boxes = [...root.querySelectorAll('[data-stick]')]
+  const ends = new Set(follow ? boxes.filter(atEnd).map((b) => b.dataset.stick) : [])
+  const open = new Set([...root.querySelectorAll('details[open]')].map((d) => d.dataset.key))
+  const next = document.createElement('template')
+  next.innerHTML = html
+  for (const d of next.content.querySelectorAll('details[data-key]'))
+    if (open.has(d.dataset.key)) d.setAttribute('open', '')
+  const from = self ? next.content.firstElementChild : next.content
+  for (const c of root.querySelectorAll('.caret')) c.remove()
+  if (self) attributes(root, from)
+  morph(root, from)
+  settle()
+  stick(root, ends, new Set(boxes.map((b) => b.dataset.stick)))
+}
 // Only the turn's own article changes, and inside it only the parts whose content changed,
-// so selections, focus and open details stay. While it runs, the view follows new text only
-// when the reader is at the bottom; a reader's click never moves the view.
+// so selections, focus, scroll positions and open details stay. While it runs, the view
+// follows new text only when the reader is at the bottom; a reader's click never moves it.
 function paintTurn(m, follow = true) {
   const el = thread.querySelector(`.turn[data-turn="${CSS.escape(m.turn_id)}"]`)
   if (!el) return
   const bottom = follow && nearBottom()
-  const boxes = [...el.querySelectorAll('[data-stick]')]
-  const ends = new Set(boxes.filter(atEnd).map((b) => b.dataset.stick))
-  const next = document.createElement('template')
-  next.innerHTML = turnHTML(m, state.missing ? state.missing.agent : current(), !state.missing)
-  const fresh = next.content.firstElementChild
-  for (const c of el.querySelectorAll('.caret')) c.remove()
-  el.className = fresh.className
-  morph(el, fresh)
+  patch(el, turnHTML(m, state.missing ? state.missing.agent : current(), !state.missing), follow, true)
   painted.delete(thread)
-  settle()
-  stick(el, ends, new Set(boxes.map((b) => b.dataset.stick)))
   if (bottom) thread.scrollTop = thread.scrollHeight
 }
 // R5: the selected agent left the list. Keep its last view and never pick another agent.
@@ -886,7 +892,7 @@ window.addEventListener('popstate', () => {
   if (key) go(key, false)
 })
 // Trace controls: a card head opens or closes its card, a row its detail (one per turn), 显示全部
-// shows a cut output in full, the copy button copies the whole result. Only that turn repaints.
+// shows a cut part in full, the copy button copies the whole result. Only that turn repaints.
 thread.addEventListener('click', (e) => {
   const control = e.target.closest('[data-trace]')
   const id = control?.closest('.turn')?.dataset.turn
@@ -902,12 +908,21 @@ thread.addEventListener('click', (e) => {
     })
   }
   if (act === 'card') view.cards.set(key, control.getAttribute('aria-expanded') !== 'true')
-  if (act === 'row') view.row = view.row === key ? null : key
-  if (act === 'all') view.full.add(key)
+  if (act === 'row') {
+    view.row = view.row === key ? null : key
+    // Opening a row is the reader's choice for its card too: when the turn ends, a live card
+    // with a row the reader opened stays open, with its detail and focus.
+    if (view.row) view.cards.set(control.closest('.proc').dataset.key, true)
+  }
+  if (act !== 'all') return paintTurn(m, false)
+  // The 显示全部 button is gone; the full part takes the focus. A reader at its end stays at
+  // the end, one at its start stays there.
+  const box = () => thread.querySelector(`[data-box="${CSS.escape(key)}"]`)
+  const end = box() && atEnd(box())
+  view.full.add(key)
   paintTurn(m, false)
-  // The 显示全部 button is gone; the full output takes the focus.
-  if (act === 'all')
-    thread.querySelector(`.tl-detail[data-key="${CSS.escape(key)}/d"] .td-out`)?.focus()
+  if (end) box().scrollTop = box().scrollHeight
+  box()?.focus()
 })
 // An https image that fails to load shows its address instead, now and in later repaints.
 thread.addEventListener(

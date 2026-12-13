@@ -1493,25 +1493,31 @@ summary::-webkit-details-marker {
   padding: 0 8px;
   font-size: 11.5px;
 }
-.td-pre,
-.td-long pre {
+/* A text box holds its text in blocks; when there are several, one out of view is not laid out. */
+.td-box {
+  max-height: 320px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px 0 8px;
+}
+.td-box > pre {
   margin: 0;
-  padding: 4px 10px 8px;
+  padding: 0 10px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font: 12px/1.6 ui-monospace, monospace;
   color: #2d3b38;
 }
-.td-pre,
-.td-long {
-  max-height: 320px;
-  overflow: auto;
-  overscroll-behavior: contain;
+.td-box > pre:not(:only-child),
+.df-part:not(:only-child) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 3840px;
 }
 .td-in {
   max-height: 140px;
 }
 .td-gap {
+  margin: 4px 0;
   padding: 4px 10px;
   border-block: 1px dashed var(--line);
   background: var(--paper);
@@ -1549,6 +1555,10 @@ summary::-webkit-details-marker {
   padding: 6px 10px 2px;
   font: 12px ui-monospace, monospace;
 }
+.df-kind {
+  flex-shrink: 0;
+  color: var(--muted);
+}
 .df-path {
   flex: 1;
   min-width: 0;
@@ -1580,7 +1590,7 @@ summary::-webkit-details-marker {
 .df-line.hunk {
   color: #8a9794;
 }
-:is(.td-pre, .td-long, .df-body):focus-visible {
+:is(.td-box, .df-body):focus-visible {
   outline: 2px solid #379883;
   outline-offset: -2px;
 }

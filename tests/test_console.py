@@ -1701,6 +1701,8 @@ async def test_process_cards(page, paths, console):
         await detail.get_by_role("button", name="显示全部").click()
         await expect(out).to_contain_text("PASSED case[2000]")
         await expect(out).to_be_focused()
+        # The reader was at the end of the cut output, and stays at the end of the full one.
+        assert await out.evaluate("o => o.scrollHeight - o.scrollTop - o.clientHeight < 24")
         await expect(detail.get_by_role("button", name="显示全部")).to_have_count(0)
         await detail.get_by_role("button", name="复制全部结果").click()
         await expect(page.locator("#toast")).to_have_text(re.compile(r"^已复制 \d+\.\d KB$"))
@@ -1738,8 +1740,8 @@ async def test_process_cards(page, paths, console):
             "window.keptRow === document.activeElement && window.keptRow.isConnected"
         )
         await expanded(cards.locator(".proc-head"), "true", "true")
-        # When the turn ends its live card closes; the reader's choices stay, here and in the
-        # finished turn above, through the full repaint.
+        # When the turn ends the reader's choices stay, here and in the finished turn above,
+        # through the full repaint: the live card with the row the reader opened stays open.
         store.finish(
             live,
             "completed",
@@ -1747,11 +1749,307 @@ async def test_process_cards(page, paths, console):
             trace=[a, {**STEP, "id": "m", "output": "接着编译"}, {**b, "status": "completed"}],
         )
         await expect(page.locator(".turn.live")).to_have_count(0)
-        await expanded(cards.locator(".proc-head"), "true", "false")
+        await expanded(cards.locator(".proc-head"), "true", "true")
         await expanded(heads, "false", "true")
         await expect(turn.locator(".tl-detail .td-out")).to_contain_text("PASSED case[2000]")
         await page.set_viewport_size({"width": 390, "height": 844})
         assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert await page.locator("#thread").evaluate("el => el.scrollWidth <= el.clientWidth")
+    finally:
+        store.close()
+
+
+async def test_detail_fields(page, paths, console):
+    """An open row shows all its call carried: a view may lay a value out for reading, and
+    every field it does not lay out follows it, null ones too. Numbers keep their digits, an
+    empty change list says so, a long path keeps its file name, and heads and rows name what
+    they open."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Fields"))["agent_id"]
+    mcp = {"kind": "mcpToolCall", "server": "db", "tool": "query", "status": "completed"}
+    asked = {**mcp, "id": "q1", "output": "好"}
+    asked["arguments"] = json.dumps({"output": "摘要", "filter": {"lang": "py", "depth": 2}})
+    big = 12345678901234567890
+    result = {"content": [{"type": "text", "text": "共 2 条"}], "_meta": None}
+    result["structuredContent"] = {"ids": [big]}
+    answered = {**mcp, "id": "q2", "arguments": "{}", "output": json.dumps(result)}
+    # AGY entries carry no kind; the title names the call.
+    line = {"CommandLine": "pytest -q", "Cwd": "/work/app", "WaitMsBeforeAsync": 500}
+    run = {"tool": "Run pytest", "id": "c1", "server": "", "status": "completed"}
+    run |= {"arguments": json.dumps(line), "output": json.dumps({"output": "ok", "exit_code": 0})}
+    error = {"code": "E_RUN", "detail": {"signal": "TERM"}}
+    broke = {"output": "FAILED x\r\n", "exit_code": 1, "error": error}
+    bad = {"tool": "Run make", "id": "c2", "server": "", "status": "failed"}
+    bad |= {"arguments": json.dumps({"CommandLine": "make"}), "output": json.dumps(broke)}
+    none = {"kind": "fileChange", "id": "f1", "tool": "fileChange", "status": "completed"}
+    none |= {"arguments": "", "output": "[]"}
+    deep = "src/" + "/".join(f"level{i:02d}" for i in range(30)) + "/target_file.py"
+    read = {"tool": f"File {deep}", "id": "r1", "server": "", "status": "completed"}
+    read |= {"arguments": json.dumps({"Path": deep}), "output": "x"}
+    store = Sessions(paths)
+    try:
+        trace = [asked, answered, run, bad, none, read]
+        done = finished(store, aid, "查", "好", trace=trace)
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{done}"]')
+        head = turn.locator(".proc-head")
+        body = turn.locator(".proc-body")
+        assert await head.get_attribute("aria-controls") == await body.get_attribute("id")
+        await head.click()
+        rows = turn.locator(".tl-row")
+        detail = turn.locator(".tl-detail")
+        shown = "e => e.innerText"
+
+        async def opened(i):
+            await rows.nth(i).click()
+            await expect(rows.nth(i)).to_have_attribute("aria-expanded", "true")
+            owned = await rows.nth(i).get_attribute("aria-controls")
+            assert owned == await detail.get_attribute("id"), owned
+
+        await opened(0)
+        indented = json.dumps(json.loads(asked["arguments"]), ensure_ascii=False, indent=2)
+        assert await detail.locator(".td-in").evaluate(shown) == indented
+        await opened(1)
+        rest = '_meta: null\nstructuredContent: {\n  "ids": [\n    ' + str(big) + "\n  ]\n}"
+        assert await detail.locator(".td-out").evaluate(shown) == "共 2 条\n\n" + rest
+        # A null field shows as it came (decision #23).
+        await expect(detail.locator(".td-out")).to_contain_text("_meta: null")
+        await opened(2)
+        await expect(detail.locator(".td-head")).to_contain_text("命令")
+        command = "pytest -q\n\nCwd: /work/app\nWaitMsBeforeAsync: 500"
+        assert await detail.locator(".td-in").evaluate(shown) == command
+        assert await detail.locator(".td-out").evaluate(shown) == "ok\n\nexit_code: 0"
+        await opened(3)
+        await expect(detail.locator(".td-k").last).to_contain_text("错误")
+        nested = json.dumps(error, indent=2)
+        failure = f"FAILED x\n\nexit_code: 1\nerror: {nested}"
+        assert await detail.locator(".td-out").evaluate(shown) == failure
+        await opened(4)
+        await expect(detail.locator(".td-empty")).to_have_text("没有改动")
+        await expect(detail.locator(".td-k")).to_have_count(0)
+        # The JS keeps a path's end; CSS fits it from the left.
+        path = rows.nth(5).locator(".tl-arg")
+        assert (await path.text_content()).endswith("/target_file.py")
+        assert (await rows.nth(5).get_attribute("title")).endswith("/target_file.py")
+        assert await path.evaluate("e => e.scrollWidth > e.clientWidth")
+    finally:
+        store.close()
+
+
+async def test_reply_details_stay_open(page, paths, console):
+    """Markdown details the reader opened stay open by their key: in a finished reply and in
+    the running one, through live updates that change them and through the full repaint when
+    the turn ends."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Folds"))["agent_id"]
+    fold = "<details><summary>{}</summary>\n\n{}\n\n</details>"
+    store = Sessions(paths)
+    try:
+        finished(store, aid, "旧", fold.format("旧的", "旧内容"))
+        with store.write():
+            live = store.reserve(aid, "新", "send", source="console")
+        store.progress(live, answer=fold.format("新的", "第一行"), trace=[])
+        await page.goto(console)
+        folds = page.locator(".turn .a.md details")
+        await expect(folds).to_have_count(2)
+        for summary in await folds.locator("summary").all():
+            await summary.click()
+        state = "() => [...document.querySelectorAll('.turn .a.md details')].map((d) => d.open)"
+        assert await page.evaluate(state) == [True, True]
+        store.progress(live, answer=fold.format("新的", "第一行\n\n第二行"), trace=[])
+        await expect(folds.last).to_contain_text("第二行")
+        assert await page.evaluate(state) == [True, True]
+        store.finish(live, "completed", answer=fold.format("新的", "第一行\n\n第二行\n\n完"))
+        await expect(page.locator(".turn.live")).to_have_count(0)
+        await expect(folds.last).to_contain_text("完")
+        assert await page.evaluate(state) == [True, True]
+    finally:
+        store.close()
+
+
+async def test_output_keeps_reading_place(page, paths, console):
+    """A growing command output is patched in place: its box keeps the focus, follows its end
+    only while the reader is there, and keeps the reading place otherwise, also when the
+    output grows past the cut."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Reader"))["agent_id"]
+    store = Sessions(paths)
+
+    def command(n, status="running"):
+        output = "\n".join(f"line {i:03d}" for i in range(n))
+        return {**TOOL, "id": "c", "status": status, "arguments": "make", "output": output}
+
+    def grow(n):
+        store.progress(live, answer="", trace=[command(n)])
+
+    try:
+        with store.write():
+            live = store.reserve(aid, "跑", "send", source="console")
+        grow(300)
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{live}"]')
+        await turn.locator(".tl-row").click()
+        out = turn.locator(".tl-detail .td-out")
+        await expect(out).to_contain_text("line 299")
+        place = """o => [o === window.box, o === document.activeElement, o.scrollTop,
+          o.scrollHeight - o.scrollTop - o.clientHeight < 24]"""
+        await out.evaluate("o => { window.box = o; o.focus() }")
+        # At its end: it stays there.
+        assert (await out.evaluate(place))[3]
+        grow(301)
+        await expect(out).to_contain_text("line 300")
+        kept = await out.evaluate(place)
+        assert kept[:2] == [True, True] and kept[3], kept
+        # Scrolled up by hand: the place stays.
+        await out.evaluate("o => { o.scrollTop = 1500 }")
+        grow(302)
+        await expect(out).to_contain_text("line 301")
+        assert await out.evaluate(place) == [True, True, 1500, False]
+        # Past the cut (400 lines): the same box, the first lines still in the same place.
+        grow(450)
+        await expect(out.locator(".td-gap")).to_have_text("中间 250 行未显示")
+        assert await out.evaluate(place) == [True, True, 1500, False]
+        await out.evaluate("o => { o.scrollTop = o.scrollHeight }")
+        grow(460)
+        await expect(out).to_contain_text("line 459")
+        kept = await out.evaluate(place)
+        assert kept[:2] == [True, True] and kept[3], kept
+        # The buttons above it keep the focus too, while the counts and the status beside
+        # them change.
+        detail = turn.locator(".tl-detail")
+        focused = "b => { window.button = b; b.focus() }"
+        same = "() => window.button === document.activeElement && window.button.isConnected"
+        await detail.get_by_role("button", name="显示全部").evaluate(focused)
+        grow(470)
+        await expect(detail.locator(".td-size")).to_contain_text("470 行")
+        assert await page.evaluate(same)
+        await detail.get_by_role("button", name="复制全部结果").evaluate(focused)
+        store.progress(live, answer="", trace=[command(470, "completed")])
+        await expect(detail.locator(".td-status")).to_have_text("完成")
+        assert await page.evaluate(same)
+    finally:
+        store.close()
+
+
+async def test_opened_row_stays_in_view(page, paths, console):
+    """Opening a row in a live card keeps that row and its input in view: only live updates
+    move a card to its end, a reader's click never does."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Keys"))["agent_id"]
+    store = Sessions(paths)
+    fifty = "\n".join(f"out {i}" for i in range(50))
+    calls = [
+        {**TOOL, "id": f"c{i}", "status": "completed", "arguments": f"step {i}"} for i in range(10)
+    ]
+    calls = [{**c, "output": fifty if i == 0 else "ok"} for i, c in enumerate(calls)]
+    try:
+        with store.write():
+            live = store.reserve(aid, "跑", "send", source="console")
+        store.progress(live, answer="", trace=calls)
+        await page.set_viewport_size({"width": 1280, "height": 600})
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{live}"]')
+        body = turn.locator(".proc.live .proc-body")
+        first = turn.locator(".tl-row").first
+        await expect(turn.locator(".tl-row")).to_have_count(10)
+        seen = """b => {
+          const box = b.getBoundingClientRect()
+          const row = b.querySelector('.tl-row').getBoundingClientRect()
+          const input = b.querySelector('.tl-detail .td-in').getBoundingClientRect()
+          return [b.scrollTop, row.top >= box.top && row.bottom <= box.bottom,
+                  input.top >= box.top && input.bottom <= box.bottom]
+        }"""
+        await first.focus()
+        before = await body.evaluate("b => b.scrollTop")
+        await page.keyboard.press("Enter")
+        await expect(turn.locator(".tl-detail .td-out")).to_contain_text("out 49")
+        assert await body.evaluate(seen) == [before, True, True]
+        await expect(first).to_be_focused()
+        # A live update that adds a call leaves the reader's place alone.
+        more = {**TOOL, "id": "c10", "status": "running", "arguments": "step 10", "output": ""}
+        store.progress(live, answer="", trace=[*calls, more])
+        await expect(turn.locator(".tl-row")).to_have_count(11)
+        assert await body.evaluate(seen) == [before, True, True]
+    finally:
+        store.close()
+
+
+async def test_long_diff_cut(page, paths, console):
+    """Diffs follow the same cut as long text, each part with its own 显示全部: a file change
+    and an AGY edit's input."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Differ"))["agent_id"]
+    diff = "\n".join(["@@ -0,0 +1,29999 @@", *(f"+row {i}" for i in range(29999))])
+    files = [{"path": "big.txt", "kind": {"type": "add"}, "diff": diff}]
+    change = {"kind": "fileChange", "id": "f1", "tool": "fileChange", "status": "completed"}
+    change |= {"arguments": "", "output": json.dumps(files)}
+    edit = {"Path": "src/a.py", "Target": "old", "Replacement": "\n".join(map(str, range(500)))}
+    agy = {"tool": "File src/a.py", "id": "e1", "server": "", "status": "completed"}
+    agy |= {"arguments": json.dumps(edit), "output": "Edited"}
+    store = Sessions(paths)
+    try:
+        done = finished(store, aid, "改", "好", trace=[change, agy])
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{done}"]')
+        await turn.locator(".proc-head").click()
+        rows = turn.locator(".tl-row")
+        detail = turn.locator(".tl-detail")
+        await rows.first.click()
+        await expect(detail.locator(".df-kind")).to_have_text("新建")
+        lines = detail.locator(".df-line")
+        await expect(lines).to_have_count(200)
+        await expect(detail.locator(".df-body .td-gap")).to_have_text("中间 29,800 行未显示")
+        await detail.get_by_role("button", name="显示全部").click()
+        await expect(lines).to_have_count(30000)
+        await expect(detail.locator(".df-body")).to_be_focused()
+        await expect(lines.last).to_have_text("+row 29998")
+        await rows.nth(1).click()
+        await expect(detail.locator(".td-k").first).to_contain_text("输入")
+        await expect(lines).to_have_count(200)
+        await expect(detail.locator(".td-gap")).to_have_text("中间 301 行未显示")
+        await detail.locator(".td-k").first.get_by_role("button", name="显示全部").click()
+        await expect(lines).to_have_count(501)
+        await expect(detail.locator(".df-body")).to_be_focused()
+        await expect(detail.locator(".td-out")).to_have_text("Edited")
+    finally:
+        store.close()
+
+
+async def test_opened_row_keeps_card(page, paths, console):
+    """When a turn ends, its live card closes, unless the reader opened a row in it: then the
+    card stays open with its detail, and the focus stays where it was."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Keeper"))["agent_id"]
+    store = Sessions(paths)
+
+    def call(status):
+        return {**TOOL, "id": "c", "status": status, "arguments": "make", "output": "编译中"}
+
+    try:
+        with store.write():
+            first = store.reserve(aid, "一", "send", source="console")
+        store.progress(first, answer="", trace=[call("running")])
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{first}"]')
+        await expect(turn.locator(".proc-head")).to_have_attribute("aria-expanded", "true")
+        # Nothing opened: the card closes when the turn ends.
+        store.finish(first, "completed", answer="好", trace=[call("completed")])
+        await expect(page.locator(".turn.live")).to_have_count(0)
+        await expect(turn.locator(".proc-head")).to_have_attribute("aria-expanded", "false")
+
+        with store.write():
+            second = store.reserve(aid, "二", "send", source="console")
+        store.progress(second, answer="", trace=[call("running")])
+        turn = page.locator(f'.turn[data-turn="{second}"]')
+        await turn.locator(".tl-row").click()
+        out = turn.locator(".tl-detail .td-out")
+        await out.evaluate("o => { window.box = o; o.focus() }")
+        store.finish(second, "completed", answer="好", trace=[call("completed")])
+        await expect(page.locator(".turn.live")).to_have_count(0)
+        await expect(turn.locator(".proc-head")).to_have_attribute("aria-expanded", "true")
+        await expect(turn.locator(".tl-detail .td-status")).to_have_text("完成")
+        assert await page.evaluate(
+            "window.box === document.activeElement && window.box.isConnected"
+        )
     finally:
         store.close()

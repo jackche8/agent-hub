@@ -172,8 +172,7 @@ textarea {
 footer,
 .engine-choice,
 .check,
-.switch,
-.tool-title {
+.switch {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -1263,95 +1262,344 @@ main.busy :is(.tools-r, #banner, #thread, #bottom) {
     opacity: 0;
   }
 }
-.tools {
+/* Trace (decision #24, template A): tool calls in a row share a process card; a process
+   message ends the card and shows as text. Open while live, one line when done. */
+.trace {
   margin: 2px 0 8px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  overflow: hidden;
-}
-.tools > details > summary {
-  list-style: none;
 }
 summary::-webkit-details-marker {
   display: none;
 }
-.tool-title {
-  gap: 7px;
-  padding: 4px 10px;
-  min-height: 28px;
-  font: 12px ui-monospace, monospace;
-  color: #3d4e4a;
-  overflow-wrap: anywhere;
+.proc {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 4px 0 8px;
 }
-.tool-title svg {
+.proc-head {
+  min-height: 28px;
+  padding: 3px 11px 3px 8px;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  background: white;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.proc-head:hover {
+  background: #eef3f1;
+  color: var(--ink);
+}
+.proc-head > svg {
   width: 12px;
   height: 12px;
-  color: var(--muted);
-  flex-shrink: 0;
+  transition: transform 0.12s;
 }
-.tool-title small {
-  margin-left: auto;
-  flex-shrink: 0;
-  font-family: inherit;
+.proc-head[aria-expanded='true'] > svg {
+  transform: rotate(90deg);
 }
-.tool-title small.run {
+.proc-head b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.proc-fail {
+  color: var(--red);
+}
+.proc-live {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   color: var(--teal);
 }
-.tool-title small.run .dot {
+.proc-live .dot {
   width: 6px;
   height: 6px;
 }
-/* Text the agent wrote on the way. Plain type and a chevron, unlike tool calls. */
-.step-title {
-  display: flex;
+/* Card body: a thin line on the left; the name column fits the longest name, up to 38%. */
+.proc-body {
+  align-self: stretch;
+  display: grid;
+  grid-template-columns: 16px fit-content(38%) minmax(0, 1fr) 12px;
+  column-gap: 8px;
+  margin-left: 13px;
+  padding: 2px 0 2px 6px;
+  border-left: 2px solid var(--line);
+}
+.proc-head[aria-expanded='false'] + .proc-body {
+  display: none;
+}
+/* Only a live card has a height limit and follows its end; a finished one never scrolls inside. */
+.proc.live .proc-body {
+  max-height: min(420px, 50vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.proc-body > * {
+  grid-column: 1 / -1;
+}
+.tl-row {
+  display: grid;
+  grid-template-columns: subgrid;
+  justify-content: stretch;
   align-items: center;
-  gap: 7px;
-  min-height: 28px;
-  padding: 4px 10px;
-  font-size: 12.5px;
-  color: #4d5f5a;
+  min-height: 30px;
+  padding: 3px 8px 3px 6px;
+  border-radius: 6px;
+  text-align: left;
+  font: 12.5px/1.5 ui-monospace, monospace;
+  font-weight: 400;
+  color: #3d4e4a;
 }
-.step-title > svg {
-  width: 12px;
-  height: 12px;
-  flex-shrink: 0;
-  color: var(--muted);
-  transition: transform 0.12s;
+.tl-row:hover,
+.tl-row[aria-expanded='true'] {
+  background: #eef3f1;
 }
-.step[open] .step-title > svg {
-  transform: rotate(90deg);
+.tl-st {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
 }
-.step-title span {
+.tl-st svg {
+  width: 13px;
+  height: 13px;
+  color: var(--teal);
+}
+.tl-st .dot {
+  width: 7px;
+  height: 7px;
+}
+.tl-name,
+.tl-arg {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.step-title small {
-  margin-left: auto;
-  flex-shrink: 0;
+.tl-name {
+  color: var(--ink);
 }
-.step .a.md {
-  padding: 2px 12px 10px 29px;
-  font-size: 13px;
+.tl-arg {
+  color: var(--muted);
 }
-.tools details + details {
-  border-top: 1px solid var(--line);
+/* A path is cut at its start, so the file name stays in view. */
+.tl-arg.path {
+  direction: rtl;
+  text-align: left;
 }
-.tools details[open] > summary {
+.tl-arg.path > bdi {
+  direction: ltr;
+}
+.tl-row::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  justify-self: center;
+  border: solid #9aa8a5;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+  transition: transform 0.12s;
+}
+.tl-row[aria-expanded='true']::after {
+  transform: rotate(45deg);
+}
+.tl-row[data-status='failed'] :is(.tl-st svg, .tl-name) {
+  color: var(--red);
+}
+.tl-row[data-status='running'] .tl-name {
+  color: var(--teal);
+}
+.tl-row:is([data-status='declined'], [data-status='cancelled']) .tl-st svg {
+  color: var(--muted);
+}
+.tl-stat {
+  margin-left: 6px;
+  font-size: 11.5px;
+}
+.tl-stat b {
+  font-weight: 500;
+}
+.tl-stat .add {
+  color: var(--teal);
+}
+.tl-stat .del {
+  color: var(--red);
+}
+.a.md.tl-note {
+  margin: 4px 0 6px;
+  font-size: 13.5px;
+  color: #4d5f5a;
+}
+/* The open row's input and result. */
+.tl-detail {
+  min-width: 0;
+  margin: 2px 0 8px 24px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: white;
+  overflow: hidden;
+}
+.td-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 2px 3px 2px 10px;
+  border-bottom: 1px solid var(--line);
   background: var(--paper);
+  font: 12px ui-monospace, monospace;
 }
-.tools pre {
+.td-head b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.td-status {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.td-status.bad {
+  color: var(--red);
+}
+.td-head button.icon {
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  color: var(--muted);
+}
+.td-head button.icon svg {
+  width: 14px;
+  height: 14px;
+}
+.td-k {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 7px 10px 2px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.td-size {
+  font: 11px ui-monospace, monospace;
+  color: #8a9794;
+}
+.td-k button.small {
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+.td-pre,
+.td-long pre {
+  margin: 0;
+  padding: 4px 10px 8px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  font: 12px/1.6 ui-monospace, monospace;
+  color: #2d3b38;
+}
+.td-pre,
+.td-long {
+  max-height: 320px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.td-in {
+  max-height: 140px;
+}
+.td-gap {
+  padding: 4px 10px;
+  border-block: 1px dashed var(--line);
+  background: var(--paper);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.td-empty {
+  padding: 2px 10px 9px;
+  font-size: 12px;
+  color: #8a9794;
+}
+.td-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 4px 10px 6px;
+  list-style: none;
+}
+.td-chips li {
+  min-width: 0;
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  background: var(--paper);
+  font: 12px/1.6 ui-monospace, monospace;
+  overflow-wrap: anywhere;
+}
+.td-diff + .td-diff {
+  border-top: 1px solid var(--line);
+}
+.df-head {
+  display: flex;
+  gap: 8px;
+  padding: 6px 10px 2px;
+  font: 12px ui-monospace, monospace;
+}
+.df-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.df-body {
   max-height: 240px;
   overflow: auto;
-  font: 12px/1.6 ui-monospace, monospace;
-  padding: 10px 12px;
-  margin: 0;
+  overscroll-behavior: contain;
+  padding: 2px 0 6px;
+  font: 12px/1.65 ui-monospace, monospace;
+}
+.df-line {
+  padding: 0 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #4d5f5a;
+}
+.df-line.add {
+  background: var(--soft);
+  color: #0d4f42;
+}
+.df-line.del {
+  background: #f8ebe8;
+  color: #8a2e24;
+}
+.df-line.hunk {
+  color: #8a9794;
+}
+:is(.td-pre, .td-long, .df-body):focus-visible {
+  outline: 2px solid #379883;
+  outline-offset: -2px;
+}
+@media (pointer: coarse) {
+  .tl-row {
+    min-height: 40px;
+  }
+  .proc-head {
+    min-height: 36px;
+  }
+  .td-head button.icon {
+    width: 36px;
+    height: 36px;
+  }
+}
+@media (max-width: 640px) {
+  .tl-detail {
+    margin-left: 0;
+  }
 }
 .bottom {
   padding: 8px 16px max(10px, env(safe-area-inset-bottom));

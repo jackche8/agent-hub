@@ -1178,15 +1178,13 @@ async def test_reply_rendering(page, paths, console):
     gaps = body.locator(".img-gap > span")
     await expect(gaps).to_have_text(["http://img.test/old.png", "data:image/png;base64,AAAA", "x"])
     assert not [u for u in fetched if u.startswith("http://img.test") or u.endswith("/x")]
-    # A replaced candidate message is a step, not a tool call.
-    shown = turn.locator(".tools .step")
-    await expect(shown.locator("summary")).to_have_text(
-        re.compile(r"^\s*先看看 样式\s*过程消息\s*$")
-    )
-    await expect(shown).not_to_contain_text("message")
-    assert "M14.7 6.3" not in await shown.locator("summary").inner_html()
-    await shown.locator("summary").click()
-    await expect(shown.locator(".a.md strong")).to_have_text("样式")
+    # A replaced candidate message is text in the trace, not a tool call; the finished
+    # call sits in a closed process card before the answer.
+    note = turn.locator(".trace > .tl-note")
+    await expect(note.locator("strong")).to_have_text("样式")
+    await expect(note).not_to_contain_text("message")
+    await expect(turn.locator(".proc-head")).to_have_text(re.compile(r"^\s*执行过程\s*工具 1\s*$"))
+    await expect(turn.locator(".proc-head")).to_have_attribute("aria-expanded", "false")
     # Copy keeps the original Markdown; the code button copies only the code.
     await turn.hover()
     await turn.get_by_role("button", name="复制", exact=True).click()
@@ -1261,9 +1259,10 @@ async def test_streaming_turn(page, paths, console):
         first = "## 进展\n第一段\n\n```py\nx = 1\n```"
         store.progress(live, answer=first, trace=[running])
         await expect(turn.locator(".a.md h2")).to_have_text("进展")
-        await expect(turn.locator(".tool-title small.run")).to_have_text("运行中")
+        await expect(turn.locator(".proc.live .proc-live")).to_have_text("运行中")
+        await expect(turn.locator(".a.pending")).to_have_count(0)
         await expect(turn.locator(".caret")).to_have_count(1)
-        await turn.locator(".tool-title").click()
+        await turn.locator(".tl-row").click()
         # Nothing new: the running turn is not repainted, so a selection and the focus in it stay.
         held = """id => {
           const p = document.querySelector(`.turn[data-turn="${id}"] > .a.md p`)
@@ -1286,15 +1285,15 @@ async def test_streaming_turn(page, paths, console):
         await requests(page, live, 2)
         assert await page.evaluate(held, live) == [True, "第一段", True, True]
         # Older data without entry ids: a message inserted before the open tool call leaves the
-        # call open and the message closed. The reply grows below the selected paragraph.
+        # call open. The reply grows below the selected paragraph.
         step = {**STEP, "arguments": "", "output": "换个思路"}
         finished_call = {**running, "status": "completed", "output": "2: b"}
         store.progress(live, answer=first + "\n\n- 第二段", trace=[step, finished_call])
-        await expect(turn.locator(".a.md li")).to_have_text("第二段")
-        await expect(turn.locator(".tool-title small")).to_have_text("完成")
-        opened = "d => d.open"
-        assert await turn.locator(".tools > details.step").evaluate(opened) is False
-        assert await turn.locator(".tools > details:not(.step)").evaluate(opened) is True
+        await expect(turn.locator(":scope > .a.md li")).to_have_text("第二段")
+        await expect(turn.locator(".tl-row")).to_have_attribute("data-status", "completed")
+        await expect(turn.locator(".trace > .tl-note")).to_have_text("换个思路")
+        await expect(turn.locator(".tl-row")).to_have_attribute("aria-expanded", "true")
+        await expect(turn.locator(".tl-detail .td-out")).to_have_text("2: b")
         assert (await page.evaluate(held, live))[:3] == [True, "第一段", True]
         await expect(turn.locator(".caret")).to_have_count(1)
         # Reduced motion: the running light still breathes, the cursor stops blinking.
@@ -1317,7 +1316,7 @@ async def test_streaming_turn(page, paths, console):
         assert selected
         await page.locator("#thread").evaluate("el => (el.scrollTop = 0)")
         store.progress(live, answer=first + "\n\n- 第二段\n- 第三段", trace=[step, finished_call])
-        await expect(turn.locator(".a.md li")).to_have_count(2)
+        await expect(turn.locator(":scope > .a.md li")).to_have_count(2)
         assert await page.locator("#thread").evaluate("el => el.scrollTop") == 0
         same = 'id => window.earlier === document.querySelector(`.turn[data-turn="${id}"]`)'
         assert await page.evaluate(same, done)
@@ -1325,7 +1324,7 @@ async def test_streaming_turn(page, paths, console):
         # At the bottom, the view follows the reply.
         await page.locator("#thread").evaluate("el => (el.scrollTop = el.scrollHeight)")
         store.progress(live, answer=first + "\n\n- 第二段\n- 第三段\n- 第四段", trace=[])
-        await expect(turn.locator(".a.md li")).to_have_count(3)
+        await expect(turn.locator(":scope > .a.md li")).to_have_count(3)
         follows = "el => el.scrollHeight - el.scrollTop - el.clientHeight < 120"
         assert await page.locator("#thread").evaluate(follows)
         # While the turn runs, polls read the agent list only; the stream alone reads the turn.
@@ -1526,21 +1525,18 @@ async def test_live_patching(page, paths, console):
           getSelection().toString(), document.activeElement.matches('.code-copy')]"""
         call = {**TOOL, "id": "call-1", "status": "completed", "arguments": "ls", "output": "a"}
         store.progress(live, answer=answer, trace=[call])
-        await expect(turn.locator(".tools > details")).to_have_count(1)
+        await expect(turn.locator(".trace .tl-row")).to_have_count(1)
         assert await page.evaluate(held, live) == [True, "第一段", True]
 
-        # Open state follows the entry id: a message placed before the open one leaves it open.
-        later = {**STEP, "id": "msg-b", "arguments": "", "output": "乙的说明"}
-        earlier = {**STEP, "id": "msg-a", "arguments": "", "output": "甲的说明"}
-        store.progress(live, answer=answer, trace=[call, later])
-        steps = turn.locator(".tools > details.step")
-        await expect(steps).to_have_count(1)
-        await steps.locator("summary").click()
-        store.progress(live, answer=answer, trace=[call, earlier, later])
-        await expect(steps).to_have_count(2)
-        opened = "d => d.open"
-        assert await steps.filter(has_text="乙的说明").evaluate(opened) is True
-        assert await steps.filter(has_text="甲的说明").evaluate(opened) is False
+        # Open state follows the entry id: a call placed before the open one leaves it open.
+        await turn.locator(".tl-row").click()
+        earlier = {**TOOL, "id": "call-0", "status": "completed", "arguments": "pwd", "output": "/"}
+        store.progress(live, answer=answer, trace=[earlier, call])
+        rows = turn.locator(".tl-row")
+        await expect(rows).to_have_count(2)
+        await expect(rows.filter(has_text="ls")).to_have_attribute("aria-expanded", "true")
+        await expect(rows.filter(has_text="pwd")).to_have_attribute("aria-expanded", "false")
+        await expect(turn.locator(".tl-detail .td-out")).to_have_text("a")
 
         # A long reply: text that arrives within the parse pause shows once the pause is over,
         # even when nothing else changes.
@@ -1583,5 +1579,179 @@ async def test_live_patching(page, paths, console):
         store.finish(live, "completed")
         await expect(page.locator(".turn.live")).to_have_count(0)
         await expect(body).to_contain_text("尾段三")
+    finally:
+        store.close()
+
+
+async def expanded(heads, *states):
+    """Each card head's open state, in order."""
+    await expect(heads).to_have_count(len(states))
+    for head, state in zip(await heads.all(), states, strict=True):
+        await expect(head).to_have_attribute("aria-expanded", state)
+
+
+async def test_process_cards(page, paths, console):
+    """The trace as process cards (decision #24): grouping and counts, results only after a row
+    opens, one open row per turn, long output cut, live cards open, and the reader's choices
+    kept through live updates and full repaints."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Tracer"))["agent_id"]
+    text = json.dumps({"content": [{"type": "text", "text": "第一行\n第二行"}]})
+    read = {"kind": "mcpToolCall", "id": "r1", "server": "fs", "tool": "read_text_file"}
+    read |= {"status": "completed", "arguments": '{"path": "src/app.js"}', "output": text}
+    broken = {"kind": "mcpToolCall", "id": "r2", "server": "pw", "tool": "browser_navigate"}
+    broken |= {"status": "failed", "arguments": '{"url": "http://localhost:9/x"}'}
+    broken["output"] = '{"message": "连接被拒绝"}'
+    asked = json.dumps({"type": "search", "query": "甲", "queries": ["甲", "乙"]})
+    search = {"kind": "webSearch", "id": "w1", "tool": "webSearch", "status": "completed"}
+    search |= {"arguments": asked, "output": ""}
+    note = {**STEP, "id": "n1", "arguments": "", "output": "中途**说明**"}
+    diff = [
+        {"path": "web/app.js", "kind": {"type": "update"}, "diff": "@@ -1 +1,2 @@\n-旧\n+新\n+加"}
+    ]
+    change = {"kind": "fileChange", "id": "f1", "tool": "fileChange", "status": "completed"}
+    change |= {"arguments": "", "output": json.dumps(diff)}
+    lines = "\n".join(f"PASSED case[{i:04d}]" for i in range(4213))
+    script = "/bin/bash -lc 'set -o pipefail\npytest -q'"
+    long = {**TOOL, "id": "c1", "status": "completed", "arguments": script, "output": lines}
+    store = Sessions(paths)
+    try:
+        done = finished(
+            store, aid, "看看", "## 结论\n完成", trace=[read, broken, search, note, change, long]
+        )
+        with store.write():
+            live = store.reserve(aid, "继续", "send", source="console")
+        await page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=console)
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{done}"]')
+        # Calls in a row share a card; the message ends it; the answer comes last.
+        heads = turn.locator(".proc-head")
+        await expect(heads).to_have_text(
+            [
+                re.compile(r"^\s*执行过程\s*工具 3\s*1 失败\s*$"),
+                re.compile(r"^\s*执行过程\s*工具 2\s*$"),
+            ]
+        )
+        await expect(turn.locator(".trace > *")).to_have_class(
+            [re.compile("proc"), re.compile("tl-note"), re.compile("proc")]
+        )
+        await expect(turn.locator(".trace > .tl-note strong")).to_have_text("说明")
+        assert await turn.evaluate(
+            "t => t.querySelector('.trace').nextElementSibling.matches('.a.md')"
+        )
+        # A finished turn's cards are closed, and no result is in the page.
+        for head in await heads.all():
+            await expect(head).to_have_attribute("aria-expanded", "false")
+        await expect(turn.locator(".tl-detail")).to_have_count(0)
+        for hidden in ("第二行", "连接被拒绝", "PASSED"):
+            assert hidden not in await turn.evaluate("t => t.innerHTML"), hidden
+        # Rows: status, name and a one-line summary.
+        first = turn.locator(".proc").first
+        await heads.first.click()
+        rows = first.locator(".tl-row")
+        await expect(rows.locator(".tl-name")).to_have_text(
+            ["read_text_file", "browser_navigate", "搜索"]
+        )
+        await expect(rows.locator(".tl-arg")).to_have_text(
+            ["src/app.js", "http://localhost:9/x", "甲 · 乙"]
+        )
+        await expect(rows.nth(1)).to_have_attribute("data-status", "failed")
+        await expect(turn.locator(".proc").nth(1).locator(".tl-row").first).to_be_hidden()
+        # A row opens its input and result; one row per turn is open.
+        await rows.nth(1).click()
+        detail = turn.locator(".tl-detail")
+        await expect(detail.locator(".td-head")).to_contain_text("pw · browser_navigate失败")
+        await expect(detail.locator(".td-k")).to_have_text(
+            ["输入", re.compile(r"^错误\s*3 行 · \d+ B$")]
+        )
+        await expect(detail.locator(".td-out")).to_contain_text("连接被拒绝")
+        await rows.first.click()
+        await expect(detail).to_have_count(1)
+        await expect(rows.nth(1)).to_have_attribute("aria-expanded", "false")
+        await expect(detail.locator(".td-out")).to_have_text("第一行\n第二行")
+        # Keyboard: Enter opens a row, Space closes it, the focus stays on it.
+        await rows.nth(2).focus()
+        await page.keyboard.press("Enter")
+        await expect(detail.locator(".td-chips li")).to_have_text(["甲", "乙"])
+        await page.keyboard.press("Space")
+        await expect(detail).to_have_count(0)
+        await expect(rows.nth(2)).to_be_focused()
+        # A file change shows its diff and counts.
+        second = turn.locator(".proc").nth(1)
+        await heads.nth(1).click()
+        await expect(second.locator(".tl-arg").first).to_have_text("app.js+2 −1")
+        await second.locator(".tl-row").first.click()
+        await expect(detail.locator(".df-line.add")).to_have_text(["+新", "+加"])
+        await expect(detail.locator(".df-line.del")).to_have_text(["-旧"])
+        # Long output: the first 150 and last 50 lines, at its end, until 显示全部.
+        cmd = second.locator(".tl-row").nth(1)
+        await expect(cmd.locator(".tl-arg")).to_have_text("pytest -q")
+        await cmd.click()
+        out = detail.locator(".td-out")
+        await expect(out.locator(".td-gap")).to_have_text("中间 4,013 行未显示")
+        await expect(detail.locator(".td-k").last).to_contain_text("4,213 行")
+        shown = await out.evaluate(
+            "o => [o.textContent.split('\\n').length, o.scrollTop > 0 && o.scrollHeight - o.scrollTop - o.clientHeight < 24, o.clientHeight]"
+        )
+        assert shown[0] < 210 and shown[1] and shown[2] <= 320, shown
+        assert (
+            "case[0149]" in await out.text_content()
+            and "case[2000]" not in await out.text_content()
+        )
+        await detail.get_by_role("button", name="显示全部").click()
+        await expect(out).to_contain_text("PASSED case[2000]")
+        await expect(out).to_be_focused()
+        await expect(detail.get_by_role("button", name="显示全部")).to_have_count(0)
+        await detail.get_by_role("button", name="复制全部结果").click()
+        await expect(page.locator("#toast")).to_have_text(re.compile(r"^已复制 \d+\.\d KB$"))
+        assert await page.evaluate("navigator.clipboard.readText()") == lines
+        await heads.first.click()
+        await expect(heads.first).to_have_attribute("aria-expanded", "false")
+
+        # Live turn: 正在处理… until the first row; the card at the live end is open.
+        now = page.locator(f'.turn[data-turn="{live}"]')
+        await expect(now.locator(".a.pending")).to_have_text("正在处理…")
+        a = {**TOOL, "id": "a", "status": "completed", "arguments": "ls", "output": "x"}
+        store.progress(live, answer="", trace=[a])
+        await expect(now.locator(".proc-head")).to_have_attribute("aria-expanded", "true")
+        await expect(now.locator(".a.pending")).to_have_count(0)
+        b = {**TOOL, "id": "b", "status": "running", "arguments": "make", "output": "第一段"}
+        store.progress(live, answer="", trace=[a, {**STEP, "id": "m", "output": "接着编译"}, b])
+        cards = now.locator(".proc")
+        await expanded(cards.locator(".proc-head"), "false", "true")
+        await expect(cards.nth(1).locator(".proc-live")).to_have_text("运行中")
+        # An open detail and a focused row stay through live updates; a card the reader opened
+        # stays open.
+        await cards.nth(1).locator(".tl-row").click()
+        await cards.first.locator(".proc-head").click()
+        await now.locator(".tl-row[data-status=running]").evaluate(
+            "r => { window.keptRow = r; r.focus() }"
+        )
+        store.progress(
+            live,
+            answer="",
+            trace=[a, {**STEP, "id": "m", "output": "接着编译"}, {**b, "output": "第一段\n第二段"}],
+        )
+        await expect(now.locator(".tl-detail .td-out")).to_have_text("第一段\n第二段")
+        await expect(now.locator(".tl-detail .td-k").last).to_contain_text("输出（进行中）")
+        assert await page.evaluate(
+            "window.keptRow === document.activeElement && window.keptRow.isConnected"
+        )
+        await expanded(cards.locator(".proc-head"), "true", "true")
+        # When the turn ends its live card closes; the reader's choices stay, here and in the
+        # finished turn above, through the full repaint.
+        store.finish(
+            live,
+            "completed",
+            answer="好",
+            trace=[a, {**STEP, "id": "m", "output": "接着编译"}, {**b, "status": "completed"}],
+        )
+        await expect(page.locator(".turn.live")).to_have_count(0)
+        await expanded(cards.locator(".proc-head"), "true", "false")
+        await expanded(heads, "false", "true")
+        await expect(turn.locator(".tl-detail .td-out")).to_contain_text("PASSED case[2000]")
+        await page.set_viewport_size({"width": 390, "height": 844})
+        assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert await page.locator("#thread").evaluate("el => el.scrollWidth <= el.clientWidth")
     finally:
         store.close()

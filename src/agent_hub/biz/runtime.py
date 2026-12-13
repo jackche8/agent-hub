@@ -82,6 +82,8 @@ async def verify_file_tools(store: Sessions, plan: Plan) -> list[str]:
     try:
         names = await discover("myai_tools", spec)
     except HubError as exc:
+        if exc.code == "SERVICE_DRAINING":
+            raise
         store.clear_probe("myai_tools", digest)
         plan.file_tools = "mcp_unverified"
         return plan_warnings(plan, probe_error=str(exc))

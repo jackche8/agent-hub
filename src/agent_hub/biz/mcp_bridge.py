@@ -3,8 +3,10 @@
 import asyncio
 import json
 import math
+import signal
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
 
 import httpx
@@ -12,6 +14,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 
 from ..logic.common import Engine, HubError, Object
+from ..logic.subproc import release_owned_pgid, signal_owned_pgid, spawn_async
 from .service import AgentOp, HubOp, McpOp, SessionOp
 
 DEFAULT_PORT = 4320
@@ -90,11 +93,12 @@ def _parse_json_response(resp: httpx.Response) -> Object:
 
 async def _default_start_service() -> None:
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await spawn_async(
             "systemctl",
             "--user",
             "start",
             "agent-hub.service",
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -102,12 +106,23 @@ async def _default_start_service() -> None:
         raise HubError(
             "SERVICE_UNREACHABLE", f"无法自动拉起 agent-hub.service ({type(exc).__name__})"
         ) from exc
+    pgid = proc.pid
     try:
         _, stderr = await asyncio.wait_for(proc.communicate(), timeout=_SYSTEMCTL_TIMEOUT)
     except TimeoutError as exc:
-        proc.kill()
+        signal_owned_pgid(pgid, signal.SIGKILL)
+        with suppress(ProcessLookupError):
+            proc.kill()
         await proc.wait()
         raise HubError("SERVICE_UNREACHABLE", "自动拉起 agent-hub.service 超时") from exc
+    finally:
+        if proc.returncode is None:
+            signal_owned_pgid(pgid, signal.SIGKILL)
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+        signal_owned_pgid(pgid, 0)
+        release_owned_pgid(pgid)
     if proc.returncode != 0:
         detail = stderr.decode("utf-8", errors="replace").strip()
         msg = (

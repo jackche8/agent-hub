@@ -337,20 +337,36 @@ class Service:
         """Bounded 2-round verification matching Runner.prepare_and_run_turn; zero await after final check."""
         current_digest = verified_myai_digest
         for attempt in range(2):
+            self.runner.require_not_draining()
             plan = plan_for(self.store, get_agent())
             digest = spec_digest(plan.servers["myai_tools"]) if plan.mcp_only else None
             warnings: list[str] = []
             probed = False
-            if full_verify:
-                warnings = await verify_file_tools(self.store, plan)
-                current_digest = digest
-                probed = True
-            elif plan.mcp_only and digest != current_digest:
-                await require_files(plan, self.store)
-                current_digest = digest
-                probed = True
-            elif not plan.mcp_only:
-                current_digest = None
+            try:
+                if full_verify:
+                    warnings = await _await_cancellable(
+                        verify_file_tools(self.store, plan),
+                        self.runner.shutdown_event,
+                    )
+                    current_digest = digest
+                    probed = True
+                elif plan.mcp_only and digest != current_digest:
+                    await _await_cancellable(
+                        require_files(plan, self.store),
+                        self.runner.shutdown_event,
+                    )
+                    current_digest = digest
+                    probed = True
+                elif not plan.mcp_only:
+                    current_digest = None
+            except asyncio.CancelledError:
+                if self.runner.shutting_down:
+                    raise HubError("SERVICE_DRAINING", "服务正在停机，已中止工具探测") from None
+                raise
+            except HubError as exc:
+                if self.runner.shutting_down or exc.code == "SERVICE_DRAINING":
+                    raise HubError("SERVICE_DRAINING", "服务正在停机，已中止工具探测") from exc
+                raise
 
             self.runner.require_not_draining()
             if not probed:

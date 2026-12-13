@@ -25,7 +25,10 @@ from ..logic.backends.base import (
     TraceSpliceOp,
     diff_trace_splice,
 )
-from ..logic.backends.rpc import (
+from ..logic.common import Engine, HubError, Object
+from ..logic.sessions import Sessions
+from ..logic.sessions import now as sessions_now
+from ..logic.subproc import (
     clear_loop_shutdown_deadline,
     drain_cleanups,
     get_loop_reap_deadline,
@@ -35,9 +38,6 @@ from ..logic.backends.rpc import (
     set_loop_shutdown_deadline,
     signal_owned_pgid,
 )
-from ..logic.common import Engine, HubError, Object
-from ..logic.sessions import Sessions
-from ..logic.sessions import now as sessions_now
 from ..logic.tool_policy import Plan, spec_digest
 from ..logic.workspace import (
     BUDGET_SEC,
@@ -105,6 +105,10 @@ async def _await_cancellable[T](coro: Awaitable[T], cancel_event: asyncio.Event)
             await main
         raise asyncio.CancelledError()
     finally:
+        if not main.done():
+            main.cancel()
+            with suppress(BaseException):
+                await main
         if not watcher.done():
             watcher.cancel()
         with suppress(asyncio.CancelledError):
@@ -2317,8 +2321,11 @@ class Runner:
 
             async def _converge_idle_and_closes() -> None:
                 await self.evict_all_idle()
-                while self._bg_close_tasks:
-                    await asyncio.gather(*list(self._bg_close_tasks), return_exceptions=True)
+                while True:
+                    pending = [t for t in list(self._bg_close_tasks) if not t.done()]
+                    if not pending:
+                        break
+                    await asyncio.gather(*pending, return_exceptions=True)
 
             waiters: list[Awaitable[Any]] = [
                 _converge_turns(),

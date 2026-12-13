@@ -7,8 +7,14 @@ from contextlib import suppress
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from .backends.rpc import register_owned_pgid, release_owned_pgid, signal_owned_pgid
 from .common import HubError
+from .subproc import (
+    await_or_shutdown,
+    is_loop_shutting_down,
+    release_owned_pgid,
+    signal_owned_pgid,
+    spawn_async,
+)
 
 
 def directory(raw: str) -> Path:
@@ -30,7 +36,7 @@ async def choose_directory(start: Path) -> str:
     binary = shutil.which("zenity")
     if not binary:
         raise HubError("PICKER", "本机没有可用的目录选择器，请直接填写绝对路径")
-    proc = await asyncio.create_subprocess_exec(
+    proc = await spawn_async(
         binary,
         "--file-selection",
         "--directory",
@@ -39,12 +45,14 @@ async def choose_directory(start: Path) -> str:
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
     )
     pgid = proc.pid
-    register_owned_pgid(pgid)
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), 120)
+        out, _ = await await_or_shutdown(asyncio.wait_for(proc.communicate(), 120))
+    except asyncio.CancelledError:
+        if is_loop_shutting_down():
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止目录选择") from None
+        raise
     finally:
         if proc.returncode is None:
             signal_owned_pgid(pgid, signal.SIGKILL)

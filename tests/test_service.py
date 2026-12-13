@@ -3007,260 +3007,8 @@ async def test_r5_pgid_ownership_and_esrch_no_reuse_miskill(monkeypatch):
     assert calls == [(pgid_b, 0), (pgid_b, signal.SIGTERM), (pgid_b, 0)]
 
 
-async def test_r6_s1_interrupt_active_agy_plus_codex_probe_under_5s(paths, tmp_path, monkeypatch):
-    import sys
-    import time
-
-    from conftest import start_test_serve
-
-    from agent_hub.logic.sessions import Sessions
-
-    bin_dir = tmp_path / "r6_s1_bin"
-    md = tmp_path / "r6_s1_m"
-    bin_dir.mkdir()
-    md.mkdir()
-
-    fake_agy = bin_dir / "agy"
-    fake_agy.write_text(
-        f"#!{sys.executable} -B\n"
-        "import json, os, signal, sys, time\n"
-        "from pathlib import Path\n"
-        "md = Path(os.environ['R6_S1_DIR'])\n"
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "sid = f's-{os.getpid()}'\n"
-        "def emit(o): print(json.dumps({'jsonrpc': '2.0', **o}), flush=True)\n"
-        "for raw in sys.stdin:\n"
-        "    req = json.loads(raw); mid = req.get('id'); m = req.get('method')\n"
-        "    if m == 'initialize': emit({'id': mid, 'result': {'protocolVersion': 1}})\n"
-        "    elif m == 'session/new': emit({'id': mid, 'result': {'sessionId': sid}})\n"
-        "    elif m == 'session/set_model': emit({'id': mid, 'result': {}})\n"
-        "    elif m == 'session/prompt':\n"
-        "        (md / 'agy.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
-        "        emit({'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'p-s1'}}}})\n"
-        "        (md / 'agy-started').touch()\n"
-        "    elif m == 'session/cancel':\n"
-        "        (md / 'agy-cancel-seen').touch()\n"
-        "time.sleep(60)\n",
-        encoding="utf-8",
-    )
-    fake_agy.chmod(0o700)
-
-    fake_codex = bin_dir / "codex"
-    fake_codex.write_text(
-        f"#!{sys.executable} -B\n"
-        "import json, os, signal, sys, time\n"
-        "from pathlib import Path\n"
-        "md = Path(os.environ['R6_S1_DIR'])\n"
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "for raw in sys.stdin:\n"
-        "    req = json.loads(raw)\n"
-        "    if req.get('method') == 'initialize':\n"
-        "        print(json.dumps({'id': req['id'], 'result': {}}), flush=True)\n"
-        "    elif req.get('method') == 'model/list':\n"
-        "        (md / 'codex.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
-        "time.sleep(60)\n",
-        encoding="utf-8",
-    )
-    fake_codex.chmod(0o700)
-
-    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
-    monkeypatch.setenv("R6_S1_DIR", str(md))
-
-    proc, port = start_test_serve(paths)
-    pids: list[int] = []
-    try:
-        async with httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=15.0
-        ) as http:
-            r1 = (
-                await http.post(
-                    "/api/agent/run",
-                    json={"backend": "agy", "params": {"prompt": "first", "wait": False}},
-                )
-            ).json()
-            aid, tid = r1["agent_id"], r1["turn_id"]
-            await _r2_wait_until((md / "agy-started").exists, timeout=4.0)
-            agy_pid = int((md / "agy.pid").read_text().strip())
-            pids.append(agy_pid)
-
-            # Fire interrupt=True (starts 5s user cancel_task & holds HTTP open in acquire_turn) + Codex probe.
-            int_task = asyncio.create_task(
-                http.post(
-                    "/api/agent/send",
-                    json={
-                        "backend": "agy",
-                        "params": {"agent_id": aid, "prompt": "second", "interrupt": True},
-                    },
-                )
-            )
-            probe_task = asyncio.create_task(
-                http.post("/api/hub/models", json={"backend": "codex"})
-            )
-            await _r2_wait_until(
-                lambda: (md / "agy-cancel-seen").exists() and (md / "codex.pid").exists(),
-                timeout=4.0,
-            )
-            codex_pid = int((md / "codex.pid").read_text().strip())
-            pids.append(codex_pid)
-
-            t0 = time.monotonic()
-            proc.terminate()
-            rc = await asyncio.to_thread(proc.wait, 6.0)
-            elapsed = time.monotonic() - t0
-            assert rc in (0, -15)
-            assert 2.8 <= elapsed < 4.5, f"R6 S1 shutdown took {elapsed:.3f}s"
-
-            int_res, _ = await asyncio.gather(int_task, probe_task, return_exceptions=True)
-            if isinstance(int_res, httpx.Response):
-                assert int_res.status_code == 503
-                assert int_res.json()["error"]["code"] == "SERVICE_DRAINING"
-            for p in pids:
-                assert not _r4_pid_or_pgid_alive(p), f"pid/pgid {p} leaked in R6 S1"
-
-        check = Sessions(paths)
-        try:
-            row = check.turn(aid, tid)
-            assert row["status"] == "error"
-            assert row["error"]["code"] == "DAEMON_RESTARTED"
-            assert row["answer"] == "p-s1"
-            assert len(check.messages(aid, None, None, 20, False)["items"]) == 1
-        finally:
-            check.close()
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
-        for p in pids:
-            for fn in (os.killpg, os.kill):
-                try:
-                    fn(p, 9)
-                except ProcessLookupError:
-                    pass
-
-
-async def test_r6_s2_codex_rollback_blocked_in_thread_fork_under_5s(paths, tmp_path, monkeypatch):
-    import sys
-    import time
-
-    from conftest import start_test_serve
-
-    from agent_hub.logic.sessions import Sessions
-
-    bin_dir = tmp_path / "r6_s2_bin"
-    md = tmp_path / "r6_s2_m"
-    bin_dir.mkdir()
-    md.mkdir()
-
-    fake_codex = bin_dir / "codex"
-    fake_codex.write_text(
-        f"#!{sys.executable} -B\n"
-        "import json, os, signal, sys, time\n"
-        "from pathlib import Path\n"
-        "md = Path(os.environ['R6_S2_DIR'])\n"
-        "tid = f'thr-{os.getpid()}'\n"
-        "n = 0\n"
-        "hang_fork = False\n"
-        "def emit(o): print(json.dumps(o), flush=True)\n"
-        "for raw in sys.stdin:\n"
-        "    req = json.loads(raw); mid = req.get('id'); m = req.get('method'); p = req.get('params') or {}\n"
-        "    if m == 'initialize': emit({'id': mid, 'result': {}})\n"
-        "    elif m == 'thread/start': emit({'id': mid, 'result': {'thread': {'id': tid}, 'sandbox': {'type': 'workspaceWrite'}}})\n"
-        "    elif m == 'thread/resume':\n"
-        "        tid = p.get('threadId') or tid\n"
-        "        emit({'id': mid, 'result': {'thread': {'id': tid}, 'sandbox': {'type': 'workspaceWrite'}}})\n"
-        "    elif m == 'turn/start':\n"
-        "        n += 1; turn_id = f'nat-{os.getpid()}-{n}'\n"
-        "        emit({'id': mid, 'result': {'turn': {'id': turn_id}}})\n"
-        "        emit({'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': turn_id}}})\n"
-        "        emit({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': turn_id, 'status': 'completed', 'items': [{'type': 'agentMessage', 'id': f'm{n}', 'phase': 'final_answer', 'text': f'ans-{n}'}]}}})\n"
-        "    elif m == 'thread/fork':\n"
-        "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "        hang_fork = True\n"
-        "        (md / 'fork.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
-        "if hang_fork:\n"
-        "    time.sleep(60)\n",
-        encoding="utf-8",
-    )
-    fake_codex.chmod(0o700)
-    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
-    monkeypatch.setenv("R6_S2_DIR", str(md))
-
-    proc, port = start_test_serve(paths)
-    fork_pids: list[int] = []
-    try:
-        async with httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=15.0
-        ) as http:
-            r1 = (
-                await http.post(
-                    "/api/agent/run",
-                    json={"backend": "codex", "params": {"prompt": "one", "wait": True}},
-                )
-            ).json()
-            assert r1["status"] == "completed", r1
-            aid, t1 = r1["agent_id"], r1["turn_id"]
-            r2 = (
-                await http.post(
-                    "/api/agent/send",
-                    json={
-                        "backend": "codex",
-                        "params": {"agent_id": aid, "prompt": "two", "wait": True},
-                    },
-                )
-            ).json()
-            assert r2["status"] == "completed"
-            t2 = r2["turn_id"]
-            orig_sid = (
-                await http.post(
-                    "/api/agent/get", json={"backend": "codex", "params": {"agent_id": aid}}
-                )
-            ).json()["active_session_id"]
-
-            rb_task = asyncio.create_task(
-                http.post(
-                    "/api/session/rollback",
-                    json={"backend": "codex", "params": {"agent_id": aid, "turn_id": t2}},
-                )
-            )
-            await _r2_wait_until((md / "fork.pid").exists, timeout=4.0)
-            fpid = int((md / "fork.pid").read_text().strip())
-            fork_pids.append(fpid)
-
-            t0 = time.monotonic()
-            proc.terminate()
-            rc = await asyncio.to_thread(proc.wait, 6.0)
-            elapsed = time.monotonic() - t0
-            assert rc in (0, -15)
-            assert 2.8 <= elapsed < 4.5, f"R6 S2 rollback shutdown took {elapsed:.3f}s"
-
-            rb_resp = await rb_task
-            assert rb_resp.status_code == 503, rb_resp.text
-            assert rb_resp.json()["error"]["code"] == "SERVICE_DRAINING"
-            assert not _r4_pid_or_pgid_alive(fpid), f"thread/fork Codex {fpid} leaked"
-
-        # Original session & both turns must remain completely intact.
-        check = Sessions(paths)
-        try:
-            ag = check.agent(aid)
-            assert ag["active_session_id"] == orig_sid
-            items = check.messages(aid, orig_sid, None, 20, False)["items"]
-            assert [it["turn_id"] for it in items] == [t1, t2]
-            assert [it["answer"] for it in items] == ["ans-1", "ans-2"]
-        finally:
-            check.close()
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
-        for p in fork_pids:
-            for fn in (os.killpg, os.kill):
-                try:
-                    fn(p, 9)
-                except ProcessLookupError:
-                    pass
-
-
-async def test_r6_s3_deny_write_git_checks_bounded_on_shutdown(paths, tmp_path, monkeypatch):
+async def test_r6_s1_to_s3_concurrent_shutdown_budget_under_5s(paths, tmp_path, monkeypatch):
+    """Merged R6 S1+S2+S3a+S3b in one real-server shutdown: all 4 converge concurrently in ~3s (<4.5s)."""
     import shutil
     import subprocess
     import sys
@@ -3294,20 +3042,22 @@ async def test_r6_s3_deny_write_git_checks_bounded_on_shutdown(paths, tmp_path, 
         capture_output=True,
     )
 
-    bin_dir = tmp_path / "r6_s3_bin"
-    md = tmp_path / "r6_s3_m"
+    bin_dir = tmp_path / "r6_bin"
+    md = tmp_path / "r6_m"
     bin_dir.mkdir()
     md.mkdir()
 
-    # Wrapper git: slows down ONLY `status` when slow flag file exists (ignores SIGTERM, sleeps 8s).
+    # Fake git: slows down ONLY `status` when slow-git flag exists (ignores SIGTERM, sleeps 8s).
     fake_git = bin_dir / "git"
     fake_git.write_text(
         f"#!{sys.executable} -B\n"
-        "import os, signal, subprocess, sys, time\n"
+        "import os, signal, sys, time\n"
         "from pathlib import Path\n"
-        "md = Path(os.environ['R6_S3_DIR'])\n"
+        "md = Path(os.environ['R6_DIR'])\n"
         "if (md / 'slow-git').exists() and 'status' in sys.argv:\n"
         "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    with open(md / 'slow-git-pids.log', 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'{os.getpid()}\\n')\n"
         "    (md / 'slow-git.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
         "    time.sleep(8)\n"
         f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n",
@@ -3315,12 +3065,13 @@ async def test_r6_s3_deny_write_git_checks_bounded_on_shutdown(paths, tmp_path, 
     )
     fake_git.chmod(0o700)
 
+    # Fake AGY handles S1 (p-s1 + interrupt), S3a (hang_dw), and S3b (finish_dw -> triggers slow-git).
     fake_agy = bin_dir / "agy"
     fake_agy.write_text(
         f"#!{sys.executable} -B\n"
         "import json, os, signal, sys, time\n"
         "from pathlib import Path\n"
-        "md = Path(os.environ['R6_S3_DIR'])\n"
+        "md = Path(os.environ['R6_DIR'])\n"
         "sid = f's-{os.getpid()}'\n"
         "hang = False\n"
         "def emit(o): print(json.dumps({'jsonrpc': '2.0', **o}), flush=True)\n"
@@ -3329,14 +3080,22 @@ async def test_r6_s3_deny_write_git_checks_bounded_on_shutdown(paths, tmp_path, 
         "    if m == 'initialize': emit({'id': mid, 'result': {'protocolVersion': 1}})\n"
         "    elif m == 'session/new': emit({'id': mid, 'result': {'sessionId': sid}})\n"
         "    elif m == 'session/set_model': emit({'id': mid, 'result': {}})\n"
+        "    elif m == 'session/cancel':\n"
+        "        (md / 'agy-cancel-seen').touch()\n"
         "    elif m == 'session/prompt':\n"
         "        txt = ''.join(b.get('text', '') for b in p.get('prompt', []))\n"
-        "        if txt == 'hang_dw':\n"
+        "        if txt == 's1_hang':\n"
         "            signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "            hang = True\n"
-        "            (md / 'agy-hang.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "            (md / 'agy-s1.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "            emit({'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'p-s1'}}}})\n"
+        "            (md / 'agy-s1-up').touch()\n"
+        "        elif txt == 'hang_dw':\n"
+        "            signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "            hang = True\n"
+        "            (md / 'agy-dw.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
         "            emit({'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'partial-dw'}}}})\n"
-        "            (md / 'hang-up').touch()\n"
+        "            (md / 'agy-dw-up').touch()\n"
         "        elif txt == 'finish_dw':\n"
         "            (md / 'slow-git').touch()\n"
         "            emit({'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'full-dw-ans'}}}})\n"
@@ -3347,24 +3106,96 @@ async def test_r6_s3_deny_write_git_checks_bounded_on_shutdown(paths, tmp_path, 
     )
     fake_agy.chmod(0o700)
 
-    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
-    monkeypatch.setenv("R6_S3_DIR", str(md))
+    # Fake Codex handles S1 (blocking model/list probe) and S2 (2 turns + blocking thread/fork).
+    fake_codex = bin_dir / "codex"
+    fake_codex.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R6_DIR'])\n"
+        "tid = f'thr-{os.getpid()}'\n"
+        "n = 0\n"
+        "hang = False\n"
+        "def emit(o): print(json.dumps(o), flush=True)\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw); mid = req.get('id'); m = req.get('method'); p = req.get('params') or {}\n"
+        "    if m == 'initialize': emit({'id': mid, 'result': {}})\n"
+        "    elif m == 'model/list':\n"
+        "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "        hang = True\n"
+        "        (md / 'codex-probe.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    elif m == 'thread/start': emit({'id': mid, 'result': {'thread': {'id': tid}, 'sandbox': {'type': 'workspaceWrite'}}})\n"
+        "    elif m == 'thread/resume':\n"
+        "        tid = p.get('threadId') or tid\n"
+        "        emit({'id': mid, 'result': {'thread': {'id': tid}, 'sandbox': {'type': 'workspaceWrite'}}})\n"
+        "    elif m == 'turn/start':\n"
+        "        n += 1; turn_id = f'nat-{os.getpid()}-{n}'\n"
+        "        emit({'id': mid, 'result': {'turn': {'id': turn_id}}})\n"
+        "        emit({'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': turn_id}}})\n"
+        "        emit({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': turn_id, 'status': 'completed', 'items': [{'type': 'agentMessage', 'id': f'm{n}', 'phase': 'final_answer', 'text': f'ans-{n}'}]}}})\n"
+        "    elif m == 'thread/fork':\n"
+        "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "        hang = True\n"
+        "        (md / 'fork.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "if hang:\n"
+        "    time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o700)
 
-    # --- Subcase 3a: Uncooperative deny_write turn; post-kill git check must NOT add 2.3-8s ---
-    pids_a: list[int] = []
-    proc_a, port_a = start_test_serve(paths)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R6_DIR", str(md))
+
+    proc, port = start_test_serve(paths)
+    pids: list[int] = []
     try:
         async with httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{port_a}", trust_env=False, timeout=15.0
+            base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=15.0
         ) as http:
-            preset = (
+            # --- Setup S2: Codex agent with 2 completed turns ---
+            c1 = (
+                await http.post(
+                    "/api/agent/run",
+                    json={"backend": "codex", "params": {"prompt": "one", "wait": True}},
+                )
+            ).json()
+            assert c1["status"] == "completed", c1
+            aid_s2, t1 = c1["agent_id"], c1["turn_id"]
+            c2 = (
+                await http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid_s2, "prompt": "two", "wait": True},
+                    },
+                )
+            ).json()
+            assert c2["status"] == "completed"
+            t2 = c2["turn_id"]
+            orig_sid = (
+                await http.post(
+                    "/api/agent/get", json={"backend": "codex", "params": {"agent_id": aid_s2}}
+                )
+            ).json()["active_session_id"]
+
+            # --- Setup S3 preset (reviewer = deny_write) ---
+            pid_rev = (
                 await http.post(
                     "/api/hub/preset_create",
                     json={"backend": "agy", "params": {"profile": {"name": "reviewer"}}},
                 )
+            ).json()["preset_id"]
+
+            # --- Start S1 AGY uncooperative turn + S3a deny_write uncooperative turn ---
+            r_s1 = (
+                await http.post(
+                    "/api/agent/run",
+                    json={"backend": "agy", "params": {"prompt": "s1_hang", "wait": False}},
+                )
             ).json()
-            pid_rev = preset["preset_id"]
-            r = (
+            aid_s1, tid_s1 = r_s1["agent_id"], r_s1["turn_id"]
+
+            r_3a = (
                 await http.post(
                     "/api/agent/run",
                     json={
@@ -3373,56 +3204,15 @@ async def test_r6_s3_deny_write_git_checks_bounded_on_shutdown(paths, tmp_path, 
                     },
                 )
             ).json()
-            aid_a, tid_a = r["agent_id"], r["turn_id"]
-            await _r2_wait_until((md / "hang-up").exists, timeout=4.0)
-            pids_a.append(int((md / "agy-hang.pid").read_text().strip()))
-            (md / "slow-git").touch()
+            aid_3a, tid_3a = r_3a["agent_id"], r_3a["turn_id"]
+            await _r2_wait_until(
+                lambda: (md / "agy-s1-up").exists() and (md / "agy-dw-up").exists(), timeout=4.0
+            )
+            pids.append(int((md / "agy-s1.pid").read_text().strip()))
+            pids.append(int((md / "agy-dw.pid").read_text().strip()))
 
-            t0 = time.monotonic()
-            proc_a.terminate()
-            rc = await asyncio.to_thread(proc_a.wait, 6.0)
-            elapsed_a = time.monotonic() - t0
-            assert rc in (0, -15)
-            assert 2.8 <= elapsed_a < 4.5, f"R6 S3a shutdown took {elapsed_a:.3f}s"
-            assert not (md / "slow-git.pid").exists(), "post-deadline git check should be skipped"
-            for p in pids_a:
-                assert not _r4_pid_or_pgid_alive(p)
-
-        check = Sessions(paths)
-        try:
-            row = check.turn(aid_a, tid_a)
-            assert row["status"] == "error"
-            assert row["error"]["code"] == "DAEMON_RESTARTED"
-            assert row["answer"] == "partial-dw"
-            assert row["workspace_changed"] is None
-            assert row["workspace_note"] == SHUTDOWN_REASON
-        finally:
-            check.close()
-    finally:
-        if proc_a.poll() is None:
-            proc_a.kill()
-            proc_a.wait(timeout=5)
-        for p in pids_a:
-            for fn in (os.killpg, os.kill):
-                try:
-                    fn(p, 9)
-                except ProcessLookupError:
-                    pass
-
-    # --- Subcase 3b: Completed deny_write turn already inside 8s slow git check at SIGTERM ---
-    (md / "slow-git").unlink(missing_ok=True)
-    (md / "slow-git.pid").unlink(missing_ok=True)
-    pids_b: list[int] = []
-    proc_b, port_b = start_test_serve(paths)
-    try:
-        async with httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{port_b}", trust_env=False, timeout=15.0
-        ) as http:
-            presets = (await http.post("/api/hub/preset_list", json={"backend": "agy"})).json()[
-                "presets"
-            ]
-            pid_rev = next(p["preset_id"] for p in presets if p["name"] == "reviewer")
-            r = (
+            # --- Start S3b completed deny_write turn (arms slow-git after initial snapshot) ---
+            r_3b = (
                 await http.post(
                     "/api/agent/run",
                     json={
@@ -3431,34 +3221,104 @@ async def test_r6_s3_deny_write_git_checks_bounded_on_shutdown(paths, tmp_path, 
                     },
                 )
             ).json()
-            aid_b, tid_b = r["agent_id"], r["turn_id"]
-            await _r2_wait_until((md / "slow-git.pid").exists, timeout=5.0)
-            git_pid = int((md / "slow-git.pid").read_text().strip())
-            pids_b.append(git_pid)
+            aid_3b, tid_3b = r_3b["agent_id"], r_3b["turn_id"]
 
+            # --- Concurrently fire S1 interrupt=True, S1 Codex probe, S2 Codex rollback ---
+            int_task = asyncio.create_task(
+                http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "agy",
+                        "params": {"agent_id": aid_s1, "prompt": "second", "interrupt": True},
+                    },
+                )
+            )
+            probe_task = asyncio.create_task(
+                http.post("/api/hub/models", json={"backend": "codex"})
+            )
+            rb_task = asyncio.create_task(
+                http.post(
+                    "/api/session/rollback",
+                    json={"backend": "codex", "params": {"agent_id": aid_s2, "turn_id": t2}},
+                )
+            )
+            await _r2_wait_until(
+                lambda: (
+                    (md / "agy-cancel-seen").exists()
+                    and (md / "codex-probe.pid").exists()
+                    and (md / "fork.pid").exists()
+                    and (md / "slow-git.pid").exists()
+                ),
+                timeout=5.0,
+            )
+            pids.append(int((md / "codex-probe.pid").read_text().strip()))
+            pids.append(int((md / "fork.pid").read_text().strip()))
+            pids.append(int((md / "slow-git.pid").read_text().strip()))
+
+            # --- Single SIGTERM: all 4 scenarios must converge concurrently within 5s budget ---
             t0 = time.monotonic()
-            proc_b.terminate()
-            rc = await asyncio.to_thread(proc_b.wait, 6.0)
-            elapsed_b = time.monotonic() - t0
+            proc.terminate()
+            rc = await asyncio.to_thread(proc.wait, 6.0)
+            elapsed = time.monotonic() - t0
             assert rc in (0, -15)
-            assert 2.8 <= elapsed_b < 4.5, f"R6 S3b shutdown took {elapsed_b:.3f}s"
-            assert not _r4_pid_or_pgid_alive(git_pid), f"slow git {git_pid} leaked"
+            assert 2.8 <= elapsed < 4.5, f"Merged R6 S1-S3 shutdown took {elapsed:.3f}s"
+
+            int_res, _, rb_res = await asyncio.gather(
+                int_task, probe_task, rb_task, return_exceptions=True
+            )
+            assert isinstance(int_res, httpx.Response)
+            assert (
+                int_res.status_code == 503 and int_res.json()["error"]["code"] == "SERVICE_DRAINING"
+            )
+            assert isinstance(rb_res, httpx.Response)
+            assert (
+                rb_res.status_code == 503 and rb_res.json()["error"]["code"] == "SERVICE_DRAINING"
+            )
+            for p in pids:
+                assert not _r4_pid_or_pgid_alive(p), f"pid/pgid {p} leaked in merged R6 S1-S3"
+            # S3a post-deadline git check must have been skipped (only S3b's single slow-git ran).
+            slow_git_pids = [
+                ln for ln in (md / "slow-git-pids.log").read_text().splitlines() if ln.strip()
+            ]
+            assert len(slow_git_pids) == 1, f"unexpected post-deadline git runs: {slow_git_pids}"
 
         check = Sessions(paths)
         try:
-            row = check.turn(aid_b, tid_b)
-            assert row["status"] == "completed"
-            assert row["answer"] == "full-dw-ans"
-            assert row["finished_at"] is not None
-            assert row["workspace_changed"] is None
-            assert row["workspace_note"] == SHUTDOWN_REASON
+            # S1 DB checks
+            row_s1 = check.turn(aid_s1, tid_s1)
+            assert row_s1["status"] == "error"
+            assert row_s1["error"]["code"] == "DAEMON_RESTARTED"
+            assert row_s1["answer"] == "p-s1"
+            assert len(check.messages(aid_s1, None, None, 20, False)["items"]) == 1
+
+            # S2 DB checks: original session & both turns intact
+            assert check.agent(aid_s2)["active_session_id"] == orig_sid
+            items_s2 = check.messages(aid_s2, orig_sid, None, 20, False)["items"]
+            assert [it["turn_id"] for it in items_s2] == [t1, t2]
+            assert [it["answer"] for it in items_s2] == ["ans-1", "ans-2"]
+
+            # S3a DB checks: uncooperative deny_write turn preserved + SHUTDOWN_REASON
+            row_3a = check.turn(aid_3a, tid_3a)
+            assert row_3a["status"] == "error"
+            assert row_3a["error"]["code"] == "DAEMON_RESTARTED"
+            assert row_3a["answer"] == "partial-dw"
+            assert row_3a["workspace_changed"] is None
+            assert row_3a["workspace_note"] == SHUTDOWN_REASON
+
+            # S3b DB checks: completed deny_write turn preserved + finished_at + SHUTDOWN_REASON
+            row_3b = check.turn(aid_3b, tid_3b)
+            assert row_3b["status"] == "completed"
+            assert row_3b["answer"] == "full-dw-ans"
+            assert row_3b["finished_at"] is not None
+            assert row_3b["workspace_changed"] is None
+            assert row_3b["workspace_note"] == SHUTDOWN_REASON
         finally:
             check.close()
     finally:
-        if proc_b.poll() is None:
-            proc_b.kill()
-            proc_b.wait(timeout=5)
-        for p in pids_b:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for p in pids:
             for fn in (os.killpg, os.kill):
                 try:
                     fn(p, 9)
@@ -3528,3 +3388,269 @@ async def test_r6_s4_shared_reap_window_and_pgid_revocation_on_delayed_zombie(mo
     killpg_calls.clear()
     await rpc_mod.kill_remaining_owned_pgids()
     assert killpg_calls == []
+
+
+async def test_r7_b1_pre_dispatch_mcp_discover_shutdown_and_internal_route(paths, tmp_path):
+    """R7 B1: pre-dispatch MCP tools/list probe shutdown on 4 console routes + separate MCP internal route."""
+    import sys
+    import time
+
+    from conftest import start_test_serve
+
+    from agent_hub.logic.sessions import Sessions
+
+    md = tmp_path / "r7_b1_m"
+    md.mkdir()
+    fake_mcp = tmp_path / "r7_fake_mcp.py"
+    fake_mcp.write_text(
+        "import json, os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R7_DIR'])\n"
+        "stubborn = (md / 'stubborn').exists()\n"
+        "def on_term(_sig, _frame):\n"
+        "    with open(md / 'sigterm.log', 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'{os.getpid()}\\n')\n"
+        "    if not stubborn:\n"
+        "        os._exit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "def emit(obj): print(json.dumps(obj), flush=True)\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw); mid = req.get('id'); m = req.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'protocolVersion': '2024-11-05',\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'fake-myai', 'version': '0.1'},\n"
+        "        }})\n"
+        "    elif m == 'tools/list':\n"
+        "        if (md / 'block-tools').exists():\n"
+        "            child_pid = 0\n"
+        "            if stubborn:\n"
+        "                ready = md / f'desc-{os.getpid()}.ready'\n"
+        "                code = f'import signal, time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); Path({str(ready)!r}).touch(); time.sleep(60)'\n"
+        "                ch = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "                end = time.monotonic() + 4.0\n"
+        "                while not ready.exists() and time.monotonic() < end:\n"
+        "                    time.sleep(0.002)\n"
+        "                child_pid = ch.pid\n"
+        "            with open(md / 'blocked.log', 'a', encoding='utf-8') as fh:\n"
+        "                fh.write(f'{os.getpid()},{child_pid}\\n')\n"
+        "            time.sleep(60)\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 'fs_read', 'inputSchema': {'type': 'object'}}]}})\n",
+        encoding="utf-8",
+    )
+
+    (paths.project / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "myai_tools": {
+                        "command": sys.executable,
+                        "args": ["-B", str(fake_mcp)],
+                        "env": {"R7_DIR": str(md)},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _read_pairs(log_path: Path) -> list[tuple[int, int]]:
+        if not log_path.exists():
+            return []
+        out = []
+        for ln in log_path.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                a, b = ln.strip().split(",")
+                out.append((int(a), int(b)))
+        return out
+
+    # --- Part A: 4 concurrent console routes (stubborn SIGTERM-ignoring MCP + descendant) ---
+    (md / "stubborn").touch()
+    pids_a: list[int] = []
+    proc_a, port_a = start_test_serve(paths)
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port_a}", trust_env=False, timeout=15.0
+        ) as http:
+            # Enable mcp_only and pre-create 2 agents for agent.send & session.compact.
+            s_resp = await http.post(
+                "/api/operator/settings", json={"settings": {"mcp_only": True}}
+            )
+            assert s_resp.status_code == 200, s_resp.text
+            ag_send = (
+                await http.post(
+                    "/api/agent/create", json={"backend": "agy", "params": {"name": "ForSend"}}
+                )
+            ).json()["agent_id"]
+            ag_compact = (
+                await http.post(
+                    "/api/agent/create", json={"backend": "agy", "params": {"name": "ForCompact"}}
+                )
+            ).json()["agent_id"]
+
+            # Block tools/list and concurrently fire all 4 pre-dispatch routes.
+            (md / "block-tools").touch()
+            tasks = [
+                asyncio.create_task(
+                    http.post(
+                        "/api/agent/create",
+                        json={"backend": "agy", "params": {"name": "OrphanCreate"}},
+                    )
+                ),
+                asyncio.create_task(
+                    http.post(
+                        "/api/agent/run",
+                        json={
+                            "backend": "agy",
+                            "params": {"name": "OrphanRun", "prompt": "hi", "wait": False},
+                        },
+                    )
+                ),
+                asyncio.create_task(
+                    http.post(
+                        "/api/agent/send",
+                        json={
+                            "backend": "agy",
+                            "params": {"agent_id": ag_send, "prompt": "hi", "wait": False},
+                        },
+                    )
+                ),
+                asyncio.create_task(
+                    http.post(
+                        "/api/session/compact",
+                        json={"backend": "agy", "params": {"agent_id": ag_compact, "wait": False}},
+                    )
+                ),
+            ]
+            await _r2_wait_until(lambda: len(_read_pairs(md / "blocked.log")) == 4, timeout=6.0)
+            pairs_a = _read_pairs(md / "blocked.log")
+            for p, ch in pairs_a:
+                pids_a.extend([p, ch] if ch else [p])
+
+            t0 = time.monotonic()
+            proc_a.terminate()
+            rc = await asyncio.to_thread(proc_a.wait, 6.0)
+            elapsed_a = time.monotonic() - t0
+            assert rc in (0, -15)
+            assert elapsed_a < 4.5, f"R7 B1 4-route shutdown took {elapsed_a:.3f}s"
+
+            responses = await asyncio.gather(*tasks)
+            for resp in responses:
+                assert resp.status_code == 503, resp.text
+                assert resp.json()["error"]["code"] == "SERVICE_DRAINING"
+            sigterms = {
+                int(ln) for ln in (md / "sigterm.log").read_text().splitlines() if ln.strip()
+            }
+            for p, _ in pairs_a:
+                assert p in sigterms, f"MCP child {p} never received SIGTERM"
+            for p in pids_a:
+                assert not _r4_pid_or_pgid_alive(p), f"MCP pid/pgid {p} leaked after Part A"
+
+        check = Sessions(paths)
+        try:
+            agents = check.agents(include_closed=True)
+            assert {a["agent_id"] for a in agents} == {ag_send, ag_compact}
+            assert check.messages(ag_send, None, None, 20, False)["items"] == []
+            assert check.messages(ag_compact, None, None, 20, False)["items"] == []
+        finally:
+            check.close()
+    finally:
+        if proc_a.poll() is None:
+            proc_a.kill()
+            proc_a.wait(timeout=5)
+        for p in pids_a:
+            for fn in (os.killpg, os.kill):
+                try:
+                    fn(p, 9)
+                except ProcessLookupError:
+                    pass
+
+    # --- Part B: Separate MCP internal route (/internal/mcp/...) with SIGTERM-handling MCP ---
+    for fname in ("stubborn", "block-tools", "blocked.log", "sigterm.log"):
+        (md / fname).unlink(missing_ok=True)
+    pids_b: list[int] = []
+    proc_b, port_b = start_test_serve(paths)
+    try:
+        token = (paths.data / "service.token").read_text(encoding="utf-8").strip()
+        headers = {"X-Agent-Token": token, "X-Agent-Project": paths.key}
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port_b}", trust_env=False, timeout=15.0
+        ) as http:
+            (md / "block-tools").touch()
+            tasks_b = [
+                asyncio.create_task(
+                    http.post(
+                        "/internal/mcp/agent/create",
+                        headers=headers,
+                        json={"backend": "agy", "params": {"name": "McpOrphanCreate"}},
+                    )
+                ),
+                asyncio.create_task(
+                    http.post(
+                        "/internal/mcp/agent/run",
+                        headers=headers,
+                        json={
+                            "backend": "agy",
+                            "params": {"name": "McpOrphanRun", "prompt": "hi", "wait": False},
+                        },
+                    )
+                ),
+                asyncio.create_task(
+                    http.post(
+                        "/internal/mcp/agent/send",
+                        headers=headers,
+                        json={
+                            "backend": "agy",
+                            "params": {"agent_id": ag_send, "prompt": "hi", "wait": False},
+                        },
+                    )
+                ),
+                asyncio.create_task(
+                    http.post(
+                        "/internal/mcp/session/compact",
+                        headers=headers,
+                        json={"backend": "agy", "params": {"agent_id": ag_compact, "wait": False}},
+                    )
+                ),
+            ]
+            await _r2_wait_until(lambda: len(_read_pairs(md / "blocked.log")) == 4, timeout=6.0)
+            pairs_b = _read_pairs(md / "blocked.log")
+            pids_b.extend(p for p, _ in pairs_b)
+
+            t0 = time.monotonic()
+            proc_b.terminate()
+            rc = await asyncio.to_thread(proc_b.wait, 6.0)
+            elapsed_b = time.monotonic() - t0
+            assert rc in (0, -15)
+            assert elapsed_b < 4.5, f"R7 B1 internal MCP shutdown took {elapsed_b:.3f}s"
+
+            responses_b = await asyncio.gather(*tasks_b)
+            for resp in responses_b:
+                assert resp.status_code == 503, resp.text
+                assert resp.json()["error"]["code"] == "SERVICE_DRAINING"
+            sigterms_b = {
+                int(ln) for ln in (md / "sigterm.log").read_text().splitlines() if ln.strip()
+            }
+            for p in pids_b:
+                assert p in sigterms_b, f"Internal MCP child {p} never received SIGTERM"
+                assert not _r4_pid_or_pgid_alive(p), f"Internal MCP pid/pgid {p} leaked"
+
+        check = Sessions(paths)
+        try:
+            agents = check.agents(include_closed=True)
+            assert {a["agent_id"] for a in agents} == {ag_send, ag_compact}
+            assert check.messages(ag_send, None, None, 20, False)["items"] == []
+            assert check.messages(ag_compact, None, None, 20, False)["items"] == []
+        finally:
+            check.close()
+    finally:
+        if proc_b.poll() is None:
+            proc_b.kill()
+            proc_b.wait(timeout=5)
+        for p in pids_b:
+            for fn in (os.killpg, os.kill):
+                try:
+                    fn(p, 9)
+                except ProcessLookupError:
+                    pass

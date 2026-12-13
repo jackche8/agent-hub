@@ -13,7 +13,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from .backends.rpc import register_owned_pgid, release_owned_pgid, signal_owned_pgid
+from .subproc import release_owned_pgid, signal_owned_pgid, spawn_sync
 
 BUDGET_SEC = 10.0
 MAX_HASH_BYTES = 1024 * 1024
@@ -73,18 +73,16 @@ def _git(
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
     timeout = _remaining(deadline, stop_event)
     try:
-        proc = subprocess.Popen(
+        proc = spawn_sync(
             ["git", "-C", str(project), *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
-            start_new_session=True,
         )
     except OSError as exc:
         raise _GitUnavailable() from exc
     pgid = proc.pid
-    register_owned_pgid(pgid)
     try:
         if stop_event is not None and stop_event.is_set():
             signal_owned_pgid(pgid, signal.SIGKILL)

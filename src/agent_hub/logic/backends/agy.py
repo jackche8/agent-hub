@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import re
-import signal
 import sys
 import tempfile
 from collections.abc import Callable
@@ -14,18 +13,18 @@ from pathlib import Path
 
 from ..common import HubError, Object
 from ..mcp_catalog import check_workspace, read_catalog
-from ..tool_policy import AGY_BASE_PROMPT, Plan, agy_prompt
-from .base import Backend, DeltaOp, ProjectionOp, Result, TraceSpliceOp, describe, trace_id
-from .rpc import (
-    Rpc,
-    converge_process_group,
-    get_loop_reap_deadline,
-    get_loop_shutdown_deadline,
-    register_owned_pgid,
+from ..subproc import (
+    await_or_shutdown,
+    close_owned_process,
+    is_loop_shutting_down,
     release_owned_pgid,
     signal_owned_pgid,
+    spawn_async,
     track_cleanup,
 )
+from ..tool_policy import AGY_BASE_PROMPT, Plan, agy_prompt
+from .base import Backend, DeltaOp, ProjectionOp, Result, TraceSpliceOp, describe, trace_id
+from .rpc import Rpc
 
 ANSI = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 QUOTA = re.compile(
@@ -193,7 +192,7 @@ class Agy(Backend):
 
     async def command(self, *args):
         with tempfile.TemporaryFile() as err_file:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await spawn_async(
                 "agy",
                 *args,
                 env=self.env(),
@@ -201,15 +200,23 @@ class Agy(Backend):
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=err_file,
-                start_new_session=True,
             )
             pgid = proc.pid
-            register_owned_pgid(pgid)
             try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), 35)
+                stdout, _ = await await_or_shutdown(asyncio.wait_for(proc.communicate(), 35))
+            except asyncio.CancelledError:
+                if is_loop_shutting_down():
+                    raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
+                raise
             finally:
                 if proc.returncode is None or signal_owned_pgid(pgid, 0):
-                    cleanup = track_cleanup(self._cleanup_command(proc, pgid))
+                    # Stateless one-shot agy CLI (models/usage) ignores SIGTERM/SIGINT/SIGHUP;
+                    # kill its process group immediately when still running so teardown never stalls.
+                    cleanup = track_cleanup(
+                        close_owned_process(
+                            proc, term_grace=1.5, immediate_kill=(proc.returncode is None)
+                        )
+                    )
                     await asyncio.shield(cleanup)
                 else:
                     release_owned_pgid(pgid)
@@ -224,34 +231,6 @@ class Agy(Backend):
                     "AGY_CLI", f"agy {args[0]} 失败（{proc.returncode}），请确认 CLI 登录状态"
                 )
             return out_text
-
-    @staticmethod
-    async def _cleanup_command(proc: asyncio.subprocess.Process, pgid: int) -> None:
-        loop = asyncio.get_running_loop()
-        try:
-            if proc.returncode is None:
-                # Stateless one-shot agy CLI (models/usage) ignores SIGTERM/SIGINT/SIGHUP;
-                # kill its process group immediately so shutdown/teardown does not stall.
-                signal_owned_pgid(pgid, signal.SIGKILL)
-                with suppress(ProcessLookupError):
-                    proc.kill()
-                await proc.wait()
-                await converge_process_group(
-                    pgid,
-                    deadline=loop.time(),
-                    reap_deadline=get_loop_reap_deadline(loop),
-                    kill_sent=True,
-                )
-            else:
-                sd = get_loop_shutdown_deadline(loop)
-                deadline = min(loop.time() + 1.5, sd) if sd is not None else loop.time() + 1.5
-                await converge_process_group(
-                    pgid,
-                    deadline=deadline,
-                    reap_deadline=get_loop_reap_deadline(loop),
-                )
-        finally:
-            release_owned_pgid(pgid)
 
     async def usage(self):
         return parse_usage(await self.command("usage"))

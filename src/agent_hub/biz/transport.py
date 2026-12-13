@@ -224,7 +224,7 @@ def http_app(
 
     async def wait_pending_probes() -> None:
         while True:
-            pending = list(pending_probes)
+            pending = [t for t in list(pending_probes) if not t.done()]
             if not pending:
                 break
             await asyncio.gather(*pending, return_exceptions=True)

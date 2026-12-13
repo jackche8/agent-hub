@@ -919,11 +919,11 @@ def test_workspace_large_file_staged_and_budget(paths, monkeypatch):
     (project / "small.txt").write_text("s2\n")
 
     seen_git_args = []
-    real_run = subprocess.run
+    real_popen = subprocess.Popen
 
-    def spy_run(cmd, *args, **kwargs):
+    def spy_popen(cmd, *args, **kwargs):
         seen_git_args.append(cmd)
-        return real_run(cmd, *args, **kwargs)
+        return real_popen(cmd, *args, **kwargs)
 
     hashed_files = []
     real_digest = hashlib.file_digest
@@ -932,11 +932,12 @@ def test_workspace_large_file_staged_and_budget(paths, monkeypatch):
         hashed_files.append(Path(fh.name).name)
         return real_digest(fh, algo)
 
-    monkeypatch.setattr(workspace.subprocess, "run", spy_run)
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
     monkeypatch.setattr(workspace.hashlib, "file_digest", spy_digest)
 
     before = workspace.snapshot(project)
     assert before.snapshot is not None
+    assert seen_git_args
     assert not any("--binary" in cmd for cmd in seen_git_args)
     assert "small.txt" in hashed_files
     assert "big.bin" not in hashed_files
@@ -4947,3 +4948,89 @@ async def test_agy_consumer_error_aborts_pending_prompt_immediately(paths):
         assert exc_info.value.code == "PROTOCOL_ERROR"
         assert "会话更新" in str(exc_info.value)
         assert boundary_state == {"confirmed": False}
+
+
+def test_r7_structural_guard_no_direct_subprocess_launches_outside_subproc():
+    """Structural guard: every runtime subprocess spawn in src/ must go through logic/subproc.py."""
+    import ast
+
+    repo_root = Path(__file__).resolve().parents[1]
+    src_root = repo_root / "src"
+
+    # Explicit allowlist with justification (scripts/ is outside src/ and not part of the serve runtime).
+    allowed_launchers: dict[str, str] = {
+        "src/agent_hub/logic/subproc.py": "唯一统一子进程启动、start_new_session、PGID 登记与停机收敛入口",
+    }
+
+    forbidden_attrs = frozenset(
+        {
+            "create_subprocess_exec",
+            "create_subprocess_shell",
+            "subprocess_exec",
+            "subprocess_shell",
+            "Popen",
+            "open_process",
+            "run_process",
+            "stdio_client",
+        }
+    )
+    forbidden_subprocess_attrs = frozenset(
+        {
+            "run",
+            "call",
+            "check_call",
+            "check_output",
+            "getoutput",
+            "getstatusoutput",
+            "Popen",
+        }
+    )
+    forbidden_os_attrs = frozenset({"system", "popen", "fork", "forkpty"})
+    forbidden_imports = forbidden_attrs | frozenset({"call", "check_call", "check_output"})
+
+    py_files = sorted(src_root.rglob("*.py"))
+    assert py_files, f"Expected Python sources under {src_root}"
+    rel_paths = {p.relative_to(repo_root).as_posix() for p in py_files}
+    for allowed_rel in allowed_launchers:
+        assert allowed_rel in rel_paths, f"Allowlisted launcher missing: {allowed_rel}"
+
+    violations: list[str] = []
+    for path in py_files:
+        rel = path.relative_to(repo_root).as_posix()
+        if rel in allowed_launchers:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for alias in node.names:
+                    if alias.name in forbidden_imports or (
+                        mod == "subprocess" and alias.name in forbidden_subprocess_attrs
+                    ):
+                        violations.append(
+                            f"{rel}:{node.lineno}: forbidden import `{alias.name}` from `{mod}`"
+                        )
+            elif isinstance(node, ast.Attribute):
+                if node.attr in forbidden_attrs:
+                    violations.append(f"{rel}:{node.lineno}: forbidden attribute `.{node.attr}`")
+                elif isinstance(node.value, ast.Name):
+                    if node.value.id == "subprocess" and node.attr in forbidden_subprocess_attrs:
+                        violations.append(
+                            f"{rel}:{node.lineno}: forbidden call/attr `subprocess.{node.attr}`"
+                        )
+                    elif node.value.id == "os" and (
+                        node.attr in forbidden_os_attrs or node.attr.startswith(("spawn", "exec"))
+                    ):
+                        violations.append(
+                            f"{rel}:{node.lineno}: forbidden call/attr `os.{node.attr}`"
+                        )
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id in forbidden_attrs:
+                    violations.append(
+                        f"{rel}:{node.lineno}: forbidden direct call `{node.func.id}`"
+                    )
+
+    assert not violations, (
+        "Direct subprocess launches found outside src/agent_hub/logic/subproc.py:\n"
+        + "\n".join(violations)
+    )

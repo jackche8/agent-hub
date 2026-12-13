@@ -1,18 +1,31 @@
 """Read only project MCP declarations. No endpoint or environment comes from a client."""
 
 import asyncio
+import codecs
 import json
 import os
 import re
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
+import anyio
 import httpx
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+import mcp.types as mcp_types
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.message import SessionMessage
 
 from .common import HubError, Object
+from .subproc import (
+    await_or_shutdown,
+    close_owned_process,
+    is_loop_shutting_down,
+    spawn_async,
+    track_cleanup,
+)
+
+_DEFAULT_STDIO_ENV_VARS = ("HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER")
 
 FILES = (".mcp.json", ".agents/mcp_config.json")
 MANAGERS = {"agent-hub", "agy-hub", "agy-mcp", "antigravity-mcp", "codex-hub", "codex-mcp"}
@@ -134,13 +147,122 @@ def allowed(spec: Object, tool: str) -> bool:
     )
 
 
+def _stdio_env(extra: dict[str, str] | None) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key in _DEFAULT_STDIO_ENV_VARS:
+        val = os.environ.get(key)
+        if val is not None and not val.startswith("()"):
+            env[key] = val
+    if extra:
+        env.update(extra)
+    return env
+
+
+@asynccontextmanager
+async def owned_stdio_client(spec: Object):
+    """MCP stdio transport launched via logic.subproc so PGID ownership and shutdown convergence apply."""
+    read_stream_writer: MemoryObjectSendStream[SessionMessage | Exception]
+    read_stream: MemoryObjectReceiveStream[SessionMessage | Exception]
+    write_stream: MemoryObjectSendStream[SessionMessage]
+    write_stream_reader: MemoryObjectReceiveStream[SessionMessage]
+    read_stream_writer, read_stream = anyio.create_memory_object_stream(0)
+    write_stream, write_stream_reader = anyio.create_memory_object_stream(0)
+
+    encoding = str(spec.get("encoding", "utf-8"))
+    errors = str(spec.get("encoding_error_handler", "strict"))
+    args = list(spec.get("args") or [])
+    env = _stdio_env(spec.get("env"))
+    cwd = spec.get("cwd")
+
+    try:
+        proc = await spawn_async(
+            spec["command"],
+            *args,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+            cwd=cwd,
+        )
+    except OSError:
+        with anyio.CancelScope(shield=True):
+            for stream in (read_stream, write_stream, read_stream_writer, write_stream_reader):
+                with suppress(Exception):
+                    await stream.aclose()
+        raise
+
+    async def stdout_reader() -> None:
+        assert proc.stdout is not None
+        decoder = codecs.getincrementaldecoder(encoding)(errors)
+        buf = ""
+        try:
+            async with read_stream_writer:
+                while True:
+                    chunk = await proc.stdout.read(65536)
+                    if not chunk:
+                        tail = decoder.decode(b"", final=True)
+                        if tail:
+                            buf += tail
+                        if buf.strip():
+                            try:
+                                msg = mcp_types.JSONRPCMessage.model_validate_json(buf)
+                                await read_stream_writer.send(SessionMessage(msg))
+                            except Exception as exc:
+                                await read_stream_writer.send(exc)
+                        break
+                    buf += decoder.decode(chunk)
+                    lines = buf.split("\n")
+                    buf = lines.pop()
+                    for line in lines:
+                        if not line:
+                            continue
+                        try:
+                            msg = mcp_types.JSONRPCMessage.model_validate_json(line)
+                        except Exception as exc:
+                            await read_stream_writer.send(exc)
+                            continue
+                        await read_stream_writer.send(SessionMessage(msg))
+        except (anyio.ClosedResourceError, asyncio.CancelledError):
+            return
+
+    async def stdin_writer() -> None:
+        assert proc.stdin is not None
+        try:
+            async with write_stream_reader:
+                async for session_message in write_stream_reader:
+                    raw = session_message.message.model_dump_json(by_alias=True, exclude_none=True)
+                    proc.stdin.write((raw + "\n").encode(encoding=encoding, errors=errors))
+                    await proc.stdin.drain()
+        except (
+            anyio.ClosedResourceError,
+            BrokenPipeError,
+            ConnectionResetError,
+            OSError,
+            asyncio.CancelledError,
+        ):
+            return
+
+    reader_task = asyncio.create_task(stdout_reader())
+    writer_task = asyncio.create_task(stdin_writer())
+    try:
+        yield read_stream, write_stream
+    finally:
+        reader_task.cancel()
+        writer_task.cancel()
+        cleanup = track_cleanup(close_owned_process(proc, eof_grace=0.5, term_grace=1.0))
+        with anyio.CancelScope(shield=True):
+            await asyncio.gather(reader_task, writer_task, return_exceptions=True)
+            await asyncio.shield(cleanup)
+            for stream in (read_stream, write_stream, read_stream_writer, write_stream_reader):
+                with suppress(Exception):
+                    await stream.aclose()
+
+
 @asynccontextmanager
 async def connect(spec: Object):
     async with AsyncExitStack() as stack:
         if "command" in spec:
-            options = StdioServerParameters(**spec)
-            errors = stack.enter_context(open(os.devnull, "w"))
-            read, write = await stack.enter_async_context(stdio_client(options, errlog=errors))
+            read, write = await stack.enter_async_context(owned_stdio_client(spec))
         else:
             http = await stack.enter_async_context(httpx.AsyncClient(headers=spec["http_headers"]))
             read, write, _ = await stack.enter_async_context(
@@ -162,9 +284,18 @@ async def list_tools(session: ClientSession, spec: Object):
 
 
 async def discover(name: str, spec: Object) -> list[str]:
-    try:
+    async def _run() -> list[str]:
         async with asyncio.timeout(20), connect(spec) as client:
             return sorted(t.name for t in await list_tools(client, spec))
+
+    try:
+        return await await_or_shutdown(_run())
+    except asyncio.CancelledError:
+        if is_loop_shutting_down():
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止工具探测") from None
+        raise
+    except HubError:
+        raise
     except Exception as exc:
         raise HubError(
             "MCP_CONNECT", f"{name} 无法获取工具，请检查项目 MCP 设置和服务状态"

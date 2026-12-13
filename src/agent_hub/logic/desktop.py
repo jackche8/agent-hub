@@ -5,15 +5,21 @@ import os
 import signal
 from contextlib import suppress
 
-from .backends.rpc import register_owned_pgid, release_owned_pgid, signal_owned_pgid
 from .common import HubError
+from .subproc import (
+    await_or_shutdown,
+    is_loop_shutting_down,
+    release_owned_pgid,
+    signal_owned_pgid,
+    spawn_async,
+)
 
 
 async def confirm_desktop(message: str) -> bool:
     if not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
         raise HubError("CONFIRM_UNAVAILABLE", "没有图形桌面，无法确认，已拒绝变更")
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await spawn_async(
             "zenity",
             "--question",
             "--title=Agent Hub · 权限确认",
@@ -25,12 +31,10 @@ async def confirm_desktop(message: str) -> bool:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
-            start_new_session=True,
         )
         pgid = proc.pid
-        register_owned_pgid(pgid)
         try:
-            code = await asyncio.wait_for(proc.wait(), 60)
+            code = await await_or_shutdown(asyncio.wait_for(proc.wait(), 60))
         finally:
             if proc.returncode is None:
                 signal_owned_pgid(pgid, signal.SIGKILL)
@@ -39,6 +43,10 @@ async def confirm_desktop(message: str) -> bool:
                 await proc.wait()
             signal_owned_pgid(pgid, 0)
             release_owned_pgid(pgid)
+    except asyncio.CancelledError:
+        if is_loop_shutting_down():
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止桌面确认") from None
+        raise
     except TimeoutError as exc:
         raise HubError("CONFIRM_TIMEOUT", "桌面确认超时，已拒绝变更") from exc
     except OSError as exc:

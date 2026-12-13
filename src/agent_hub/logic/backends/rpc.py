@@ -4,15 +4,45 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import signal
-import threading
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
 from typing import Any, Self
-from weakref import WeakKeyDictionary
 
 from ..common import HubError, Object
+from ..subproc import (
+    clear_loop_shutdown_deadline,
+    converge_process_group,
+    drain_cleanups,
+    get_loop_reap_deadline,
+    get_loop_shutdown_deadline,
+    get_loop_shutdown_event,
+    kill_remaining_owned_pgids,
+    owned_pgids_snapshot,
+    register_owned_pgid,
+    release_owned_pgid,
+    set_loop_shutdown_deadline,
+    signal_owned_pgid,
+    spawn_transport,
+    track_cleanup,
+)
+
+__all__ = [
+    "Rpc",
+    "clear_loop_shutdown_deadline",
+    "converge_process_group",
+    "drain_cleanups",
+    "get_loop_reap_deadline",
+    "get_loop_shutdown_deadline",
+    "get_loop_shutdown_event",
+    "kill_remaining_owned_pgids",
+    "owned_pgids_snapshot",
+    "register_owned_pgid",
+    "release_owned_pgid",
+    "set_loop_shutdown_deadline",
+    "signal_owned_pgid",
+    "track_cleanup",
+]
 
 _TURN_METHODS = frozenset(
     {
@@ -26,187 +56,6 @@ _TURN_METHODS = frozenset(
         "error",
     }
 )
-
-
-_ACTIVE_CLEANUPS: set[asyncio.Task[None]] = set()
-_PGID_LOCK = threading.Lock()
-_OWNED_PGIDS: set[int] = set()
-_LOOP_SHUTDOWN_DEADLINES: WeakKeyDictionary[asyncio.AbstractEventLoop, float] = WeakKeyDictionary()
-_LOOP_REAP_DEADLINES: WeakKeyDictionary[asyncio.AbstractEventLoop, float] = WeakKeyDictionary()
-_LOOP_SHUTDOWN_EVENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event] = (
-    WeakKeyDictionary()
-)
-
-
-def register_owned_pgid(pgid: int) -> None:
-    """Record a process group created by this service via start_new_session=True."""
-    if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0:
-        with _PGID_LOCK:
-            _OWNED_PGIDS.add(pgid)
-
-
-def release_owned_pgid(pgid: int) -> None:
-    """Revoke ownership once the child process/group has been reaped or converged."""
-    if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0:
-        with _PGID_LOCK:
-            _OWNED_PGIDS.discard(pgid)
-
-
-def owned_pgids_snapshot() -> list[int]:
-    with _PGID_LOCK:
-        return list(_OWNED_PGIDS)
-
-
-def signal_owned_pgid(pgid: int, sig: int) -> bool:
-    """Signal a service-owned process group; discard immediately on first ESRCH to prevent PGID-reuse mis-kills."""
-    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
-        return False
-    with _PGID_LOCK:
-        if pgid not in _OWNED_PGIDS:
-            return False
-    try:
-        os.killpg(pgid, sig)
-        return True
-    except ProcessLookupError:
-        release_owned_pgid(pgid)
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        release_owned_pgid(pgid)
-        return False
-
-
-def _loop_shutdown_event(loop: asyncio.AbstractEventLoop) -> asyncio.Event:
-    ev = _LOOP_SHUTDOWN_EVENTS.get(loop)
-    if ev is None:
-        ev = asyncio.Event()
-        _LOOP_SHUTDOWN_EVENTS[loop] = ev
-    return ev
-
-
-def set_loop_shutdown_deadline(
-    deadline: float,
-    loop: asyncio.AbstractEventLoop | None = None,
-    *,
-    reap_grace: float = 1.0,
-) -> None:
-    """Publish or tighten the shared shutdown deadline and shared post-SIGKILL reap deadline."""
-    target = loop if loop is not None else asyncio.get_running_loop()
-    existing = _LOOP_SHUTDOWN_DEADLINES.get(target)
-    if existing is None or deadline < existing:
-        _LOOP_SHUTDOWN_DEADLINES[target] = deadline
-    reap_deadline = deadline + reap_grace
-    existing_reap = _LOOP_REAP_DEADLINES.get(target)
-    if existing_reap is None or reap_deadline < existing_reap:
-        _LOOP_REAP_DEADLINES[target] = reap_deadline
-    _loop_shutdown_event(target).set()
-
-
-def get_loop_shutdown_deadline(loop: asyncio.AbstractEventLoop | None = None) -> float | None:
-    target = loop if loop is not None else asyncio.get_running_loop()
-    return _LOOP_SHUTDOWN_DEADLINES.get(target)
-
-
-def get_loop_reap_deadline(loop: asyncio.AbstractEventLoop | None = None) -> float | None:
-    target = loop if loop is not None else asyncio.get_running_loop()
-    return _LOOP_REAP_DEADLINES.get(target)
-
-
-def clear_loop_shutdown_deadline(loop: asyncio.AbstractEventLoop | None = None) -> None:
-    target = loop if loop is not None else asyncio.get_running_loop()
-    _LOOP_SHUTDOWN_DEADLINES.pop(target, None)
-    _LOOP_REAP_DEADLINES.pop(target, None)
-    _LOOP_SHUTDOWN_EVENTS.pop(target, None)
-
-
-def track_cleanup(coro: Awaitable[None]) -> asyncio.Task[None]:
-    """Run an uninterruptible cleanup coroutine and register it for shutdown drain."""
-    task = asyncio.create_task(coro)
-    _ACTIVE_CLEANUPS.add(task)
-
-    def _done(t: asyncio.Task[None]) -> None:
-        _ACTIVE_CLEANUPS.discard(t)
-        if not t.cancelled():
-            t.exception()
-
-    task.add_done_callback(_done)
-    return task
-
-
-async def drain_cleanups() -> None:
-    """Await all in-flight process-group cleanups on the current event loop."""
-    loop = asyncio.get_running_loop()
-    while True:
-        pending = [t for t in list(_ACTIVE_CLEANUPS) if not t.done() and t.get_loop() is loop]
-        if not pending:
-            break
-        await asyncio.gather(*pending, return_exceptions=True)
-
-
-async def converge_process_group(
-    pgid: int,
-    *,
-    deadline: float,
-    reap_deadline: float | None = None,
-    term_sent: bool = False,
-    kill_sent: bool = False,
-    kill_grace: float = 1.0,
-) -> None:
-    """Converge a single service-owned process group up to `deadline`, then SIGKILL within one shared reap window."""
-    if not signal_owned_pgid(pgid, 0):
-        return
-    loop = asyncio.get_running_loop()
-    if not kill_sent:
-        if not term_sent:
-            if not signal_owned_pgid(pgid, signal.SIGTERM):
-                return
-        while True:
-            if not signal_owned_pgid(pgid, 0):
-                return
-            sd = get_loop_shutdown_deadline(loop)
-            eff_deadline = min(deadline, sd) if sd is not None else deadline
-            remaining = eff_deadline - loop.time()
-            if remaining <= 0:
-                break
-            await asyncio.sleep(min(0.02, remaining))
-    if not signal_owned_pgid(pgid, signal.SIGKILL):
-        return
-    loop_rd = get_loop_reap_deadline(loop)
-    kill_until = loop.time() + kill_grace
-    if reap_deadline is not None:
-        kill_until = min(kill_until, reap_deadline)
-    if loop_rd is not None:
-        kill_until = min(kill_until, loop_rd)
-    while loop.time() < kill_until:
-        if not signal_owned_pgid(pgid, signal.SIGKILL):
-            return
-        await asyncio.sleep(min(0.02, max(0.0, kill_until - loop.time())))
-    # Shared reap window expired after SIGKILL: probe once more, then revoke stale registration.
-    signal_owned_pgid(pgid, 0)
-    release_owned_pgid(pgid)
-
-
-async def kill_remaining_owned_pgids(
-    *, reap_deadline: float | None = None, kill_grace: float = 1.0
-) -> None:
-    """Final shutdown sweep: SIGKILL remaining owned process groups within the single shared reap window."""
-    remaining = [pgid for pgid in owned_pgids_snapshot() if signal_owned_pgid(pgid, signal.SIGKILL)]
-    if not remaining:
-        return
-    loop = asyncio.get_running_loop()
-    loop_rd = get_loop_reap_deadline(loop)
-    until = loop.time() + kill_grace
-    if reap_deadline is not None:
-        until = min(until, reap_deadline)
-    if loop_rd is not None:
-        until = min(until, loop_rd)
-    while remaining and loop.time() < until:
-        remaining = [pgid for pgid in remaining if signal_owned_pgid(pgid, signal.SIGKILL)]
-        if remaining:
-            await asyncio.sleep(min(0.02, max(0.0, until - loop.time())))
-    for pgid in remaining:
-        release_owned_pgid(pgid)
 
 
 class _RpcProtocol(asyncio.subprocess.SubprocessStreamProtocol):
@@ -264,7 +113,7 @@ class Rpc:
         loop = asyncio.get_running_loop()
         self._proc_exited = asyncio.Event()
         try:
-            transport, protocol = await loop.subprocess_exec(
+            transport, _protocol, proc = await spawn_transport(
                 lambda: _RpcProtocol(limit=32 * 1024 * 1024, loop=loop, exited=self._proc_exited),
                 *self.argv,
                 cwd=self.cwd,
@@ -273,11 +122,9 @@ class Rpc:
                 stdout=asyncio.subprocess.PIPE,
                 # Never mix CLI diagnostics with the MCP client's stdout or tool results.
                 stderr=asyncio.subprocess.DEVNULL,
-                start_new_session=True,
             )
             self._transport = transport
-            self.proc = asyncio.subprocess.Process(transport, protocol, loop)
-            register_owned_pgid(self.proc.pid)
+            self.proc = proc
         except OSError as exc:
             raise HubError("CLI_START_FAILED", f"Could not start CLI. {exc}") from exc
         self._reader = asyncio.create_task(self._read())
@@ -323,7 +170,7 @@ class Rpc:
                 return self._proc_exited.is_set()
             exited_wait = asyncio.create_task(self._proc_exited.wait())
             waiters: set[asyncio.Task[Any]] = {exited_wait}
-            sd_ev = _loop_shutdown_event(loop)
+            sd_ev = get_loop_shutdown_event(loop)
             sd_wait: asyncio.Task[bool] | None = None
             if sd is None:
                 sd_wait = asyncio.create_task(sd_ev.wait())

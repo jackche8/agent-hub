@@ -16,6 +16,10 @@ def describe(value):
     return safe(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))[:4096]
 
 
+def trace_id(value: object) -> str | None:
+    return value[:128] if isinstance(value, str) and value else None
+
+
 @dataclass
 class Result:
     status: str

@@ -1747,7 +1747,7 @@ async def test_codex_unified_projection_and_message_trace(
     assert [(t["kind"], t["output"]) for t in turn.trace] == expected_trace_kinds_outputs
     for entry in turn.trace:
         if entry["kind"] == "message":
-            assert entry == {
+            expected = {
                 "kind": "message",
                 "tool": "message",
                 "server": "",
@@ -1755,6 +1755,9 @@ async def test_codex_unified_projection_and_message_trace(
                 "arguments": "",
                 "output": entry["output"],
             }
+            if "id" in entry:
+                expected["id"] = entry["id"]
+            assert entry == expected
 
 
 async def test_codex_empty_non_final_exception_and_late_commentary():
@@ -2093,6 +2096,7 @@ async def test_codex_native_interrupt_and_console_cancel(paths, monkeypatch):
             assert res1["answer"] == expected_ans
             assert res1["trace"] == [
                 {
+                    "id": "p1",
                     "kind": "message",
                     "tool": "message",
                     "server": "",
@@ -2903,7 +2907,7 @@ def test_safe_linear_and_no_narrowing():
     import re
 
     from agent_hub.logic.backends.base import describe
-    from agent_hub.logic.common import _EMAIL_RE, _KV_RE, _NET_RE, _TOKEN_RE, safe
+    from agent_hub.logic.common import safe
 
     old_pats = (
         re.compile(r"(?i)(?:bearer\s+|sk-|ya29\.|eyJ)[\w./+_=-]{8,}"),
@@ -2915,11 +2919,11 @@ def test_safe_linear_and_no_narrowing():
         ),
     )
 
-    def mask_redacted(text: str, pats: tuple[re.Pattern[str], ...]) -> list[bool]:
+    def old_redacted_mask(text: str) -> list[bool]:
         redacted = [False] * len(text)
         cur = text
         idx_map: list[int | None] = list(range(len(text)))
-        for pat in pats:
+        for pat in old_pats:
             out_str: list[str] = []
             out_map: list[int | None] = []
             last = 0
@@ -2938,7 +2942,39 @@ def test_safe_linear_and_no_narrowing():
             cur, idx_map = "".join(out_str), out_map
         return redacted
 
-    # Must keep mid-word redaction (e.g., myaccount_id=x, my_access_token=x) and cover all old spans.
+    def covers_old(text: str, out: str, old_mask: list[bool]) -> bool:
+        """Every unredacted segment surviving in out must sit strictly outside old_mask."""
+        segs = out.split("[redacted]")
+        pos = 0
+        for idx, seg in enumerate(segs):
+            if not seg:
+                continue
+            if idx == 0:
+                if not text.startswith(seg) or any(old_mask[: len(seg)]):
+                    return False
+                pos = len(seg)
+                continue
+            if idx == len(segs) - 1:
+                tail_start = len(text) - len(seg)
+                if tail_start < pos or not text.endswith(seg) or any(old_mask[tail_start:]):
+                    return False
+                return True
+            search_from = pos
+            found = -1
+            while True:
+                hit = text.find(seg, search_from)
+                if hit == -1:
+                    break
+                if not any(old_mask[hit : hit + len(seg)]):
+                    found = hit
+                    break
+                search_from = hit + 1
+            if found == -1:
+                return False
+            pos = found + len(seg)
+        return True
+
+    # Mid-word redaction (myaccount_id=, user_password=, x-api-key:, my_access_token=) and exhaustive pairwise checks.
     adversarial = [
         "myaccount_id=x",
         "my_access_token=x",
@@ -2953,9 +2989,19 @@ def test_safe_linear_and_no_narrowing():
         "Authorization: Bearer abcdef123456 sk-abcdefgh1234 ya29.abcdefgh1234 eyJabcdefgh1234",
         "mailto:alice+tag@example.org 192.168.0.1 2001:db8::1",
     ]
-    assert "x" not in safe("myaccount_id=x") and "[redacted]" in safe("myaccount_id=x")
+    assert safe("myaccount_id=x") == "[redacted]"
     assert safe("my_access_token=x") == "[redacted]"
+    assert "secret" not in safe("user_password=secret") and "[redacted]" in safe(
+        "user_password=secret"
+    )
+    assert "secret" not in safe("x-api-key: secret") and "[redacted]" in safe("x-api-key: secret")
+    # Reviewer T1 reproducer: adversarial[7] + "+" + adversarial[6] must redact completely.
+    assert safe(f"{adversarial[7]}+{adversarial[6]}") == "[redacted]"
 
+    pair_seps = ["", " ", "+", ".", "-", "_", "@", ":", "=", ",", '"']
+    samples = list(adversarial) + [
+        f"{a}{sep}{b}" for a in adversarial for b in adversarial for sep in pair_seps
+    ]
     rng = random.Random(2026)
     tokens = [
         "my",
@@ -2983,36 +3029,130 @@ def test_safe_linear_and_no_narrowing():
         "fe80::1:2",
         "plainword",
     ]
-    seps = [" ", "\n", ", ", "=", ":", ": ", "+", ";"]
-    random_cases = []
-    for _ in range(500):
+    for _ in range(1000):
         n = rng.randint(2, 10)
-        random_cases.append(
-            "".join(rng.choice(tokens) + (rng.choice(seps) if i < n - 1 else "") for i in range(n))
+        samples.append(
+            "".join(
+                rng.choice(tokens) + (rng.choice(pair_seps) if i < n - 1 else "") for i in range(n)
+            )
         )
-    new_pats = (_TOKEN_RE, _KV_RE, _NET_RE, _EMAIL_RE)
-    for sample in (*adversarial, *random_cases):
-        old_mask = mask_redacted(sample, old_pats)
-        new_mask = mask_redacted(sample, new_pats)
-        assert not any(o and not n for o, n in zip(old_mask, new_mask, strict=True)), (
-            f"narrowed on {sample!r}"
-        )
+    assert len(samples) == 2596
+    for sample in samples:
+        om = old_redacted_mask(sample)
+        out = safe(sample)
+        assert covers_old(sample, out, om), f"narrowed on {sample!r} -> {out!r}"
 
     # describe() must redact BEFORE truncating to 4096 so a secret straddling the boundary never leaks.
     boundary_secret = ("a " * 2046) + "sk-1234567890secret"
     desc = describe(boundary_secret)
     assert len(desc) == 4096 and "sk-" not in desc and desc.endswith("[red")
 
-    # Linear runtime on 4096-char and 1MB continuous non-whitespace inputs (previously ~64ms at 4096).
-    for payload in ("x" * 4096, ("token" * 820)[:4096], ("a+b" * 1366)[:4096]):
-        assert safe(payload) == payload
-        # Best of three keeps a scheduler pause from failing a linear run (old code took ~64ms).
-        best = min(_elapsed(safe, payload) for _ in range(3))
-        assert best < 0.02
+    # T2 linearity: 4KB < 20ms (best of 3) and 64KB/16KB ratio < 8 (linear ~4 vs quadratic ~16).
+    for unit in ("x", "token", "account_", "a+b", "a@", "1.", "a:"):
+        s4 = (unit * (4096 // len(unit) + 1))[:4096]
+        s16 = (unit * (16384 // len(unit) + 1))[:16384]
+        s64 = (unit * (65536 // len(unit) + 1))[:65536]
+        best4 = min(_elapsed(safe, s4) for _ in range(3))
+        assert best4 < 0.02, f"{unit!r} 4KB took {best4 * 1000:.2f}ms"
+        best16 = min(_elapsed(safe, s16) for _ in range(3))
+        best64 = min(_elapsed(safe, s64) for _ in range(3))
+        ratio = best64 / best16
+        assert ratio < 8.0, (
+            f"{unit!r} non-linear: 16KB={best16 * 1000:.2f}ms, 64KB={best64 * 1000:.2f}ms, ratio={ratio:.2f}"
+        )
 
-    big_1mb = "x" * 1_000_000
-    assert safe(big_1mb) == big_1mb
-    assert min(_elapsed(safe, big_1mb) for _ in range(2)) < 2.0
+    for big_unit in ("x", "account_"):
+        big_1mb = (big_unit * (1_000_000 // len(big_unit) + 1))[:1_000_000]
+        assert safe(big_1mb) == big_1mb
+        assert min(_elapsed(safe, big_1mb) for _ in range(2)) < 2.0
+
+
+def test_trace_stable_ids():
+    from agent_hub.logic.backends.agy import _Projection
+    from agent_hub.logic.backends.codex import Turn
+
+    # 1. Codex tools: stable item id across started -> completed, 128-char cap, omit when missing/empty.
+    t_codex = Turn("thr-id", "turn-id")
+    t_codex.started(
+        {"type": "mcpToolCall", "id": "tool-1", "server": "s", "tool": "fs_read", "arguments": "a"}
+    )
+    assert t_codex.trace[0]["id"] == "tool-1" and t_codex.trace[0]["status"] == "running"
+    t_codex.item(
+        {
+            "type": "mcpToolCall",
+            "id": "tool-1",
+            "server": "s",
+            "tool": "fs_read",
+            "status": "completed",
+            "result": "ok",
+        }
+    )
+    assert t_codex.trace[0]["id"] == "tool-1" and t_codex.trace[0]["status"] == "completed"
+    long_id = "k" * 200
+    t_codex.started({"type": "commandExecution", "id": long_id, "command": "ls"})
+    assert t_codex.trace[1]["id"] == "k" * 128
+    t_codex.item({"type": "webSearch", "query": "no-id", "result": "ok"})
+    t_codex.item({"type": "webSearch", "id": "", "query": "empty-id", "result": "ok"})
+    assert "id" not in t_codex.trace[2] and "id" not in t_codex.trace[3]
+
+    # 2. Codex process messages: reviewer sequence
+    #    甲 candidate -> 乙 candidate -> 乙 completes as commentary (甲 restored) -> final arrives.
+    m_turn = Turn("thr-msg", "turn-msg")
+    m_turn.started({"type": "agentMessage", "id": "m-jia", "phase": "partial_answer"})
+    m_turn.delta("m-jia", "步骤甲")
+    assert m_turn.answer() == "步骤甲" and m_turn.trace == []
+
+    m_turn.started({"type": "agentMessage", "id": "m-yi", "phase": None})
+    m_turn.delta("m-yi", "步骤乙")
+    assert m_turn.answer() == "步骤乙"
+    assert [(e["id"], e["kind"], e["output"]) for e in m_turn.trace] == [
+        ("m-jia", "message", "步骤甲")
+    ]
+
+    m_turn.item({"type": "agentMessage", "id": "m-yi", "phase": "commentary", "text": "步骤乙"})
+    assert m_turn.answer() == "步骤甲"
+    assert [(e["id"], e["kind"], e["output"]) for e in m_turn.trace] == [
+        ("m-yi", "message", "步骤乙")
+    ]
+
+    m_turn.item(
+        {"type": "agentMessage", "id": "m-final", "phase": "final_answer", "text": "最终回答"}
+    )
+    assert m_turn.answer() == "最终回答"
+    assert [(e["id"], e["kind"], e["output"]) for e in m_turn.trace] == [
+        ("m-jia", "message", "步骤甲"),
+        ("m-yi", "message", "步骤乙"),
+    ]
+
+    # Anonymous agentMessage (missing id) and oversized message id (>128 chars).
+    anon_turn = Turn("thr-anon", "turn-anon")
+    anon_turn.item({"type": "agentMessage", "phase": "partial_answer", "text": "anon-step"})
+    anon_turn.delta("m" * 200, "long-id-step")
+    anon_turn.item(
+        {"type": "agentMessage", "id": "f", "phase": "final_answer", "text": "final-step"}
+    )
+    assert len(anon_turn.trace) == 2
+    assert "id" not in anon_turn.trace[0] and anon_turn.trace[0]["output"] == "anon-step"
+    assert anon_turn.trace[1]["id"] == "m" * 128 and anon_turn.trace[1]["output"] == "long-id-step"
+
+    # 3. AGY tools: stable toolCallId across tool_call -> tool_call_update, 128-char cap, omit when missing/empty.
+    proj = _Projection()
+    proj.apply({"sessionUpdate": "tool_call", "toolCallId": "agy-1", "title": "read"})
+    assert proj.trace()[0]["id"] == "agy-1" and proj.trace()[0]["status"] == "running"
+    proj.apply(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "agy-1",
+            "status": "completed",
+            "rawOutput": "ok",
+        }
+    )
+    assert proj.trace()[0]["id"] == "agy-1" and proj.trace()[0]["status"] == "completed"
+    proj.apply({"sessionUpdate": "tool_call", "toolCallId": "g" * 200, "title": "long"})
+    assert proj.trace()[1]["id"] == "g" * 128
+    proj.apply({"sessionUpdate": "tool_call", "title": "no-id"})
+    proj.apply({"sessionUpdate": "tool_call", "toolCallId": "", "title": "empty-id"})
+    assert "id" not in proj.trace()[2] and "id" not in proj.trace()[3]
 
 
 async def test_no_trace_select(paths, monkeypatch):

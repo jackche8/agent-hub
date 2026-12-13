@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ..common import HubError, Object
 from ..tool_policy import Plan
-from .base import Backend, Result, describe
+from .base import Backend, Result, describe, trace_id
 from .rpc import Rpc
 
 _TOOL_KINDS = frozenset(
@@ -33,7 +33,8 @@ def _tool_entry(item: Object, *, started: bool, previous: Object | None = None) 
     arguments = describe(item.get("arguments") or item.get("query") or item.get("command"))
     if not arguments and previous:
         arguments = previous.get("arguments", "")
-    return {
+    entry_id = trace_id(item.get("id")) or (previous.get("id") if previous else None)
+    entry: Object = {
         "kind": kind,
         "tool": item.get("tool") or (previous.get("tool") if previous else None) or kind,
         "server": item.get("server", previous.get("server", "") if previous else ""),
@@ -41,6 +42,9 @@ def _tool_entry(item: Object, *, started: bool, previous: Object | None = None) 
         "arguments": arguments,
         "output": describe(result),
     }
+    if entry_id:
+        entry["id"] = entry_id
+    return entry
 
 
 @dataclass
@@ -49,6 +53,7 @@ class _Message:
     phase: str | None
     text: str
     seq: int
+    item_id: str | None = None
     completed: bool = False
     was_candidate: bool = False
 
@@ -88,24 +93,20 @@ class Turn:
         truncation via describe() still applies.
         """
         if self._trace_dirty:
-            merged: list[tuple[int, Object]] = [
-                *((seq, dict(entry)) for seq, entry in self._tools),
-                *(
-                    (
-                        msg.seq,
-                        {
-                            "kind": "message",
-                            "tool": "message",
-                            "server": "",
-                            "status": "completed",
-                            "arguments": "",
-                            "output": describe(msg.text),
-                        },
-                    )
-                    for msg in self._messages.values()
-                    if msg.was_candidate and msg is not self._candidate and msg.text
-                ),
-            ]
+            merged: list[tuple[int, Object]] = [(seq, dict(entry)) for seq, entry in self._tools]
+            for msg in self._messages.values():
+                if msg.was_candidate and msg is not self._candidate and msg.text:
+                    entry: Object = {
+                        "kind": "message",
+                        "tool": "message",
+                        "server": "",
+                        "status": "completed",
+                        "arguments": "",
+                        "output": describe(msg.text),
+                    }
+                    if msg.item_id:
+                        entry["id"] = msg.item_id
+                    merged.append((msg.seq, entry))
             merged.sort(key=lambda pair: pair[0])
             self._trace_cache = [entry for _, entry in merged]
             self._trace_dirty = False
@@ -183,7 +184,7 @@ class Turn:
             return False
         msg = self._messages.get(item_id)
         if msg is None:
-            msg = _Message(item_id, phase, text, self._msg_seq(item_id))
+            msg = _Message(item_id, phase, text, self._msg_seq(item_id), item_id=trace_id(item_id))
             self._messages[item_id] = msg
         else:
             msg.text += text
@@ -226,13 +227,16 @@ class Turn:
                 return False
             if not isinstance(text, str):
                 return False
-            key = item_id or f"__anon_{self._next_seq()}"
+            entry_id = trace_id(item_id)
+            key = item_id if entry_id else f"__anon_{self._next_seq()}"
             prev_ans = self.answer()
             prev_candidate = self._candidate
             msg = self._messages.get(key)
             text_changed = False
             if msg is None:
-                msg = _Message(key, phase, text, self._msg_seq(key), completed=True)
+                msg = _Message(
+                    key, phase, text, self._msg_seq(key), item_id=entry_id, completed=True
+                )
                 self._messages[key] = msg
                 text_changed = bool(text)
             else:

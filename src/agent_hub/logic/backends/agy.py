@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from ..common import HubError, Object
 from ..mcp_catalog import check_workspace, read_catalog
 from ..tool_policy import AGY_BASE_PROMPT, Plan, agy_prompt
-from .base import Backend, Result, describe
+from .base import Backend, Result, describe, trace_id
 from .rpc import Rpc
 
 ANSI = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
@@ -77,6 +77,8 @@ class _Projection:
             item = self.tools.get(tid)
             if item is None:
                 item = {"tool": "tool", "status": "running", "arguments": "", "output": ""}
+                if entry_id := trace_id(tid):
+                    item["id"] = entry_id
                 self.tools[tid] = item
             if title := u.get("title") or u.get("toolName"):
                 item["tool"] = describe(title)

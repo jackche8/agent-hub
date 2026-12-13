@@ -308,7 +308,9 @@ async def test_live_stream_cross_process_and_security_headers(paths, tmp_path, m
 
                 assert msg["status"] == "running"
                 assert (
-                    msg["trace"][0]["tool"] == "fs_read" and msg["trace"][0]["status"] == "running"
+                    msg["trace"][0]["id"] == "t1"
+                    and msg["trace"][0]["tool"] == "fs_read"
+                    and msg["trace"][0]["status"] == "running"
                 )
                 listed = (await http.post("/api/agent/list", json={"backend": "codex"})).json()[
                     "agents"
@@ -335,9 +337,9 @@ async def test_live_stream_cross_process_and_security_headers(paths, tmp_path, m
 
             final = await service.agent_wait("codex", aid, tid, timeout_sec=10)
             assert final["status"] == "completed" and final["answer"] == "最终结论"
-            assert [(t["kind"], t["status"]) for t in final["trace"]] == [
-                ("mcpToolCall", "completed"),
-                ("message", "completed"),
+            assert [(t["id"], t["kind"], t["status"]) for t in final["trace"]] == [
+                ("t1", "mcpToolCall", "completed"),
+                ("p1", "message", "completed"),
             ]
             assert final["trace"][1]["output"] == "跨进程流式"
 

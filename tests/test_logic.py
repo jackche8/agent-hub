@@ -3210,6 +3210,51 @@ def test_codex_tool_schema_fields_and_falsy_values():
     assert turn.trace[-1]["arguments"] == ""
     assert turn.trace[-1]["output"] == describe({"message": "denied"})
 
+    # S2: schema-compliant mcpToolCall with status="failed" and result (no isError/error key).
+    failed_res = {"content": [{"type": "text", "text": "schema failed detail"}]}
+    turn.item(
+        {
+            "type": "mcpToolCall",
+            "id": "mcp-schema-failed",
+            "server": "srv",
+            "tool": "op",
+            "status": "failed",
+            "arguments": {"x": 1},
+            "result": failed_res,
+            "error": None,
+        }
+    )
+    assert turn.trace[-1]["status"] == "failed"
+    assert turn.trace[-1]["output"] == describe(failed_res)
+
+    # S1: terminal item/completed without output must NOT carry over stale output from item/started.
+    turn.started(
+        {
+            "type": "mcpToolCall",
+            "id": "mcp-stale",
+            "server": "srv",
+            "tool": "op",
+            "status": "inProgress",
+            "arguments": {"a": 1},
+            "result": {"content": [{"type": "text", "text": "provisional success"}]},
+        }
+    )
+    assert "provisional success" in turn.trace[-1]["output"]
+    turn.item(
+        {
+            "type": "mcpToolCall",
+            "id": "mcp-stale",
+            "server": "srv",
+            "tool": "op",
+            "status": "failed",
+            "arguments": {"a": 1},
+            "result": None,
+            "error": None,
+        }
+    )
+    assert turn.trace[-1]["status"] == "failed"
+    assert turn.trace[-1]["output"] == ""
+
     # 2. dynamicToolCall: reads arguments and contentItems (including empty list []).
     dyn_items = [{"type": "inputText", "text": "dynamic output"}]
     turn.item(
@@ -3238,22 +3283,44 @@ def test_codex_tool_schema_fields_and_falsy_values():
     )
     assert turn.trace[-1]["output"] == "[]"
 
-    # 3. fileChange: reads changes into output (not empty / "没有额外输出").
+    # 3. fileChange: started + completed both carry changes into output (not empty / "没有额外输出").
     changes = [{"path": "src/a.py", "kind": {"type": "update", "move_path": None}, "diff": "+x=1"}]
+    turn.started({"type": "fileChange", "id": "fc-1", "status": "inProgress", "changes": changes})
+    assert turn.trace[-1]["status"] == "running" and turn.trace[-1]["output"] == describe(changes)
     turn.item({"type": "fileChange", "id": "fc-1", "status": "completed", "changes": changes})
     assert turn.trace[-1]["arguments"] == ""
-    assert turn.trace[-1]["output"] == describe(changes)
+    assert turn.trace[-1]["status"] == "completed" and turn.trace[-1]["output"] == describe(changes)
 
     turn.item({"type": "fileChange", "id": "fc-empty", "status": "completed", "changes": []})
     assert turn.trace[-1]["output"] == "[]"
 
-    # 4. webSearch: reads query (fallback action) and results (plural).
+    # 4. webSearch (R2): action takes priority over top-level query so multi-query action.queries is preserved.
+    ws_action = {
+        "type": "search",
+        "query": "python docs",
+        "queries": ["python docs", "codex app-server schema"],
+    }
     ws_results = [{"title": "Python", "url": "https://python.org"}]
+    turn.item(
+        {
+            "type": "webSearch",
+            "id": "ws-action",
+            "query": "python docs...",
+            "action": ws_action,
+            "results": ws_results,
+        }
+    )
+    assert turn.trace[-1]["arguments"] == describe(ws_action)
+    assert "codex app-server schema" in turn.trace[-1]["arguments"]
+    assert turn.trace[-1]["output"] == describe(ws_results)
+
+    # When action is absent/None, webSearch falls back to query.
     turn.item(
         {
             "type": "webSearch",
             "id": "ws-1",
             "query": "python docs",
+            "action": None,
             "results": ws_results,
         }
     )
@@ -3317,6 +3384,144 @@ def test_codex_tool_schema_fields_and_falsy_values():
         }
     )
     assert turn.trace[-1]["arguments"] == "echo hi" and turn.trace[-1]["output"] == ""
+
+    # 7. imageView (R1): started + completed share stable id and capture path with empty output.
+    before_iv = len(turn.trace)
+    assert turn.started({"type": "imageView", "id": "iv-1", "path": "/tmp/diagram.png"}) is True
+    assert len(turn.trace) == before_iv + 1
+    assert turn.trace[-1] == {
+        "kind": "imageView",
+        "tool": "imageView",
+        "server": "",
+        "status": "running",
+        "arguments": "/tmp/diagram.png",
+        "output": "",
+        "id": "iv-1",
+    }
+    assert turn.item({"type": "imageView", "id": "iv-1", "path": "/tmp/diagram.png"}) is True
+    assert len(turn.trace) == before_iv + 1
+    assert turn.trace[-1]["id"] == "iv-1"
+    assert turn.trace[-1]["status"] == "completed"
+    assert turn.trace[-1]["arguments"] == "/tmp/diagram.png"
+    assert turn.trace[-1]["output"] == ""
+
+    # 8. imageGeneration (S4): merges distinct multi-fields into dict; single matched field keeps raw value.
+    img_inputs = [{"path": "/tmp/ref.png", "sha256": "deadbeef"}]
+    img_meta = {"width": 1024, "height": 1024}
+    assert (
+        turn.item(
+            {
+                "type": "imageGeneration",
+                "id": "ig-1",
+                "status": "completed",
+                "revisedPrompt": "a calm cat",
+                "inputImages": img_inputs,
+                "savedPath": "/tmp/cat.png",
+                "imageMetadata": img_meta,
+                "fileId": "file_123",
+                "result": "",
+            }
+        )
+        is True
+    )
+    assert turn.trace[-1]["id"] == "ig-1"
+    assert turn.trace[-1]["arguments"] == describe(
+        {"revisedPrompt": "a calm cat", "inputImages": img_inputs}
+    )
+    assert turn.trace[-1]["output"] == describe(
+        {"savedPath": "/tmp/cat.png", "imageMetadata": img_meta, "fileId": "file_123"}
+    )
+
+    img_fail = {"type": "usageLimitExceeded", "limitId": "img-daily", "resetsAt": 12345}
+    turn.item(
+        {
+            "type": "imageGeneration",
+            "id": "ig-fail",
+            "status": "failed",
+            "revisedPrompt": "only prompt",
+            "failure": img_fail,
+        }
+    )
+    assert turn.trace[-1]["arguments"] == "only prompt"
+    assert turn.trace[-1]["output"] == describe(img_fail)
+
+    # 9. functionCallOutput (S4): tool name from name, output from output.
+    fco_out = [{"type": "input_text", "text": "computed 42"}]
+    assert (
+        turn.started(
+            {
+                "type": "functionCallOutput",
+                "id": "fco-1",
+                "name": "calc_sum",
+                "output": fco_out,
+            }
+        )
+        is True
+    )
+    assert turn.trace[-1]["id"] == "fco-1" and turn.trace[-1]["tool"] == "calc_sum"
+    assert (
+        turn.item(
+            {
+                "type": "functionCallOutput",
+                "id": "fco-1",
+                "name": "calc_sum",
+                "output": fco_out,
+            }
+        )
+        is True
+    )
+    assert turn.trace[-1]["tool"] == "calc_sum"
+    assert turn.trace[-1]["arguments"] == ""
+    assert turn.trace[-1]["output"] == describe(fco_out)
+
+    # 10. sleep (S4): durationMs as input (including 0), empty output, stable id.
+    assert turn.started({"type": "sleep", "id": "slp-1", "durationMs": 0}) is True
+    assert turn.trace[-1]["id"] == "slp-1" and turn.trace[-1]["arguments"] == "0"
+    assert turn.item({"type": "sleep", "id": "slp-1", "durationMs": 1500}) is True
+    assert turn.trace[-1]["id"] == "slp-1"
+    assert turn.trace[-1]["status"] == "completed"
+    assert turn.trace[-1]["arguments"] == "1500"
+    assert turn.trace[-1]["output"] == ""
+
+    # 11. subAgentActivity (S4): merges agentPath, kind, agentThreadId, optional model/reasoningEffort.
+    assert (
+        turn.started(
+            {
+                "type": "subAgentActivity",
+                "id": "sa-1",
+                "agentPath": "/root/helper",
+                "agentThreadId": "thr-sub-1",
+                "kind": "started",
+                "model": "gpt-5",
+                "reasoningEffort": None,
+            }
+        )
+        is True
+    )
+    assert turn.trace[-1]["id"] == "sa-1" and turn.trace[-1]["status"] == "running"
+    assert (
+        turn.item(
+            {
+                "type": "subAgentActivity",
+                "id": "sa-1",
+                "agentPath": "/root/helper",
+                "agentThreadId": "thr-sub-1",
+                "kind": "completed",
+                "model": "gpt-5",
+            }
+        )
+        is True
+    )
+    assert turn.trace[-1]["id"] == "sa-1" and turn.trace[-1]["status"] == "completed"
+    assert turn.trace[-1]["arguments"] == describe(
+        {
+            "agentPath": "/root/helper",
+            "kind": "completed",
+            "agentThreadId": "thr-sub-1",
+            "model": "gpt-5",
+        }
+    )
+    assert turn.trace[-1]["output"] == ""
 
 
 def test_agy_falsy_raw_output_and_input():
@@ -3385,9 +3590,13 @@ def test_agy_falsy_raw_output_and_input():
 
 
 async def test_agy_command_error_output_and_stderr_isolation(paths, monkeypatch):
+    import asyncio
     import shlex
+    import signal
     import stat
     import sys
+    import time
+    from contextlib import suppress
 
     from agent_hub.logic.backends.agy import Agy
 
@@ -3397,7 +3606,7 @@ async def test_agy_command_error_output_and_stderr_isolation(paths, monkeypatch)
     driver.write_text(
         "\n".join(
             [
-                "import os, sys",
+                "import os, subprocess, sys",
                 "mode = sys.argv[1] if len(sys.argv) > 1 else ''",
                 "if mode == 'stderr_fail':",
                 "    sys.stdout.write('ignored stdout\\n')",
@@ -3414,6 +3623,21 @@ async def test_agy_command_error_output_and_stderr_isolation(paths, monkeypatch)
                 "elif mode == 'ok':",
                 "    sys.stderr.write('WARN diagnostic stderr line\\n')",
                 "    sys.stdout.write('clean stdout payload\\n')",
+                "    sys.exit(0)",
+                "elif mode == 'stderr_holder':",
+                "    holder = subprocess.Popen(",
+                "        [sys.executable, '-c', 'import time; time.sleep(30)'],",
+                "        stdin=subprocess.DEVNULL,",
+                "        stdout=subprocess.DEVNULL,",
+                "        stderr=None,",
+                "        start_new_session=True,",
+                "    )",
+                "    with open(os.environ['HOLDER_PID'], 'w') as f:",
+                "        f.write(str(holder.pid))",
+                "    sys.stderr.write('holder kept stderr open\\n')",
+                "    sys.stderr.flush()",
+                "    sys.stdout.write('fast-ok\\n')",
+                "    sys.stdout.flush()",
                 "    sys.exit(0)",
             ]
         )
@@ -3435,20 +3659,20 @@ async def test_agy_command_error_output_and_stderr_isolation(paths, monkeypatch)
     monkeypatch.setenv("FAKE_ERR", long_err)
     backend = Agy(paths, "agt-cmd")
 
-    # 1. Non-zero exit with 2000+ char stderr: message keeps prefix and full verbatim stderr.
+    # 1. Non-zero exit with 2000+ char stderr (S3): keeps prefix and exact unstripped verbatim stderr.
     with pytest.raises(HubError) as exc1:
         await backend.command("stderr_fail")
     assert exc1.value.code == "AGY_CLI"
-    assert str(exc1.value) == f"agy stderr_fail 失败（2）：{long_err}"
+    assert str(exc1.value) == f"agy stderr_fail 失败（2）：  {long_err}  \n"
     assert "ignored stdout" not in str(exc1.value)
 
-    # 2. Non-zero exit with empty stderr and non-empty stdout: falls back to stdout.
+    # 2. Non-zero exit with empty stderr and non-empty stdout (S3): falls back to exact unstripped stdout.
     with pytest.raises(HubError) as exc2:
         await backend.command("stdout_fail")
     assert exc2.value.code == "AGY_CLI"
-    assert str(exc2.value) == "agy stdout_fail 失败（3）：stdout-only error detail"
+    assert str(exc2.value) == "agy stdout_fail 失败（3）：  stdout-only error detail  \n"
 
-    # 3. Non-zero exit with both stderr and stdout empty: preserves generic fallback message.
+    # 3. Non-zero exit with both stderr and stdout whitespace-only: preserves generic fallback message.
     with pytest.raises(HubError) as exc3:
         await backend.command("empty_fail")
     assert exc3.value.code == "AGY_CLI"
@@ -3458,3 +3682,20 @@ async def test_agy_command_error_output_and_stderr_isolation(paths, monkeypatch)
     out = await backend.command("ok")
     assert out == "clean stdout payload\n"
     assert "WARN" not in out
+
+    # 5. R3: descendant holding stderr open must not block command() completion.
+    pid_file = paths.project / "holder.pid"
+    monkeypatch.setenv("HOLDER_PID", str(pid_file))
+    t0 = time.monotonic()
+    try:
+        fast_out = await asyncio.wait_for(backend.command("stderr_holder"), timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert fast_out == "fast-ok\n"
+        assert elapsed < 2.0
+        holder_pid = int(pid_file.read_text().strip())
+        # Confirm the descendant is still alive while command() already returned.
+        os.kill(holder_pid, 0)
+    finally:
+        if pid_file.exists():
+            with suppress(ValueError, ProcessLookupError, PermissionError):
+                os.killpg(int(pid_file.read_text().strip()), signal.SIGKILL)

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from contextlib import suppress
 from dataclasses import dataclass, field
 
@@ -159,31 +160,33 @@ class Agy(Backend):
         }
 
     async def command(self, *args):
-        proc = await asyncio.create_subprocess_exec(
-            "agy",
-            *args,
-            env=self.env(),
-            cwd=self.home,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), 35)
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-        if proc.returncode:
-            detail = (
-                stderr.decode(errors="replace").strip() or stdout.decode(errors="replace").strip()
+        with tempfile.TemporaryFile() as err_file:
+            proc = await asyncio.create_subprocess_exec(
+                "agy",
+                *args,
+                env=self.env(),
+                cwd=self.home,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=err_file,
             )
-            if detail:
-                raise HubError("AGY_CLI", f"agy {args[0]} 失败（{proc.returncode}）：{detail}")
-            raise HubError(
-                "AGY_CLI", f"agy {args[0]} 失败（{proc.returncode}），请确认 CLI 登录状态"
-            )
-        return stdout.decode(errors="replace")
+            try:
+                stdout, _ = await asyncio.wait_for(proc.communicate(), 35)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            out_text = stdout.decode(errors="replace")
+            if proc.returncode:
+                err_file.seek(0)
+                err_text = err_file.read().decode(errors="replace")
+                detail = err_text if err_text.strip() else (out_text if out_text.strip() else "")
+                if detail:
+                    raise HubError("AGY_CLI", f"agy {args[0]} 失败（{proc.returncode}）：{detail}")
+                raise HubError(
+                    "AGY_CLI", f"agy {args[0]} 失败（{proc.returncode}），请确认 CLI 登录状态"
+                )
+            return out_text
 
     async def usage(self):
         return parse_usage(await self.command("usage"))

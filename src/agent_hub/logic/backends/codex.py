@@ -13,30 +13,53 @@ from ..tool_policy import Plan
 from .base import Backend, Result, describe, trace_id
 from .rpc import Rpc
 
-_TOOL_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+type _Slot = str | tuple[str, ...]
+type _Spec = tuple[_Slot, ...]
+
+# Input/output field projection for all tool-like ThreadItem variants in Codex v2 schema.
+# Each slot in a spec is either a single field name or a priority tuple (first non-None wins);
+# multiple matched slots are merged into a dict, while a single matched slot keeps its raw value.
+_TOOL_FIELDS: dict[str, tuple[_Spec, _Spec]] = {
     "commandExecution": (("command",), ("aggregatedOutput",)),
     "fileChange": ((), ("changes",)),
-    "mcpToolCall": (("arguments",), ("error", "result")),
-    "webSearch": (("query", "action"), ("results",)),
-    "collabAgentToolCall": (("prompt", "receiverThreadIds"), ("agentsStates",)),
+    "mcpToolCall": (("arguments",), (("error", "result"),)),
+    "webSearch": ((("action", "query"),), ("results",)),
+    "collabAgentToolCall": ((("prompt", "receiverThreadIds"),), ("agentsStates",)),
     "dynamicToolCall": (("arguments",), ("contentItems",)),
+    "imageView": (("path",), ()),
+    "imageGeneration": (
+        ("revisedPrompt", "inputImages", "transparentBackground"),
+        ("failure", "savedPath", "imageMetadata", ("fileId", "result")),
+    ),
+    "functionCallOutput": ((), ("output",)),
+    "sleep": (("durationMs",), ()),
+    "subAgentActivity": (("agentPath", "kind", "agentThreadId", "model", "reasoningEffort"), ()),
 }
 _TOOL_KINDS = frozenset(_TOOL_FIELDS)
 _MISSING = object()
 
 
-def _pick(item: Object, keys: tuple[str, ...]) -> object:
-    for key in keys:
-        if key in item and item[key] is not None:
-            return item[key]
-    return _MISSING
+def _pick(item: Object, spec: _Spec) -> object:
+    picked: list[tuple[str, object]] = []
+    for slot in spec:
+        keys = (slot,) if isinstance(slot, str) else slot
+        for key in keys:
+            if key in item and item[key] is not None:
+                picked.append((key, item[key]))
+                break
+    if not picked:
+        return _MISSING
+    if len(picked) == 1:
+        return picked[0][1]
+    return dict(picked)
 
 
 def _tool_entry(item: Object, *, started: bool, previous: Object | None = None) -> Object:
     kind = item["type"]
-    in_keys, out_keys = _TOOL_FIELDS[kind]
-    raw_in = _pick(item, in_keys)
-    raw_out = _pick(item, out_keys)
+    in_spec, out_spec = _TOOL_FIELDS[kind]
+    raw_in = _pick(item, in_spec)
+    raw_out = _pick(item, out_spec)
+    # Legacy compatibility: retain isError dict check alongside schema status="failed".
     failed = isinstance(raw_out, dict) and raw_out.get("isError")
     status = "running" if started else ("error" if failed else item.get("status") or "completed")
     arguments = (
@@ -45,14 +68,17 @@ def _tool_entry(item: Object, *, started: bool, previous: Object | None = None) 
         else describe(raw_in)
     )
     output = (
-        (previous.get("output", "") if previous else "")
+        (previous.get("output", "") if started and previous else "")
         if raw_out is _MISSING
         else describe(raw_out)
     )
     entry_id = trace_id(item.get("id")) or (previous.get("id") if previous else None)
     entry: Object = {
         "kind": kind,
-        "tool": item.get("tool") or (previous.get("tool") if previous else None) or kind,
+        "tool": item.get("tool")
+        or item.get("name")
+        or (previous.get("tool") if previous else None)
+        or kind,
         "server": item.get("server", previous.get("server", "") if previous else ""),
         "status": status,
         "arguments": arguments,

@@ -89,8 +89,7 @@ class Turn:
         """Derive process trace deterministically from tools and displaced messages.
 
         All tool entries and previously displayed non-current candidate messages are kept
-        and merged chronologically by first-occurrence order (seq); single-entry content
-        truncation via describe() still applies.
+        and merged chronologically by first-occurrence order (seq).
         """
         if self._trace_dirty:
             merged: list[tuple[int, Object]] = [(seq, dict(entry)) for seq, entry in self._tools]
@@ -321,7 +320,7 @@ class Turn:
                 reason = (
                     (turn.get("error") or {}).get("message") or self.error or "Codex turn failed."
                 )
-                raise HubError("TURN_FAILED", str(reason)[:1500])
+                raise HubError("TURN_FAILED", str(reason))
             if changed and progress is not None:
                 progress(self.answer(), self.trace)
 

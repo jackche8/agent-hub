@@ -160,7 +160,7 @@ class Rpc:
                     self._events.put_nowait(marker)
                 if err := msg.get("error"):
                     detail = err.get("message") if isinstance(err, dict) else str(err)
-                    waiter.set_exception(HubError("CLI_RPC_ERROR", str(detail)[:1500]))
+                    waiter.set_exception(HubError("CLI_RPC_ERROR", str(detail)))
                 else:
                     result = msg.get("result")
                     waiter.set_result(result if isinstance(result, dict) else {})

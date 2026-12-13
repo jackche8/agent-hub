@@ -1854,8 +1854,12 @@ async def test_codex_tools_unbounded_and_rpc_item_started(paths):
         await turn.consume(_FakeQueueCli(events), lambda ans, tr: snaps.append((ans, tr)))
         == "completed"
     )
-    assert snaps[0][1][0]["status"] == "running" and len(snaps[0][1][0]["arguments"]) == 4096
-    assert snaps[1][1][0]["status"] == "completed" and len(snaps[1][1][0]["output"]) == 4096
+    assert snaps[0][1][0]["status"] == "running" and snaps[0][1][0]["arguments"] == json.dumps(
+        {"data": huge}, ensure_ascii=False
+    )
+    assert snaps[1][1][0]["status"] == "completed" and snaps[1][1][0]["output"] == json.dumps(
+        {"text": huge}, ensure_ascii=False
+    )
     assert len(turn.trace) == 2 and turn.trace[1]["status"] == "error"
 
     # Unbounded trace: tools and displaced messages are all kept chronologically without count cap,
@@ -1924,7 +1928,7 @@ async def test_codex_tools_unbounded_and_rpc_item_started(paths):
         assert unbounded.trace[-2]["arguments"] == "echo over"
         assert unbounded.trace[-1]["output"] == "direct-out"
 
-    # >128 tools and >32 displaced messages are all kept in chronological order; describe() still truncates.
+    # >128 tools and >32 displaced messages are all kept in chronological order without content truncation.
     full = Turn("thr-full", "turn-full")
     for i in range(129):
         full.started({"type": "commandExecution", "id": f"tool-{i}", "command": f"run {i}"})
@@ -1938,7 +1942,7 @@ async def test_codex_tools_unbounded_and_rpc_item_started(paths):
         }
     )
     full.delta("msg-0", "a" * 5000)
-    expected_tail: list[tuple[str, str]] = [("message", "a" * 4096)]
+    expected_tail: list[tuple[str, str]] = [("message", "a" * 5000)]
     for i in range(1, 40):
         full.delta(f"msg-{i}", f"text-{i}")
         if i < 39:
@@ -1972,7 +1976,7 @@ async def test_codex_tools_unbounded_and_rpc_item_started(paths):
     assert tools_in_trace[129]["output"] == "direct-129"
     assert tools_in_trace[-1]["output"] == "done-134"
     assert len(msgs_in_trace) == 39
-    assert len(msgs_in_trace[0]["output"]) == 4096
+    assert msgs_in_trace[0]["output"] == "a" * 5000
     assert [m["output"] for m in msgs_in_trace[1:]] == [f"text-{i}" for i in range(1, 39)]
     assert len(full.trace) == 174 and full.answer() == "text-39"
     # Verify exact chronological interleaving of tools and displaced messages.
@@ -2351,9 +2355,11 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
         cli.push("sid-1", u)
     await asyncio.wait_for(seen.wait(), timeout=2)
     assert not task.done()
-    assert snaps[0][1][0]["status"] == "running" and len(snaps[0][1][0]["arguments"]) == 4096
+    assert snaps[0][1][0]["status"] == "running" and snaps[0][1][0]["arguments"] == json.dumps(
+        {"b": huge}, ensure_ascii=False
+    )
     assert snaps[1][1][0]["status"] == "running"
-    assert snaps[2][1][0]["status"] == "completed" and len(snaps[2][1][0]["output"]) == 4096
+    assert snaps[2][1][0]["status"] == "completed" and snaps[2][1][0]["output"] == huge
     cli.push("sid-1", tail)
     cli.push("sid-1", usage)
     rel.set()
@@ -2410,7 +2416,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     assert imm_exc.value.code == "CLI_RPC_ERROR"
     assert imm_snaps == ["abc"]
 
-    # Unbounded tools in project_events: >128 tool calls are all retained in order and updatable; describe() still truncates.
+    # Unbounded tools in project_events: >128 tool calls are all retained in order and updatable without content truncation.
     many = [
         {
             "sessionUpdate": "tool_call",
@@ -2440,9 +2446,9 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     assert len(unbounded.trace) == 135
     assert [e["tool"] for e in unbounded.trace] == [f"t-{i}" for i in range(135)]
     assert unbounded.trace[0]["status"] == "completed" and unbounded.trace[0]["output"] == "ok-0"
-    assert len(unbounded.trace[0]["arguments"]) == 4096
+    assert unbounded.trace[0]["arguments"] == "a" * 5000
     assert unbounded.trace[134]["status"] == "completed"
-    assert len(unbounded.trace[134]["output"]) == 4096
+    assert unbounded.trace[134]["output"] == "z" * 5000
     from agent_hub.logic.backends.agy import _Projection
 
     live = _Projection()
@@ -2894,215 +2900,90 @@ async def test_agent_timing_fields_across_sessions_and_sources(paths, monkeypatc
         assert service.agent_get("codex", aid)["last_finished_at"] == t2_done["finished_at"]
 
 
-def _elapsed(fn, *args) -> float:
-    import time
+async def test_verbatim_content_and_errors(paths):
+    import sys
 
-    t0 = time.perf_counter()
-    fn(*args)
-    return time.perf_counter() - t0
+    from agent_hub.logic.backends.agy import _Projection
+    from agent_hub.logic.backends.codex import Turn
+    from agent_hub.logic.backends.rpc import Rpc
 
+    # 1. Codex and AGY 10,000-char tool outputs containing auth-like synthetic strings pass through verbatim.
+    prefix = "Authorization: Bearer tok_synthetic_12345678 password=synthetic_pw user@example.com "
+    payload = (prefix + ("line-data-0123456789 " * 500))[:10000]
+    assert len(payload) == 10000
 
-def test_safe_linear_and_no_narrowing():
-    import random
-    import re
-
-    from agent_hub.logic.backends.base import describe
-    from agent_hub.logic.common import safe
-
-    old_p1 = re.compile(r"(?i)(?:bearer\s+|sk-|ya29\.|eyJ)[\w./+_=-]{8,}")
-    old_p2 = re.compile(
-        r'(?i)"?(?:\w*token|account\w*|authorization|api[_-]?key|password|email|cookie)"?\s*[:=]\s*("[^"]*"|[^,\s]+)'
+    codex_turn = Turn("thr-raw", "turn-raw")
+    codex_turn.item(
+        {
+            "type": "commandExecution",
+            "id": "cmd-raw",
+            "command": "cat log",
+            "status": "completed",
+            "aggregatedOutput": payload,
+        }
     )
-    old_p3 = re.compile(
-        r"[\w.+-]+@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[a-fA-F0-9]{0,4}:){3,}[a-fA-F0-9:]+"
+    assert codex_turn.trace[0]["output"] == payload
+
+    agy_proj = _Projection()
+    agy_proj.apply(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-raw",
+            "title": "fs_read",
+            "status": "completed",
+            "rawOutput": payload,
+        }
     )
+    assert agy_proj.trace()[0]["output"] == payload
 
-    def old_safe(text: str) -> str:
-        text = old_p1.sub("[redacted]", text)
-        text = old_p2.sub("[redacted]", text)
-        return old_p3.sub("[redacted]", text)
+    # 2. HubError, Codex TURN_FAILED, and Rpc CLI_RPC_ERROR preserve full messages without redaction or truncation.
+    long_err = prefix + ("E" * 2000)
+    err = HubError("TEST_ERR", long_err)
+    assert str(err) == long_err and err.payload() == {"code": "TEST_ERR", "message": long_err}
 
-    # 1. Original 2,596 samples (12 adversarial + 1,584 pairwise + 1,000 seeded random).
-    adversarial = [
-        "myaccount_id=x",
-        "my_access_token=x",
-        '"myaccount_id": "secret"',
-        '"my_access_token": "secret"',
-        'x"token": "secret"',
-        "foo_password=bar baz_api-key=123 qux_api_key=abc my_cookie=sid",
-        "user1@a.com+user2@b.com+user3@c.com",
-        "fe80::1:2user@host.com",
-        "10.0.0.1@host.com",
-        "a.10.0.0.1.b@host.com",
-        "Authorization: Bearer abcdef123456 sk-abcdefgh1234 ya29.abcdefgh1234 eyJabcdefgh1234",
-        "mailto:alice+tag@example.org 192.168.0.1 2001:db8::1",
+    fail_turn = Turn("thr-err", "turn-err")
+    fail_events = [
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thr-err",
+                "turn": {"id": "turn-err", "status": "failed", "error": {"message": long_err}},
+            },
+        }
     ]
-    pair_seps = ["", " ", "+", ".", "-", "_", "@", ":", "=", ",", '"']
-    samples = list(adversarial) + [
-        f"{a}{sep}{b}" for a in adversarial for b in adversarial for sep in pair_seps
-    ]
-    rng = random.Random(2026)
-    tokens = [
-        "my",
-        "foo_",
-        '"token"',
-        "token",
-        "account_id",
-        "myaccount_id",
-        "my_access_token",
-        "authorization",
-        "api_key",
-        "api-key",
-        "password",
-        "email",
-        "cookie",
-        "secret",
-        '"val 1"',
-        "bearer abcdef123456",
-        "sk-1234567890",
-        "ya29.abcdefghij",
-        "eyJabcdefgh",
-        "user@host.com",
-        "a+b.c-d@sub.example.com",
-        "10.0.0.1",
-        "fe80::1:2",
-        "plainword",
-    ]
-    for _ in range(1000):
-        n = rng.randint(2, 10)
-        samples.append(
-            "".join(
-                rng.choice(tokens) + (rng.choice(pair_seps) if i < n - 1 else "") for i in range(n)
-            )
-        )
-    assert len(samples) == 2596
+    with pytest.raises(HubError) as codex_exc:
+        await fail_turn.consume(_FakeQueueCli(fail_events))
+    assert codex_exc.value.code == "TURN_FAILED" and str(codex_exc.value) == long_err
 
-    # 2. Reviewer scenarios:
-    #    (a) headers array with Bearer header followed by secret fields (values with spaces / commas),
-    #    (b) quoted auth header followed by 3200 chars of normal prose ending with a quote,
-    #    (c) >8..<=64-char prefixes/suffixes/local parts to guard the 64 cap.
-    reviewer_cases: list[str] = [
-        "my_service_oauth_access_token=secret123",
-        "account_organization_member_id=secret123",
-        "long.local.part.user+tag@example.com",
-    ]
-    for field in ("password", "cookie", "email", "api_key", "account_id", "access_token"):
-        for val in ("alpha beta secret14", "alpha,beta,secret14", "top secret, extra"):
-            reviewer_cases.append(
-                json.dumps({"headers": ["Authorization: Bearer tok1234567890"], field: val})
-            )
-    reviewer_cases.append(
-        json.dumps(
-            {
-                "headers": ["Authorization: Bearer tok1234567890"],
-                "password": "secret with space",
-                "cookie": "sid=1, theme=dark",
-                "email": "alice@example.com",
-                "api_key": "k1, k2",
-                "account_id": "acct 001",
-                "access_token": "tok val, tail",
-            }
+    fake_err_rpc = paths.project / "fake_err_rpc.py"
+    fake_err_rpc.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                f"err_msg = {long_err!r}",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    if msg.get('method') == 'initialize':",
+                "        print(json.dumps({'id': msg['id'], 'result': {}}), flush=True)",
+                "    elif msg.get('method') == 'boom':",
+                "        print(json.dumps({'id': msg['id'], 'error': {'message': err_msg}}), flush=True)",
+                "        break",
+            ]
         )
     )
-    prose_3200 = ("normal log output line 0123456789 " * 100)[:3200]
-    quoted_then_prose = f'"Authorization: Bearer abcdef123456" {prose_3200}"'
-    quoted_json_prose = json.dumps(
-        {"header": "Authorization: Bearer abcdef123456", "message": prose_3200}
-    )
-    reviewer_cases.extend([quoted_then_prose, quoted_json_prose])
-
-    # 3. Random JSON tool outputs (200 cases, mixed keyword/normal keys, spaces/commas/quotes in values).
-    json_keys = [
-        "status",
-        "message",
-        "path",
-        "note",
-        "password",
-        "cookie",
-        "email",
-        "api_key",
-        "api-key",
-        "authorization",
-        "account_id",
-        "account_member_profile_id",
-        "access_token",
-        "service_refresh_token",
-    ]
-    json_vals = [
-        "plain ok",
-        "alpha, beta, gamma",
-        'quoted "inner" value',
-        "Authorization: Bearer tok1234567890",
-        "sk-1234567890abcdef",
-        "service.user.name+tag@example.org",
-        "10.0.0.1",
-        "2001:db8::1",
-        "secret with spaces and, commas",
-    ]
-    json_cases = [
-        json.dumps({rng.choice(json_keys): rng.choice(json_vals) for _ in range(rng.randint(2, 6))})
-        for _ in range(200)
-    ]
-
-    # Exact char-for-char equality against a55c1e2 safe() for all samples without >64-char runs.
-    all_eq_samples = [
-        s for s in (*samples, *reviewer_cases, *json_cases) if not re.search(r"[\w.+-]{65}", s)
-    ]
-    assert len(all_eq_samples) == 2818
-    for sample in all_eq_samples:
-        assert safe(sample) == old_safe(sample), f"mismatch on {sample!r}"
-    # Confirm 3200-char prose after quoted header is preserved intact (no over-redaction).
-    assert prose_3200 in safe(quoted_then_prose)
-    assert prose_3200 in safe(quoted_json_prose)
-    # Confirm Bearer header + adjacent password value does not leak secret tail.
-    combo_hdr = json.dumps(
-        {"headers": ["Authorization: Bearer tok1234567890"], "password": "secret14chars tail"}
-    )
-    assert "secret14chars" not in safe(combo_hdr) and "tail" not in safe(combo_hdr)
-
-    # 4. >64-char boundary: value/domain and at least trailing 64 chars of local part are redacted.
-    p70_tok = "a" * 70 + "_token=SECRET"
-    tok_out = safe(p70_tok)
-    assert "SECRET" not in tok_out and "[redacted]" in tok_out
-
-    p70_email = "u" * 70 + "@example.com"
-    email_out = safe(p70_email)
-    assert (
-        "example.com" not in email_out
-        and email_out.endswith("[redacted]")
-        and len(email_out.removesuffix("[redacted]")) <= 6
-    )
-
-    # 5. describe() still redacts BEFORE truncating to 4096 so a boundary secret never leaks.
-    boundary_secret = ("a " * 2046) + "sk-1234567890secret"
-    desc = describe(boundary_secret)
-    assert len(desc) == 4096 and "sk-" not in desc and desc.endswith("[red")
-
-    # 6. Linearity: 4KB < 20ms (best of 3) and 64KB/16KB ratio < 8 (linear ~4 vs quadratic ~16).
-    for unit in ("x", "token", "account_", "a+b", "a@", "1.", "a:", "sk-", '"password": '):
-        s4 = (unit * (4096 // len(unit) + 1))[:4096]
-        s16 = (unit * (16384 // len(unit) + 1))[:16384]
-        s64 = (unit * (65536 // len(unit) + 1))[:65536]
-        best4 = min(_elapsed(safe, s4) for _ in range(3))
-        assert best4 < 0.02, f"{unit!r} 4KB took {best4 * 1000:.2f}ms"
-        best16 = min(_elapsed(safe, s16) for _ in range(3))
-        best64 = min(_elapsed(safe, s64) for _ in range(3))
-        ratio = best64 / best16
-        assert ratio < 8.0, (
-            f"{unit!r} non-linear: 16KB={best16 * 1000:.2f}ms, 64KB={best64 * 1000:.2f}ms, ratio={ratio:.2f}"
-        )
-
-    for big_unit in ("x", "account_"):
-        big_1mb = (big_unit * (1_000_000 // len(big_unit) + 1))[:1_000_000]
-        assert safe(big_1mb) == big_1mb
-        assert min(_elapsed(safe, big_1mb) for _ in range(2)) < 2.0
+    async with Rpc(
+        [sys.executable, str(fake_err_rpc)], str(paths.project), os.environ.copy()
+    ) as cli:
+        with pytest.raises(HubError) as rpc_exc:
+            await cli.request("boom", {}, timeout=5)
+    assert rpc_exc.value.code == "CLI_RPC_ERROR" and str(rpc_exc.value) == long_err
 
 
 def test_trace_stable_ids():
     from agent_hub.logic.backends.agy import _Projection
     from agent_hub.logic.backends.codex import Turn
 
-    # 1. Codex tools: stable item id across started -> completed, 128-char cap, omit when missing/empty.
+    # 1. Codex tools: stable item id across started -> completed, verbatim length, omit when missing/empty.
     t_codex = Turn("thr-id", "turn-id")
     t_codex.started(
         {"type": "mcpToolCall", "id": "tool-1", "server": "s", "tool": "fs_read", "arguments": "a"}
@@ -3121,7 +3002,7 @@ def test_trace_stable_ids():
     assert t_codex.trace[0]["id"] == "tool-1" and t_codex.trace[0]["status"] == "completed"
     long_id = "k" * 200
     t_codex.started({"type": "commandExecution", "id": long_id, "command": "ls"})
-    assert t_codex.trace[1]["id"] == "k" * 128
+    assert t_codex.trace[1]["id"] == long_id
     t_codex.item({"type": "webSearch", "query": "no-id", "result": "ok"})
     t_codex.item({"type": "webSearch", "id": "", "query": "empty-id", "result": "ok"})
     assert "id" not in t_codex.trace[2] and "id" not in t_codex.trace[3]
@@ -3155,18 +3036,21 @@ def test_trace_stable_ids():
         ("m-yi", "message", "步骤乙"),
     ]
 
-    # Anonymous agentMessage (missing id) and oversized message id (>128 chars).
+    # Anonymous agentMessage (missing id) and long message id (>128 chars preserved verbatim).
     anon_turn = Turn("thr-anon", "turn-anon")
     anon_turn.item({"type": "agentMessage", "phase": "partial_answer", "text": "anon-step"})
-    anon_turn.delta("m" * 200, "long-id-step")
+    long_msg_id = "m" * 200
+    anon_turn.delta(long_msg_id, "long-id-step")
     anon_turn.item(
         {"type": "agentMessage", "id": "f", "phase": "final_answer", "text": "final-step"}
     )
     assert len(anon_turn.trace) == 2
     assert "id" not in anon_turn.trace[0] and anon_turn.trace[0]["output"] == "anon-step"
-    assert anon_turn.trace[1]["id"] == "m" * 128 and anon_turn.trace[1]["output"] == "long-id-step"
+    assert (
+        anon_turn.trace[1]["id"] == long_msg_id and anon_turn.trace[1]["output"] == "long-id-step"
+    )
 
-    # 3. AGY tools: stable toolCallId across tool_call -> tool_call_update, 128-char cap, omit when missing/empty.
+    # 3. AGY tools: stable toolCallId across tool_call -> tool_call_update, verbatim length, omit when missing/empty.
     proj = _Projection()
     proj.apply({"sessionUpdate": "tool_call", "toolCallId": "agy-1", "title": "read"})
     assert proj.trace()[0]["id"] == "agy-1" and proj.trace()[0]["status"] == "running"
@@ -3179,8 +3063,9 @@ def test_trace_stable_ids():
         }
     )
     assert proj.trace()[0]["id"] == "agy-1" and proj.trace()[0]["status"] == "completed"
-    proj.apply({"sessionUpdate": "tool_call", "toolCallId": "g" * 200, "title": "long"})
-    assert proj.trace()[1]["id"] == "g" * 128
+    long_agy_id = "g" * 200
+    proj.apply({"sessionUpdate": "tool_call", "toolCallId": long_agy_id, "title": "long"})
+    assert proj.trace()[1]["id"] == long_agy_id
     proj.apply({"sessionUpdate": "tool_call", "title": "no-id"})
     proj.apply({"sessionUpdate": "tool_call", "toolCallId": "", "title": "empty-id"})
     assert "id" not in proj.trace()[2] and "id" not in proj.trace()[3]

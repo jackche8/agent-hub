@@ -6,18 +6,18 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..common import Object, Paths, safe
+from ..common import Object, Paths
 from ..tool_policy import Plan
 
 
 def describe(value):
     if value is None:
         return ""
-    return safe(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))[:4096]
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
 def trace_id(value: object) -> str | None:
-    return value[:128] if isinstance(value, str) and value else None
+    return value if isinstance(value, str) and value else None
 
 
 @dataclass

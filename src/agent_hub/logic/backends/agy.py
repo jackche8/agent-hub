@@ -377,6 +377,7 @@ class Agy(Backend):
         on_ops: Callable[[list[ProjectionOp]], None] | None = None,
         cancel_event: asyncio.Event | None = None,
         commands_timeout: float = 5.0,
+        cancel_timeout: float = 3.0,
         before_send: Callable[[], None] | None = None,
         boundary_state: dict[str, bool] | None = None,
     ) -> Result:
@@ -438,27 +439,53 @@ class Agy(Backend):
                     ingest(params)
 
             consumer = asyncio.create_task(pump())
-            try:
-                req_kwargs: dict[str, object] = {"timeout": None, "marker": boundary}
-                if sink is not None:
-                    req_kwargs["sink"] = sink
-                reply = await cli.request(
+            req_kwargs: dict[str, object] = {"timeout": None, "marker": boundary}
+            if sink is not None:
+                req_kwargs["sink"] = sink
+            prompt_task = asyncio.create_task(
+                cli.request(
                     "session/prompt",
                     {"sessionId": sid, "prompt": [{"type": "text", "text": actual_prompt}]},
                     **req_kwargs,
                 )
+            )
+            try:
+                done, _ = await asyncio.wait(
+                    {prompt_task, consumer}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if consumer in done and not prompt_task.done():
+                    if not consumer.cancelled() and consumer.exception() is not None:
+                        prompt_task.cancel()
+                        with suppress(BaseException):
+                            await prompt_task
+                        consumer.result()
+                reply = await prompt_task
                 await consumer
             except asyncio.CancelledError:
-                with suppress(HubError):
-                    await cli.notify("session/cancel", {"sessionId": sid})
+                if not prompt_task.done():
+                    prompt_task.cancel()
+                    with suppress(BaseException):
+                        await prompt_task
+                with suppress(HubError, TimeoutError):
+                    if isinstance(cli, Rpc):
+                        await cli.notify(
+                            "session/cancel", {"sessionId": sid}, timeout=cancel_timeout
+                        )
+                    else:
+                        async with asyncio.timeout(cancel_timeout):
+                            await cli.notify("session/cancel", {"sessionId": sid})
                 consumer.cancel()
-                with suppress(asyncio.CancelledError):
+                with suppress(asyncio.CancelledError, HubError):
                     await consumer
                 if not reached_boundary:
                     with suppress(HubError):
                         drain_remaining()
                 raise
             except BaseException:
+                if not prompt_task.done():
+                    prompt_task.cancel()
+                    with suppress(BaseException):
+                        await prompt_task
                 consumer_failed = False
                 if not consumer.done():
                     consumer.cancel()

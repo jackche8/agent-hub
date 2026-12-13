@@ -4565,3 +4565,247 @@ async def test_codex_resident_two_turns_separate_bind_and_launch_config(paths, m
         assert bound_sessions == ["thr-res-1"]
         assert bound_turns == ["nt-1", "nt-2", "nt-3"]
         assert seen_turns == {"nt-1", "nt-2", "nt-3"}
+
+
+async def test_rpc_notify_and_agy_cancel_timeout_when_stdin_blocked(paths):
+    import asyncio
+    import sys
+
+    from agent_hub.logic.backends.rpc import Rpc
+
+    # Subprocess handles initialize + session/new, then stops reading stdin forever.
+    driver = paths.project / "fake_blocked_stdin.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, sys, time",
+                "def emit(obj):",
+                "    sys.stdout.write(json.dumps(obj) + '\\n')",
+                "    sys.stdout.flush()",
+                "for _ in range(2):",
+                "    raw = sys.stdin.readline()",
+                "    if not raw:",
+                "        break",
+                "    msg = json.loads(raw)",
+                "    if msg.get('method') == 'initialize':",
+                "        emit({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'agentCapabilities': {}}})",
+                "    elif msg.get('method') == 'session/new':",
+                "        emit({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'sessionId': 's-blk'}})",
+                "time.sleep(30)",
+            ]
+        )
+    )
+
+    backend = Agy(paths, "agt-blk")
+    big_payload = "x" * (512 * 1024)
+
+    # 1. Direct Rpc.notify(..., timeout=...) times out with RPC_TIMEOUT instead of hanging on drain().
+    async with Rpc(
+        [sys.executable, str(driver)],
+        str(paths.project),
+        backend.env(),
+        acp=True,
+        resident=True,
+    ) as cli:
+        sid = (await cli.request("session/new", {"cwd": str(paths.project), "mcpServers": []}))[
+            "sessionId"
+        ]
+        with pytest.raises(HubError) as exc_info:
+            await asyncio.wait_for(
+                cli.notify("session/cancel", {"sessionId": sid, "pad": big_payload}, timeout=0.08),
+                timeout=1.5,
+            )
+        assert exc_info.value.code == "RPC_TIMEOUT"
+
+    # 2. Cancelling Agy.run_turn after a large prompt fills stdin does not hang in session/cancel drain().
+    async with Rpc(
+        [sys.executable, str(driver)],
+        str(paths.project),
+        backend.env(),
+        acp=True,
+        resident=True,
+    ) as cli:
+        sid = (await cli.request("session/new", {"cwd": str(paths.project), "mcpServers": []}))[
+            "sessionId"
+        ]
+        turn_task = asyncio.create_task(
+            backend.run_turn(cli, sid, big_payload, cancel_timeout=0.08)
+        )
+        # Wait until stdin write buffer is backpressured (drain() is blocked).
+        for _ in range(50):
+            if cli.proc.stdin and cli.proc.stdin.transport.get_write_buffer_size() > 0:
+                break
+            await asyncio.sleep(0.01)
+        turn_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn_task, timeout=1.5)
+
+
+async def test_rpc_exits_promptly_when_grandchild_holds_stdout(paths):
+    import asyncio
+    import signal
+    import sys
+    from contextlib import suppress
+
+    from agent_hub.logic.backends.rpc import Rpc
+    from agent_hub.logic.tool_policy import Plan
+
+    driver = paths.project / "fake_stdout_holder_cli.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, os, subprocess, sys",
+                "mode = sys.argv[1]",
+                "pid_path = sys.argv[2]",
+                "def emit(obj):",
+                "    sys.stdout.write(json.dumps(obj) + '\\n')",
+                "    sys.stdout.flush()",
+                "for raw in sys.stdin:",
+                "    msg = json.loads(raw)",
+                "    method = msg.get('method')",
+                "    mid = msg.get('id')",
+                "    params = msg.get('params') or {}",
+                "    if method == 'initialize':",
+                "        if mode == 'acp':",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'agentCapabilities': {}}})",
+                "        else:",
+                "            emit({'id': mid, 'result': {'ok': True}})",
+                "    elif method == 'initialized':",
+                "        pass",
+                "    elif method == 'session/new':",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's-hold'}})",
+                "    elif method == 'thread/start':",
+                "        emit({'id': mid, 'result': {'thread': {'id': 'thr-hold'}, 'sandbox': {'type': 'readOnly'}, 'cwd': params['cwd']}})",
+                "    elif method in ('session/prompt', 'turn/start'):",
+                "        if method == 'turn/start':",
+                "            emit({'id': mid, 'result': {'turn': {'id': 'nt-hold'}}})",
+                "        holder = subprocess.Popen(",
+                "            [sys.executable, '-c', 'import time; time.sleep(30)'],",
+                "            stdin=subprocess.DEVNULL,",
+                "            stdout=None,",
+                "            stderr=subprocess.DEVNULL,",
+                "            start_new_session=True,",
+                "        )",
+                "        with open(pid_path, 'w') as f:",
+                "            f.write(str(holder.pid))",
+                "        sys.exit(1)",
+            ]
+        )
+    )
+
+    # 1. AGY ACP: CLI exits mid-prompt while grandchild keeps stdout open -> fails promptly with CLI_EXITED.
+    pid_acp = paths.project / "holder_acp.pid"
+    exits_acp = []
+    agy = Agy(paths, "agt-hold")
+    try:
+        async with Rpc(
+            [sys.executable, str(driver), "acp", str(pid_acp)],
+            str(paths.project),
+            agy.env(),
+            acp=True,
+            resident=True,
+            on_exit=exits_acp.append,
+        ) as cli:
+            sid = (await cli.request("session/new", {"cwd": str(paths.project), "mcpServers": []}))[
+                "sessionId"
+            ]
+            with pytest.raises(HubError) as exc1:
+                await asyncio.wait_for(agy.run_turn(cli, sid, "go"), timeout=2.0)
+            assert exc1.value.code == "CLI_EXITED"
+            assert not cli.is_alive
+            assert [e.code for e in exits_acp] == ["CLI_EXITED"]
+            with pytest.raises(HubError) as cmd_exc:
+                await cli.wait_commands(sid, timeout=1.0)
+            assert cmd_exc.value.code == "CLI_EXITED"
+            # Confirm grandchild is still alive holding stdout while Rpc already failed promptly.
+            os.kill(int(pid_acp.read_text().strip()), 0)
+    finally:
+        if pid_acp.exists():
+            with suppress(ValueError, ProcessLookupError, PermissionError):
+                os.killpg(int(pid_acp.read_text().strip()), signal.SIGKILL)
+
+    # 2. Codex app-server: CLI exits mid-turn while grandchild keeps stdout open -> turn_sink fails promptly.
+    pid_codex = paths.project / "holder_codex.pid"
+    exits_codex = []
+    codex = Codex(paths, "agt-hold-codex")
+    plan = Plan(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model=None,
+        effort=None,
+        native=[],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+    try:
+        async with Rpc(
+            [sys.executable, str(driver), "codex", str(pid_codex)],
+            str(paths.project),
+            agy.env(),
+            resident=True,
+            on_exit=exits_codex.append,
+        ) as cli:
+            tid = await codex.open_thread(cli, plan, None)
+            with pytest.raises(HubError) as exc2:
+                await asyncio.wait_for(codex.run_turn(cli, tid, plan, "go"), timeout=2.0)
+            assert exc2.value.code == "CLI_EXITED"
+            assert [e.code for e in exits_codex] == ["CLI_EXITED"]
+            os.kill(int(pid_codex.read_text().strip()), 0)
+    finally:
+        if pid_codex.exists():
+            with suppress(ValueError, ProcessLookupError, PermissionError):
+                os.killpg(int(pid_codex.read_text().strip()), signal.SIGKILL)
+
+
+async def test_agy_consumer_error_aborts_pending_prompt_immediately(paths):
+    import asyncio
+    import sys
+
+    from agent_hub.logic.backends.rpc import Rpc
+
+    # Subprocess emits a malformed session/update during session/prompt and NEVER replies to prompt.
+    driver = paths.project / "fake_agy_bad_update_no_reply.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "def emit(obj):",
+                "    sys.stdout.write(json.dumps(obj) + '\\n')",
+                "    sys.stdout.flush()",
+                "for raw in sys.stdin:",
+                "    msg = json.loads(raw)",
+                "    method = msg.get('method')",
+                "    mid = msg.get('id')",
+                "    if method == 'initialize':",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'agentCapabilities': {}}})",
+                "    elif method == 'session/new':",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's-bad'}})",
+                "    elif method == 'session/prompt':",
+                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's-bad', 'update': 'not-a-dict'}})",
+                "        # Intentionally never reply to session/prompt; keep process alive.",
+            ]
+        )
+    )
+
+    backend = Agy(paths, "agt-bad-upd")
+    async with Rpc(
+        [sys.executable, str(driver)],
+        str(paths.project),
+        backend.env(),
+        acp=True,
+        resident=True,
+    ) as cli:
+        sid = (await cli.request("session/new", {"cwd": str(paths.project), "mcpServers": []}))[
+            "sessionId"
+        ]
+        boundary_state = {}
+        with pytest.raises(HubError) as exc_info:
+            await asyncio.wait_for(
+                backend.run_turn(cli, sid, "hi", boundary_state=boundary_state),
+                timeout=1.5,
+            )
+        assert exc_info.value.code == "PROTOCOL_ERROR"
+        assert "会话更新" in str(exc_info.value)
+        assert boundary_state == {"confirmed": False}

@@ -26,7 +26,21 @@ _TURN_METHODS = frozenset(
 )
 
 
+class _RpcProtocol(asyncio.subprocess.SubprocessStreamProtocol):
+    """Stream protocol that signals child exit immediately even if a descendant holds stdout open."""
+
+    def __init__(self, limit: int, loop: asyncio.AbstractEventLoop, exited: asyncio.Event) -> None:
+        super().__init__(limit=limit, loop=loop)
+        self._exited = exited
+
+    def process_exited(self) -> None:
+        super().process_exited()
+        self._exited.set()
+
+
 class Rpc:
+    _EXIT_GRACE = 0.1
+
     def __init__(
         self,
         argv: list[str],
@@ -63,8 +77,11 @@ class Rpc:
         )
 
     async def __aenter__(self) -> Self:
+        loop = asyncio.get_running_loop()
+        self._proc_exited = asyncio.Event()
         try:
-            self.proc = await asyncio.create_subprocess_exec(
+            transport, protocol = await loop.subprocess_exec(
+                lambda: _RpcProtocol(limit=32 * 1024 * 1024, loop=loop, exited=self._proc_exited),
                 *self.argv,
                 cwd=self.cwd,
                 env=self.env,
@@ -73,11 +90,13 @@ class Rpc:
                 # Never mix CLI diagnostics with the MCP client's stdout or tool results.
                 stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True,
-                limit=32 * 1024 * 1024,
             )
+            self._transport = transport
+            self.proc = asyncio.subprocess.Process(transport, protocol, loop)
         except OSError as exc:
             raise HubError("CLI_START_FAILED", f"Could not start CLI. {exc}") from exc
         self._reader = asyncio.create_task(self._read())
+        self._waiter = asyncio.create_task(self._watch_exit())
         try:
             params: Object = {"clientInfo": {"name": "agent-hub", "version": "0.1.0"}}
             if self.acp:
@@ -86,7 +105,7 @@ class Rpc:
                 params["capabilities"] = {"experimentalApi": True}
             self.hello = await self.request("initialize", params)
             if not self.acp:
-                await self._send({"method": "initialized", "params": {}})
+                await self._send({"method": "initialized", "params": {}}, timeout=30)
         except BaseException:
             await self.close()
             raise
@@ -100,15 +119,19 @@ class Rpc:
             self.proc.stdin.close()
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
-                await asyncio.wait_for(self.proc.wait(), 1.5)
+                await asyncio.wait_for(self._proc_exited.wait(), 1.5)
                 break
             except TimeoutError:
                 with suppress(ProcessLookupError):
                     os.killpg(self.proc.pid, sig)
-        await self.proc.wait()
-        self._reader.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._reader
+        await self._proc_exited.wait()
+        for task in (getattr(self, "_waiter", None), getattr(self, "_reader", None)):
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        if (transport := getattr(self, "_transport", None)) is not None:
+            transport.close()
 
     def attach_sink(self) -> asyncio.Queue[object]:
         """Register an exclusive per-turn event sink before sending a turn request."""
@@ -186,15 +209,23 @@ class Rpc:
             raise self._fatal
         return None
 
-    async def _send(self, payload: Object) -> None:
+    async def _send(self, payload: Object, *, timeout: float | None = None) -> None:
         if self.acp:
             payload["jsonrpc"] = "2.0"
         stream = self.proc.stdin
         if not stream or stream.is_closing():
             raise HubError("CLI_EXITED", "The CLI input stream is closed.")
+        data = json.dumps(payload, ensure_ascii=False).encode() + b"\n"
         try:
-            stream.write(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
-            await stream.drain()
+            if timeout is None:
+                stream.write(data)
+                await stream.drain()
+            else:
+                async with asyncio.timeout(timeout):
+                    stream.write(data)
+                    await stream.drain()
+        except TimeoutError as exc:
+            raise HubError("RPC_TIMEOUT", "Timed out writing to the CLI input stream.") from exc
         except OSError as exc:
             raise HubError("CLI_EXITED", "The CLI input stream closed.") from exc
 
@@ -226,8 +257,8 @@ class Rpc:
             self._pending.pop(key, None)
             self._markers.pop(key, None)
 
-    async def notify(self, method: str, params: Object):
-        await self._send({"method": method, "params": params})
+    async def notify(self, method: str, params: Object, *, timeout: float | None = None) -> None:
+        await self._send({"method": method, "params": params}, timeout=timeout)
 
     @staticmethod
     async def read_sink(sink: asyncio.Queue[object]) -> object:
@@ -322,17 +353,36 @@ class Rpc:
         except (ValueError, OSError, HubError, TypeError):
             failure = HubError("PROTOCOL_ERROR", "Invalid or oversized CLI JSON-RPC message.")
         finally:
-            self._fatal = failure
-            self._exit_event.set()
-            for waiter in self._pending.values():
-                if not waiter.done():
-                    waiter.set_exception(failure)
-            if self._active_sink is not None:
-                self._active_sink.put_nowait(failure)
-            if not self.resident:
-                self._events.put_nowait(failure)
-            if self.on_exit is not None:
-                self.on_exit(failure)
+            self._fail(failure)
+
+    def _fail(self, failure: HubError) -> None:
+        if self._fatal is not None:
+            return
+        self._fatal = failure
+        self._exit_event.set()
+        for waiter in self._pending.values():
+            if not waiter.done():
+                waiter.set_exception(failure)
+        if self._active_sink is not None:
+            self._active_sink.put_nowait(failure)
+        if not self.resident:
+            self._events.put_nowait(failure)
+        if self.on_exit is not None:
+            self.on_exit(failure)
+
+    async def _watch_exit(self) -> None:
+        await self._proc_exited.wait()
+        if not self._reader.done():
+            # Allow a brief drain window for final stdout lines buffered before exit, then fail
+            # promptly even when a surviving descendant keeps stdout open without EOF.
+            await asyncio.wait({self._reader}, timeout=self._EXIT_GRACE)
+        if not self._reader.done():
+            self._fail(HubError("CLI_EXITED", "后端已结束，请检查 CLI 安装和登录状态。"))
+            self._reader.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._reader
+            if (transport := getattr(self, "_transport", None)) is not None:
+                transport.close()
 
     async def _respond(self, request: Object) -> None:
         # Unattended runs never grant additional permissions or answer user questions.
@@ -348,4 +398,4 @@ class Rpc:
             response["result"] = {"action": "decline", "content": None, "_meta": None}
         else:
             response["error"] = {"code": -32601, "message": "No interactive user available"}
-        await self._send(response)
+        await self._send(response, timeout=5)

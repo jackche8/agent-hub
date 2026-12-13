@@ -41,7 +41,12 @@ def main():
     ap.add_argument(
         "--restart", action="store_true", help="restart agent-hub.service if no turn is running"
     )
+    ap.add_argument("--force", action="store_true", help="install even while turns are running")
     args = ap.parse_args()
+
+    busy = running_turns()
+    if busy and not args.force:
+        sys.exit(f"有 {busy} 个回合正在运行，未安装。等回合结束后重试，或加 --force。")
 
     commit = git("rev-parse", "--verify", args.rev + "^{commit}")
     if args.rev == "HEAD" and git("status", "--porcelain", "--untracked-files=no"):

@@ -861,3 +861,560 @@ async def test_runner_no_turn_timeout_and_events_commands_bridge():
     send_gate.set()
     assert await asyncio.wait_for(task, timeout=1.0) == "done-after-hours"
     await runner.release_op(key, h)
+
+
+def test_sessions_bind_split_finish_rowcount_and_recover_daemon_restart(paths):
+    from agent_hub.logic.sessions import Sessions
+
+    store = Sessions(paths)
+    try:
+        agent = store.create("A", {"backend": "codex"})
+        aid = agent["agent_id"]
+        sid = agent["active_session_id"]
+
+        # 1. bind_session / bind_turn succeed while running; title updates once.
+        with store.write():
+            t1 = store.reserve(aid, "  first prompt  ", "send", source="console")
+        assert store.bind_session(t1, "thr-1") == (True, True)
+        assert store.session(aid, sid)["thread_id"] == "thr-1"
+        assert store.session(aid, sid)["title"] == "first prompt"
+        assert store.bind_session(t1, "thr-1") == (True, False)
+        assert store.bind_turn(t1, "nt-1") is True
+
+        # 2. finish() writes explicit finished_at and returns rowcount (1 then 0).
+        exact_ts = "2026-12-13T01:23:45+00:00"
+        assert store.finish(t1, "completed", answer="ok", finished_at=exact_ts) == 1
+        assert store.finish(t1, "error", finished_at="2026-12-13T09:99:99+00:00") == 0
+        row1 = store.turn(aid, t1)
+        assert row1["status"] == "completed" and row1["finished_at"] == exact_ts
+
+        # 3. Late bind_session / bind_turn on a finished turn are ignored (R2-5).
+        assert store.bind_session(t1, "thr-stale") == (False, False)
+        assert store.session(aid, sid)["thread_id"] == "thr-1"
+        assert store.bind_turn(t1, "nt-stale") is False
+        assert (
+            store.db.execute("SELECT native_turn FROM turns WHERE turn_id=?", (t1,)).fetchone()[0]
+            == "nt-1"
+        )
+
+        # 4. Compat bind() wrapper still works while running.
+        with store.write():
+            t2 = store.reserve(aid, "second", "send")
+        store.bind(t2, "thr-2", "nt-2")
+        assert store.session(aid, sid)["thread_id"] == "thr-2"
+        assert (
+            store.db.execute("SELECT native_turn FROM turns WHERE turn_id=?", (t2,)).fetchone()[0]
+            == "nt-2"
+        )
+
+        # 5. recover_daemon_restart clears rewind_pid & marks stranded running turns DAEMON_RESTARTED,
+        #    preserving already-streamed partial answer/trace.
+        store.progress(t2, answer="partial-ans", trace=[{"tool": "read", "status": "completed"}])
+        store.db.execute("UPDATE agents SET rewind_pid=? WHERE agent_id=?", (999999, aid))
+        assert store.recover_daemon_restart() == 1
+        row2 = store.turn(aid, t2)
+        assert row2["status"] == "error"
+        assert row2["error"]["code"] == "DAEMON_RESTARTED"
+        assert row2["answer"] == "partial-ans"
+        assert row2["trace"] == [{"tool": "read", "status": "completed"}]
+        assert store.agent(aid)["status"] == "idle"
+    finally:
+        store.close()
+
+
+async def test_runner_turn_execution_authoritative_overlay_and_r2_4_order(paths):
+    import json
+
+    from agent_hub.logic.backends.base import DeltaOp, Result, TraceSpliceOp
+    from agent_hub.logic.sessions import Sessions
+    from agent_hub.logic.workspace import Probe
+
+    clock = FakeClock(now=100.0)
+    bus = EventBus()
+    store = Sessions(paths)
+    try:
+        agent = store.create("Codex-A", {"backend": "codex", "deny_write": True})
+        aid = agent["agent_id"]
+        key = ("proj-1", aid)
+
+        stream = bus.stream(project_key="proj-1", agent_id=aid)
+        assert "connected" in await anext(stream)
+
+        mid_turn = asyncio.Event()
+        release_turn = asyncio.Event()
+        events_order: list[str] = []
+        snapshot_calls: list[str] = []
+
+        async def fake_snap(_p):
+            snapshot_calls.append("snap")
+            return Probe()
+
+        async def fake_compare(_p, _before):
+            snapshot_calls.append("compare")
+            return ["a.py"], "工作区变更"
+
+        class ExecCodexBackend(FakeBackend):
+            async def run_turn(
+                self,
+                cli,
+                tid,
+                plan,
+                prompt,
+                *,
+                compact=False,
+                seen_turn_ids=None,
+                bind_turn=None,
+                progress=None,
+                on_ops=None,
+                before_send=None,
+            ):
+                if bind_turn is not None:
+                    bind_turn("nt-1")
+                if on_ops is not None:
+                    on_ops(
+                        [
+                            DeltaOp("live-chunk"),
+                            TraceSpliceOp(
+                                0, 0, [{"id": "tc1", "tool": "shell", "status": "running"}]
+                            ),
+                        ]
+                    )
+                mid_turn.set()
+                await release_turn.wait()
+                # Return extra final backfill text/trace not yet emitted via on_ops to verify R2-4!
+                return Result(
+                    "completed",
+                    "live-chunk+backfill",
+                    [{"id": "tc1", "tool": "shell", "status": "completed"}],
+                    {"input_tokens": 5},
+                )
+
+        backend = ExecCodexBackend("codex", rpc_factory=lambda name, **kw: FakeRpc(name=name, **kw))
+        orig_finish = store.finish
+
+        def spy_finish(*args, **kwargs):
+            events_order.append("db_finish")
+            return orig_finish(*args, **kwargs)
+
+        store.finish = spy_finish  # type: ignore[method-assign]
+
+        runner = Runner(
+            events=bus,
+            progress_interval_sec=60.0,  # Keep DB stale during RUNNING to prove memory overlay wins.
+            clock=clock,
+            now_fn=lambda: "2026-12-13T04:00:00+00:00",
+            backend_factory=lambda _s, _b, _a: backend,
+            plan_compiler=lambda _s, _a: _make_plan("codex"),
+            snapshot_fn=fake_snap,
+            compare_fn=fake_compare,
+        )
+
+        # Subscribe to publish calls order by checking SSE frames emitted before/after db_finish.
+        orig_publish = bus.publish
+
+        def spy_publish(ev_type, payload):
+            events_order.append(ev_type)
+            return orig_publish(ev_type, payload)
+
+        bus.publish = spy_publish  # type: ignore[method-assign]
+
+        dispatched = await runner.dispatch_turn(
+            key, store, aid, "run check", "send", source="console"
+        )
+        turn_id = dispatched["turn_id"]
+        # turn.started + agent.updated MUST already be published before dispatch_turn returns.
+        assert events_order[:2] == ["turn.started", "agent.updated"]
+
+        await asyncio.wait_for(mid_turn.wait(), timeout=1.0)
+
+        # DB still has empty answer/trace (throttled), but overlay_messages returns live memory state!
+        raw_db = store.turn(aid, turn_id)
+        assert raw_db["answer"] == ""
+        overlaid, meta = await runner.overlay_messages(
+            key, lambda: store.messages(aid, None, turn_id, 10, True)
+        )
+        assert overlaid["items"][0]["answer"] == "live-chunk"
+        assert overlaid["items"][0]["trace"] == [
+            {"id": "tc1", "tool": "shell", "status": "running"}
+        ]
+        assert meta == {"boot_id": bus.boot_id, "sync_seq": bus.seq}
+
+        # Short wait_turn returns running WITHOUT cancelling the background turn.
+        still_running = await runner.wait_turn(key, store, aid, turn_id, timeout=0.02)
+        assert still_running["status"] == "running" and "prompt" not in still_running
+
+        # Release turn and await completion.
+        release_turn.set()
+        done = await asyncio.wait_for(
+            runner.wait_turn(key, store, aid, turn_id, timeout=2.0), timeout=2.5
+        )
+        assert done["status"] == "completed"
+        assert done["answer"] == "live-chunk+backfill"
+        assert done["workspace_changed"] == ["a.py"]
+        assert done["workspace_note"] == "工作区变更"
+        assert done["finished_at"] == "2026-12-13T04:00:00+00:00"
+        assert "prompt" not in done
+        assert snapshot_calls == ["snap", "compare"]
+
+        # R2-4 strict ordering: final projection backfill op -> db_finish -> turn.finished -> agent.updated!
+        db_idx = events_order.index("db_finish")
+        fin_idx = events_order.index("turn.finished")
+        assert (
+            events_order[db_idx - 1] == "turn.trace"
+        )  # Atomic backfill splice+answer BEFORE db_finish!
+        assert db_idx < fin_idx
+        assert events_order[fin_idx + 1] == "agent.updated"
+        assert "session.changed" in events_order
+
+        # Drain SSE stream and confirm atomic backfill frame carried answer="live-chunk+backfill".
+        seen_frames = []
+        while True:
+            raw = await asyncio.wait_for(anext(stream), timeout=1.0)
+            ev_name = [ln[7:] for ln in raw.splitlines() if ln.startswith("event: ")][0]
+            ev_data = json.loads([ln[6:] for ln in raw.splitlines() if ln.startswith("data: ")][0])
+            seen_frames.append((ev_name, ev_data))
+            if ev_name == "agent.updated" and ev_data["status"] == "idle":
+                break
+        await stream.aclose()
+        backfill_traces = [
+            d
+            for n, d in seen_frames
+            if n == "turn.trace" and d.get("answer") == "live-chunk+backfill"
+        ]
+        assert len(backfill_traces) == 1
+    finally:
+        store.close()
+
+
+async def test_runner_r3_5_lock_retry_non_lock_immediate_and_single_flight_flush(paths):
+    import json
+    import sqlite3
+
+    from agent_hub.logic.backends.base import Result
+    from agent_hub.logic.sessions import Sessions
+
+    clock = FakeClock(now=500.0)
+    bus = EventBus()
+    store = Sessions(paths)
+    try:
+        aid = store.create("AGY-1", {"backend": "agy"})["agent_id"]
+        key = ("p1", aid)
+
+        class InstantAgyBackend(FakeBackend):
+            async def run_turn(self, cli, sid, prompt, *, boundary_state=None, **kwargs):
+                if boundary_state is not None:
+                    boundary_state["confirmed"] = True
+                return Result("completed", f"ans:{prompt}", [], None)
+
+        backend = InstantAgyBackend("agy", rpc_factory=lambda name, **kw: FakeRpc(name=name, **kw))
+        now_ts = ["2026-12-13T05:00:00+00:00"]
+        runner = Runner(
+            events=bus,
+            clock=clock,
+            now_fn=lambda: now_ts[0],
+            lock_retry_delays=(0.001, 0.001, 0.001, 0.001, 0.001),
+            backend_factory=lambda _s, _b, _a: backend,
+            plan_compiler=lambda _s, _a: _make_plan("agy"),
+        )
+
+        # --- Case A: Transient SQLite lock error retries and succeeds on attempt #3 ---
+        real_finish = store.finish
+        lock_calls = 0
+
+        def flaky_lock_finish(*args, **kwargs):
+            nonlocal lock_calls
+            lock_calls += 1
+            if lock_calls <= 2:
+                raise sqlite3.OperationalError("database is locked")
+            return real_finish(*args, **kwargs)
+
+        store.finish = flaky_lock_finish  # type: ignore[method-assign]
+        d1 = await runner.dispatch_turn(key, store, aid, "first", "send")
+        r1 = await asyncio.wait_for(
+            runner.wait_turn(key, store, aid, d1["turn_id"], 2.0), timeout=2.0
+        )
+        assert lock_calls == 3
+        assert r1["status"] == "completed" and r1["answer"] == "ans:first"
+        assert runner.pending_finishes == 0
+
+        # --- Case B: Non-lock error fails IMMEDIATELY (0 retries), enters dirty_finish with real finished_at ---
+        now_ts[0] = "2026-12-13T05:11:22+00:00"
+        disk_calls = 0
+        fail_disk = [True]
+
+        def disk_finish(*args, **kwargs):
+            nonlocal disk_calls
+            disk_calls += 1
+            if fail_disk[0]:
+                raise sqlite3.OperationalError("database or disk is full")
+            return real_finish(*args, **kwargs)
+
+        store.finish = disk_finish  # type: ignore[method-assign]
+        stream = bus.stream(project_key="p1", agent_id=aid)
+        assert "connected" in await anext(stream)
+
+        d2 = await runner.dispatch_turn(key, store, aid, "second", "send")
+        t2 = d2["turn_id"]
+        with pytest.raises(HubError) as wait_exc:
+            await asyncio.wait_for(runner.wait_turn(key, store, aid, t2, 2.0), timeout=2.0)
+        assert wait_exc.value.code == "STORAGE_UNAVAILABLE"
+        # Non-lock error MUST NOT spend 5 lock retries: 1 attempt during finalize + 1 attempt inside wait_turn flush!
+        assert disk_calls == 2
+        assert runner.slot(key).state == "IDLE"  # Never stuck in FINALIZING!
+        assert runner.pending_finishes == 1
+
+        # Drain immediate storage_error resync (just like a live SSE client) before compensation runs.
+        err_resync = await asyncio.wait_for(anext(stream), timeout=1.0)
+        assert "event: resync" in err_resync and '"storage_error"' in err_resync
+
+        # New mutations blocked with 503 STORAGE_UNAVAILABLE while dirty_finish fails.
+        with pytest.raises(HubError) as mut_exc:
+            await runner.acquire_turn(key, "send", turn_id="t3")
+        assert mut_exc.value.code == "STORAGE_UNAVAILABLE"
+
+        # Authoritative overlays still expose terminal answer, real finished_at, and STORAGE_UNAVAILABLE conflict.
+        ov_msgs, _ = await runner.overlay_messages(
+            key, lambda: store.messages(aid, None, t2, 10, True)
+        )
+        assert ov_msgs["items"][0]["status"] == "completed"
+        assert ov_msgs["items"][0]["answer"] == "ans:second"
+        assert ov_msgs["items"][0]["finished_at"] == "2026-12-13T05:11:22+00:00"
+        ov_agent = await runner.overlay_agent(key, lambda: store.agent(aid))
+        assert ov_agent["conflict"]["code"] == "STORAGE_UNAVAILABLE"
+        assert ov_agent["status"] == "idle"
+
+        # Non-lock exponential backoff in reaper: skipped before +30s, retried at +30s -> next +60s -> +120s.
+        calls_before_reap = disk_calls
+        clock.advance(29.0)
+        assert await runner.flush_all_dirty_once(force=False) == 0
+        assert disk_calls == calls_before_reap
+        clock.advance(2.0)  # >= 30s -> tries once and sets backoff to 60s
+        assert await runner.flush_all_dirty_once(force=False) == 0
+        assert disk_calls == calls_before_reap + 1
+        clock.advance(59.0)
+        assert await runner.flush_all_dirty_once(force=False) == 0
+        assert disk_calls == calls_before_reap + 1
+        clock.advance(2.0)  # >= 60s -> tries again and sets backoff to 120s
+        assert await runner.flush_all_dirty_once(force=False) == 0
+        assert disk_calls == calls_before_reap + 2
+
+        # Single-flight serial compensation via slot.flush_task: 5 concurrent callers -> 1 DB write!
+        fail_disk[0] = False
+        now_ts[0] = (
+            "2026-12-13T09:59:59+00:00"  # Much later clock; MUST NOT replace real finished_at!
+        )
+        comp_calls = 0
+
+        def counting_finish(*args, **kwargs):
+            nonlocal comp_calls
+            comp_calls += 1
+            return real_finish(*args, **kwargs)
+
+        store.finish = counting_finish  # type: ignore[method-assign]
+        res_flags = await asyncio.gather(
+            *(runner.flush_dirty_finish(key, force=True) for _ in range(5))
+        )
+        assert res_flags == [True, True, True, True, True]
+        assert comp_calls == 1  # Strictly single-flight!
+        assert runner.pending_finishes == 0
+
+        # DB holds the ORIGINAL real finished_at captured at FINALIZING, not compensation time!
+        persisted_t2 = store.turn(aid, t2)
+        assert persisted_t2["status"] == "completed"
+        assert persisted_t2["answer"] == "ans:second"
+        assert persisted_t2["finished_at"] == "2026-12-13T05:11:22+00:00"
+
+        # Read the exact 2 events emitted on compensation: turn.finished + agent.updated(conflict=None).
+        comp_ev1 = await asyncio.wait_for(anext(stream), timeout=1.0)
+        comp_ev2 = await asyncio.wait_for(anext(stream), timeout=1.0)
+        ev1_name = [ln[7:] for ln in comp_ev1.splitlines() if ln.startswith("event: ")][0]
+        ev1_data = json.loads(
+            [ln[6:] for ln in comp_ev1.splitlines() if ln.startswith("data: ")][0]
+        )
+        ev2_name = [ln[7:] for ln in comp_ev2.splitlines() if ln.startswith("event: ")][0]
+        ev2_data = json.loads(
+            [ln[6:] for ln in comp_ev2.splitlines() if ln.startswith("data: ")][0]
+        )
+        assert ev1_name == "turn.finished"
+        assert ev1_data["finished_at"] == "2026-12-13T05:11:22+00:00"
+        assert ev2_name == "agent.updated" and ev2_data["conflict"] is None
+
+        # --- Case C: rowcount == 0 during compensation reconciles without forging turn.finished ---
+        with store.write():
+            t3 = store.reserve(aid, "third", "send")
+        real_finish(t3, "cancelled", answer="external", finished_at="2026-12-13T06:00:00+00:00")
+        from agent_hub.biz.runner import PendingFinish
+
+        runner.slot(key).dirty_finish = PendingFinish(
+            store=store,
+            project_key="p1",
+            agent_id=aid,
+            session_id=store.agent(aid)["active_session_id"],
+            turn_id=t3,
+            status="completed",
+            answer="stale-mem",
+            trace=[],
+            usage=None,
+            error=None,
+            workspace_changed=None,
+            workspace_note=None,
+            finished_at="2026-12-13T06:00:01+00:00",
+            is_lock_error=True,
+            last_error="locked",
+            next_retry_at=0.0,
+        )
+        store.finish = real_finish  # type: ignore[method-assign]
+        assert await runner.flush_dirty_finish(key, force=True) is True
+        assert runner.pending_finishes == 0
+        # Verify resync emitted (never forged turn.finished); publish a sentinel to prove no turn.finished precedes it.
+        reconcile_ev = await asyncio.wait_for(anext(stream), timeout=1.0)
+        assert "event: resync" in reconcile_ev and '"storage_error"' in reconcile_ev
+        bus.publish("agent.updated", {"project_key": "p1", "agent_id": aid, "status": "idle"})
+        sentinel_ev = await asyncio.wait_for(anext(stream), timeout=1.0)
+        assert "event: agent.updated" in sentinel_ev
+        assert "turn.finished" not in reconcile_ev and "turn.finished" not in sentinel_ev
+        await stream.aclose()
+    finally:
+        store.close()
+
+
+def test_runner_fault_tolerant_startup_recovery_and_deferred_project(tmp_path):
+    import sqlite3
+
+    from agent_hub.logic.common import Paths
+    from agent_hub.logic.sessions import Sessions
+
+    data_dir = tmp_path / "state"
+    p_ok = tmp_path / "proj_ok"
+    p_broken = tmp_path / "proj_broken"
+    p_ok2 = tmp_path / "proj_ok2"
+    for p in (p_ok, p_broken, p_ok2):
+        p.mkdir()
+
+    s_ok = Sessions(Paths(p_ok, data_dir))
+    s_broken = Sessions(Paths(p_broken, data_dir))
+    s_ok2 = Sessions(Paths(p_ok2, data_dir))
+    try:
+        aid_ok = s_ok.create("A", {"backend": "agy"})["agent_id"]
+        with s_ok.write():
+            t_ok = s_ok.reserve(aid_ok, "stranded-1", "send")
+        aid_br = s_broken.create("B", {"backend": "codex"})["agent_id"]
+        with s_broken.write():
+            t_br = s_broken.reserve(aid_br, "stranded-2", "send")
+
+        def fail_load():
+            raise sqlite3.DatabaseError("temporarily locked/corrupt")
+
+        runner = Runner()
+        recovered = runner.recover_on_startup(
+            [
+                ("ok", lambda: s_ok),
+                ("broken", fail_load),
+                ("ok2", lambda: s_ok2),
+            ]
+        )
+        assert recovered == {"ok": 1, "ok2": 0}
+        assert runner.recovered_projects == {"ok", "ok2"}
+        assert s_ok.turn(aid_ok, t_ok)["error"]["code"] == "DAEMON_RESTARTED"
+        # Broken project remains unrecovered until first load succeeds.
+        assert s_broken.turn(aid_br, t_br)["status"] == "running"
+
+        # Deferred recovery on first load after project becomes healthy again.
+        assert "broken" not in runner.recovered_projects
+        assert runner.recover_project("broken", s_broken) == 1
+        assert "broken" in runner.recovered_projects
+        assert s_broken.turn(aid_br, t_br)["error"]["code"] == "DAEMON_RESTARTED"
+    finally:
+        s_ok.close()
+        s_broken.close()
+        s_ok2.close()
+
+
+async def test_runner_signal_begin_shutdown_and_graceful_teardown(paths):
+    from agent_hub.logic.backends.base import DeltaOp
+    from agent_hub.logic.sessions import Sessions
+
+    clock = FakeClock(now=100.0)
+    bus = EventBus(heartbeat_sec=15.0)
+    store = Sessions(paths)
+    try:
+        aid_run = store.create("Running", {"backend": "agy"})["agent_id"]
+        aid_idle = store.create("Idle", {"backend": "codex"})["agent_id"]
+        key_run = ("p1", aid_run)
+        key_idle = ("p1", aid_idle)
+
+        # Pre-populate an idle pooled CLI on aid_idle.
+        idle_rpc = FakeRpc(name="idle-codex")
+        runner_rpcs: list[FakeRpc] = []
+        turn_started = asyncio.Event()
+        turn_killed = asyncio.Event()
+
+        async def fake_kill(rpc: FakeRpc) -> None:
+            await rpc.close()
+            turn_killed.set()
+
+        class HangingAgyBackend(FakeBackend):
+            async def run_turn(
+                self, cli, sid, prompt, *, on_ops=None, boundary_state=None, **kwargs
+            ):
+                if on_ops is not None:
+                    on_ops([DeltaOp("partial-before-shutdown")])
+                turn_started.set()
+                await turn_killed.wait()
+                raise HubError("CLI_EXITED", "killed during shutdown")
+
+        def make_rpc(name: str, **kw: Any) -> FakeRpc:
+            r = FakeRpc(name=name, **kw)
+            runner_rpcs.append(r)
+            return r
+
+        runner = Runner(
+            events=bus,
+            clock=clock,
+            cancel_grace_sec=0.05,
+            finalize_wait_sec=0.2,
+            backend_factory=lambda _s, _b, _a: HangingAgyBackend("agy", rpc_factory=make_rpc),
+            plan_compiler=lambda _s, _a: _make_plan("agy"),
+            force_killer=fake_kill,
+        )
+        runner.slot(key_idle).pooled = PooledCli(
+            "p1", aid_idle, "codex", idle_rpc, ("cfg",), "thr-i", 100.0
+        )
+
+        # Open an active 15s SSE stream AND start a 60s wait_turn + running turn.
+        sse = bus.stream(project_key="p1", agent_id=aid_run)
+        assert "connected" in await anext(sse)
+
+        async def drain_sse():
+            return [chunk async for chunk in sse]
+
+        sse_task = asyncio.create_task(drain_sse())
+        dispatched = await runner.dispatch_turn(key_run, store, aid_run, "long task", "send")
+        tid = dispatched["turn_id"]
+        await asyncio.wait_for(turn_started.wait(), timeout=1.0)
+        wait_task = asyncio.create_task(
+            runner.wait_turn(key_run, store, aid_run, tid, timeout=60.0)
+        )
+        await asyncio.sleep(0)
+
+        # 1. Synchronous signal-path trigger: immediately closes SSE streams & wakes long wait_turn!
+        runner.begin_shutdown()
+        assert runner.draining is True
+        await asyncio.wait_for(sse_task, timeout=0.5)
+        woken = await asyncio.wait_for(wait_task, timeout=0.5)
+        assert woken["status"] == "running" and woken["turn_id"] == tid
+        assert bus.subscriber_count == 0
+
+        # 2. Lifespan async shutdown converges running turn -> DAEMON_RESTARTED preserving partial text,
+        #    and closes all idle pooled CLIs.
+        await asyncio.wait_for(runner.shutdown(grace_sec=0.05), timeout=1.5)
+        assert runner.active_ops == 0
+        assert runner.pooled_processes == 0
+        assert idle_rpc.closed and runner_rpcs[0].closed
+
+        final_row = store.turn(aid_run, tid)
+        assert final_row["status"] == "error"
+        assert final_row["error"]["code"] == "DAEMON_RESTARTED"
+        assert final_row["answer"] == "partial-before-shutdown"
+    finally:
+        store.close()

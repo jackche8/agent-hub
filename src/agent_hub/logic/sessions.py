@@ -168,6 +168,25 @@ class Sessions(Store):
                     },
                 )
 
+    def recover_daemon_restart(self) -> int:
+        """Finalize all stranded running turns and stale rewind locks on daemon startup."""
+        ts = now()
+        with self.write():
+            self.db.execute("UPDATE agents SET rewind_pid=NULL WHERE rewind_pid IS NOT NULL")
+            rows = self.db.execute("SELECT turn_id FROM turns WHERE status='running'").fetchall()
+            recovered = 0
+            for row in rows:
+                recovered += self.finish(
+                    row["turn_id"],
+                    "error",
+                    error={
+                        "code": "DAEMON_RESTARTED",
+                        "message": "Agent Hub 服务已重启，该回合已中断，可继续发送消息。",
+                    },
+                    finished_at=ts,
+                )
+            return recovered
+
     def agent(self, agent_id: str, *, idle: bool = False) -> Record:
         row = self.db.execute(
             """SELECT a.*, s.source AS source, t.turn_id AS active_turn_id,
@@ -267,17 +286,42 @@ class Sessions(Store):
             )
         return result
 
-    def bind(self, key: str, tid: str, native: str | None):
+    def bind_session(self, key: str, tid: str) -> tuple[bool, bool]:
+        """Bind native session ID only while the turn is still running; returns (bound, titled)."""
         with self.write():
             row = self.db.execute(
-                "SELECT session_id,prompt FROM turns WHERE turn_id=?", (key,)
+                "SELECT session_id, prompt FROM turns WHERE turn_id=? AND status='running'",
+                (key,),
             ).fetchone()
-            self.db.execute("UPDATE turns SET native_turn=? WHERE turn_id=?", (native, key))
+            if row is None:
+                return False, False
+            sess = self.db.execute(
+                "SELECT title FROM sessions WHERE session_id=?", (row["session_id"],)
+            ).fetchone()
+            if sess is None:
+                return False, False
+            new_title = " ".join(row["prompt"].split())[:72] or "New session"
+            titled = sess["title"] == "New session" and new_title != "New session"
             self.db.execute(
                 """UPDATE sessions SET thread_id=?, title=CASE WHEN title='New session' THEN ?
                              ELSE title END WHERE session_id=?""",
-                (tid, " ".join(row["prompt"].split())[:72] or "New session", row["session_id"]),
+                (tid, new_title, row["session_id"]),
             )
+            return True, titled
+
+    def bind_turn(self, key: str, native: str | None) -> bool:
+        """Bind per-turn Codex native turn ID only while the turn is still running."""
+        with self.write():
+            cur = self.db.execute(
+                "UPDATE turns SET native_turn=? WHERE turn_id=? AND status='running'",
+                (native, key),
+            )
+            return cur.rowcount > 0
+
+    def bind(self, key: str, tid: str, native: str | None):
+        """Temporary S3b compatibility wrapper (removed in S4 with old worker.py)."""
+        self.bind_session(key, tid)
+        self.bind_turn(key, native)
 
     def checkpoint(self, aid, key):
         with self.write():
@@ -431,8 +475,9 @@ class Sessions(Store):
         error: Record | None = None,
         workspace_changed: list[str] | None = None,
         workspace_note: str | None = None,
-    ) -> None:
-        self.db.execute(
+        finished_at: str | None = None,
+    ) -> int:
+        cur = self.db.execute(
             """UPDATE turns SET status=?, answer=COALESCE(?, answer), usage=?,
                trace=COALESCE(?, trace, '[]'), error=?,
                workspace_changed=?, workspace_note=?, finished_at=?
@@ -445,10 +490,11 @@ class Sessions(Store):
                 json.dumps(error),
                 json.dumps(workspace_changed) if workspace_changed is not None else None,
                 workspace_note,
-                now(),
+                finished_at if finished_at is not None else now(),
                 turn_id,
             ),
         )
+        return cur.rowcount
 
     def set_profile(self, agent_id, profile):
         self.db.execute(

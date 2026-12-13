@@ -1,27 +1,51 @@
-"""Resident CLI process pool and short-lock concurrency kernel (L2 S3a)."""
+"""Resident CLI process pool, concurrency kernel, turn execution, recovery, and shutdown (L2 S3)."""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
 import signal
+import sqlite3
+import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
+from ..logic.backends.base import AnswerOp, DeltaOp, ProjectionOp, Result, TraceSpliceOp
 from ..logic.common import Engine, HubError, Object
 from ..logic.sessions import Sessions
+from ..logic.sessions import now as sessions_now
 from ..logic.tool_policy import Plan, spec_digest
+from ..logic.workspace import BUDGET_SEC, TIMEOUT_REASON, Probe, compare, snapshot
 from .events import EventBus
 from .runtime import driver, plan_for, require_files
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_IDLE_MINUTES = 5.0
 REAP_INTERVAL_SEC = 30.0
 CANCEL_GRACE_SEC = 5.0
 FINALIZE_WAIT_SEC = 12.0
 COMMANDS_WAIT_SEC = 5.0
+PROGRESS_INTERVAL_SEC = 0.5
+WORKSPACE_TIMEOUT_SEC = BUDGET_SEC
+LOCK_RETRY_DELAYS: tuple[float, ...] = (0.05, 0.1, 0.2, 0.4, 0.8)
+NON_LOCK_INITIAL_RETRY_SEC = 30.0
+NON_LOCK_MAX_RETRY_SEC = 120.0
+
+STORAGE_CONFLICT: Object = {
+    "code": "STORAGE_UNAVAILABLE",
+    "message": "上一回合终态写入本地数据库失败，正在等待存储恢复后自动补写。",
+}
+DAEMON_RESTARTED_ERROR: Object = {
+    "code": "DAEMON_RESTARTED",
+    "message": "Agent Hub 服务已重启，该回合已中断，可继续发送消息。",
+}
 
 type SlotKey = tuple[str, str]
 type SlotState = Literal["IDLE", "PREPARING", "RUNNING", "FINALIZING", "EXCLUSIVE"]
@@ -73,6 +97,280 @@ async def _default_force_kill(rpc: Any) -> None:
         await rpc.close()
 
 
+def _is_lock_error(exc: BaseException) -> bool:
+    if isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+    return False
+
+
+async def _run_bounded(func: Callable[..., Any], *args: Any, timeout: float) -> Any:
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Any] = loop.create_future()
+
+    def finish(setter: Callable[[Any], None], value: Any) -> None:
+        if not future.done():
+            setter(value)
+
+    def worker() -> None:
+        try:
+            value = func(*args)
+        except BaseException as exc:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(finish, future.set_exception, exc)
+        else:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(finish, future.set_result, value)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return await asyncio.wait_for(future, timeout=timeout)
+
+
+async def _safe_snapshot(project: Path) -> Probe:
+    try:
+        return await _run_bounded(snapshot, project, timeout=WORKSPACE_TIMEOUT_SEC)
+    except TimeoutError:
+        return Probe(reason=TIMEOUT_REASON)
+    except Exception:
+        return Probe(reason="工作区检测异常，未检测工作区变化")
+
+
+async def _safe_compare(project: Path, before: Probe) -> tuple[list[str] | None, str | None]:
+    try:
+        return await _run_bounded(compare, project, before, timeout=WORKSPACE_TIMEOUT_SEC)
+    except TimeoutError:
+        return None, TIMEOUT_REASON
+    except Exception:
+        return None, "工作区检测异常，未检测工作区变化"
+
+
+def _diff_trace_splice(
+    old: list[Object], new: list[Object]
+) -> tuple[int, int, list[Object]] | None:
+    if old == new:
+        return None
+    start = 0
+    limit = min(len(old), len(new))
+    while start < limit and old[start] == new[start]:
+        start += 1
+    old_end = len(old)
+    new_end = len(new)
+    while old_end > start and new_end > start and old[old_end - 1] == new[new_end - 1]:
+        old_end -= 1
+        new_end -= 1
+    return start, old_end - start, [dict(e) for e in new[start:new_end]]
+
+
+class _ProgressReporter:
+    """Throttle SQLite progress writes: single serialization, answer-only UPDATE when trace unchanged."""
+
+    def __init__(
+        self,
+        store: Sessions,
+        key: str,
+        interval: float = PROGRESS_INTERVAL_SEC,
+        *,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._store = store
+        self._key = key
+        self._interval = interval
+        self._loop = asyncio.get_running_loop()
+        self._clock = clock or self._loop.time
+        self._last_write: float | None = None
+        self._last_sent: tuple[str, str] = ("", "[]")
+        self._last_trace: list[Object] | None = None
+        self._pending: tuple[str, list[Object]] | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        self._closed = False
+
+    def __call__(self, answer: str, trace: list[Object]) -> None:
+        if self._closed:
+            return
+        if self._pending is None and answer == self._last_sent[0] and trace is self._last_trace:
+            return
+        self._pending = (answer, trace)
+        if self._timer is not None:
+            return
+        now_ts = self._clock()
+        if self._last_write is None or now_ts - self._last_write >= self._interval:
+            self._flush(now_ts, schedule_retry=True)
+            return
+        delay = max(0.0, self._interval - (now_ts - self._last_write))
+        self._timer = self._loop.call_later(delay, self._on_timer)
+
+    def _flush(self, ts: float, *, schedule_retry: bool) -> bool:
+        pending = self._pending
+        if pending is None:
+            return True
+        answer, trace = pending
+        if answer == self._last_sent[0] and trace is self._last_trace:
+            self._pending = None
+            return True
+        encoded = self._last_sent[1] if trace is self._last_trace else json.dumps(trace)
+        if (answer, encoded) == self._last_sent:
+            self._pending = None
+            self._last_trace = trace
+            return True
+        trace_payload = encoded if encoded != self._last_sent[1] else None
+        try:
+            self._store.progress(self._key, answer=answer, trace=trace_payload)
+        except sqlite3.Error as exc:
+            if _is_lock_error(exc):
+                if schedule_retry and not self._closed and self._timer is None:
+                    self._timer = self._loop.call_later(self._interval, self._on_timer)
+            else:
+                # Non-transient DB error: stop retrying progress writes without blocking finish().
+                self._closed = True
+                self._pending = None
+            return False
+        self._pending = None
+        self._last_write = ts
+        self._last_sent = (answer, encoded)
+        self._last_trace = trace
+        return True
+
+    def _on_timer(self) -> None:
+        self._timer = None
+        if self._closed or self._pending is None:
+            return
+        self._flush(self._clock(), schedule_retry=True)
+
+    def close(self, *, flush: bool) -> None:
+        if self._closed:
+            return
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        self._closed = True
+        if flush and self._pending is not None:
+            self._flush(self._clock(), schedule_retry=False)
+        self._pending = None
+
+
+@dataclass
+class LiveTurn:
+    """Authoritative in-memory projection for an active turn (merged synchronously into reads)."""
+
+    project_key: str
+    agent_id: str
+    session_id: str
+    turn_id: str
+    action: str
+    prompt: str
+    source: str | None
+    created_at: str
+    status: str = "running"
+    answer: str = ""
+    trace: list[Object] = field(default_factory=list)
+    usage: Object | None = None
+    error: Object | None = None
+    workspace_changed: list[str] | None = None
+    workspace_note: str | None = None
+    finished_at: str | None = None
+
+    def apply_ops(self, ops: Iterable[ProjectionOp]) -> None:
+        for op in ops:
+            if isinstance(op, DeltaOp):
+                self.answer += op.delta
+            elif isinstance(op, AnswerOp):
+                self.answer = op.answer
+            elif isinstance(op, TraceSpliceOp):
+                self.trace[op.index : op.index + op.delete_count] = [dict(e) for e in op.entries]
+                if op.answer is not None:
+                    self.answer = op.answer
+
+    def overlay_on(self, record: Object, *, include_trace: bool = True) -> Object:
+        merged = dict(record)
+        merged["status"] = self.status
+        merged["answer"] = self.answer
+        merged["usage"] = self.usage
+        merged["error"] = self.error
+        merged["workspace_changed"] = self.workspace_changed
+        merged["workspace_note"] = self.workspace_note
+        merged["finished_at"] = self.finished_at
+        if include_trace:
+            merged["trace"] = [dict(e) for e in self.trace]
+        return merged
+
+
+@dataclass
+class PendingFinish:
+    """Unpersisted authoritative terminal payload awaiting single-flight serial compensation (R3-5)."""
+
+    store: Sessions
+    project_key: str
+    agent_id: str
+    session_id: str
+    turn_id: str
+    status: str
+    answer: str
+    trace: list[Object]
+    usage: Object | None
+    error: Object | None
+    workspace_changed: list[str] | None
+    workspace_note: str | None
+    finished_at: str
+    is_lock_error: bool
+    last_error: str
+    next_retry_at: float
+    retry_delay: float = NON_LOCK_INITIAL_RETRY_SEC
+
+    def overlay_on(self, record: Object, *, include_trace: bool = True) -> Object:
+        merged = dict(record)
+        merged["status"] = self.status
+        merged["answer"] = self.answer
+        merged["usage"] = self.usage
+        merged["error"] = self.error
+        merged["workspace_changed"] = self.workspace_changed
+        merged["workspace_note"] = self.workspace_note
+        merged["finished_at"] = self.finished_at
+        if include_trace:
+            merged["trace"] = [dict(e) for e in self.trace]
+        return merged
+
+    def matches_db_turn(self, row: Object) -> bool:
+        return (
+            row.get("status") == self.status
+            and row.get("finished_at") == self.finished_at
+            and row.get("answer") == self.answer
+            and row.get("error") == self.error
+        )
+
+
+def _agent_summary_payload(
+    project_key: str,
+    agent: Object,
+    *,
+    status: str | None = None,
+    active_turn_id: str | None = None,
+    active_started_at: str | None = None,
+    last_finished_at: str | None = None,
+    conflict: Object | None = None,
+    deleted: bool = False,
+) -> Object:
+    resolved_status = status if status is not None else agent.get("status", "idle")
+    return {
+        "project_key": project_key,
+        "agent_id": agent["agent_id"],
+        "backend": agent["backend"],
+        "name": agent["name"],
+        "model": agent.get("model"),
+        "source": agent.get("source"),
+        "status": resolved_status,
+        "active_session_id": agent["active_session_id"],
+        "active_turn_id": active_turn_id,
+        "active_started_at": active_started_at,
+        "last_finished_at": (
+            last_finished_at if last_finished_at is not None else agent.get("last_finished_at")
+        ),
+        "closed": resolved_status == "closed",
+        "deleted": deleted,
+        "conflict": conflict,
+        "created_at": agent["created_at"],
+    }
+
+
 @dataclass
 class PooledCli:
     """One resident CLI process bound to a single (project_key, agent_id) slot."""
@@ -108,6 +406,8 @@ class OpHandle:
     session_id: str | None = None
     native_turn_id: str | None = None
     cli: PooledCli | None = None
+    live_turn: LiveTurn | None = None
+    task: asyncio.Task[Any] | None = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     finalizing_or_done: asyncio.Event = field(default_factory=asyncio.Event)
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -123,9 +423,8 @@ class Slot:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     owner: OpHandle | None = None
     pooled: PooledCli | None = None
-    # Reserved for S3b persistence compensation; S3a keeps them None.
-    dirty_finish: Any = None
-    flush_task: asyncio.Task[Any] | None = None
+    dirty_finish: PendingFinish | None = None
+    flush_task: asyncio.Task[bool] | None = None
 
     @property
     def state(self) -> SlotState:
@@ -133,7 +432,7 @@ class Slot:
 
 
 class Runner:
-    """Process pool and short-lock concurrency kernel shared across projects."""
+    """Resident CLI pool, concurrency kernel, turn execution, recovery, and graceful shutdown."""
 
     def __init__(
         self,
@@ -144,10 +443,17 @@ class Runner:
         cancel_grace_sec: float = CANCEL_GRACE_SEC,
         finalize_wait_sec: float = FINALIZE_WAIT_SEC,
         commands_wait_sec: float = COMMANDS_WAIT_SEC,
+        progress_interval_sec: float = PROGRESS_INTERVAL_SEC,
+        lock_retry_delays: tuple[float, ...] = LOCK_RETRY_DELAYS,
         clock: Callable[[], float] = time.monotonic,
+        now_fn: Callable[[], str] = sessions_now,
         backend_factory: Callable[[Sessions, Engine, str], Any] = driver,
         plan_compiler: Callable[[Sessions, Object], Plan] = plan_for,
         files_verifier: Callable[[Plan, Sessions], Awaitable[None]] = require_files,
+        snapshot_fn: Callable[[Path], Awaitable[Probe]] = _safe_snapshot,
+        compare_fn: Callable[[Path, Probe], Awaitable[tuple[list[str] | None, str | None]]] = (
+            _safe_compare
+        ),
         force_killer: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
         if idle_minutes < 0:
@@ -158,15 +464,24 @@ class Runner:
         self._cancel_grace_sec = float(cancel_grace_sec)
         self._finalize_wait_sec = float(finalize_wait_sec)
         self._commands_wait_sec = float(commands_wait_sec)
+        self._progress_interval_sec = float(progress_interval_sec)
+        self._lock_retry_delays = tuple(lock_retry_delays)
         self._clock = clock
+        self._now_fn = now_fn
         self._backend_factory = backend_factory
         self._plan_compiler = plan_compiler
         self._files_verifier = files_verifier
+        self._snapshot_fn = snapshot_fn
+        self._compare_fn = compare_fn
         self._force_killer = force_killer or _default_force_kill
         self._slots: dict[SlotKey, Slot] = {}
         self._draining = False
+        self._shutting_down = False
+        self._shutdown_event = asyncio.Event()
         self._reaper_stop = asyncio.Event()
         self._reaper_task: asyncio.Task[None] | None = None
+        self._turn_tasks: set[asyncio.Task[Any]] = set()
+        self.recovered_projects: set[str] = set()
 
     @property
     def idle_minutes(self) -> float:
@@ -254,20 +569,31 @@ class Runner:
         deadline = self._clock() + self.interrupt_wait_sec
         while True:
             wait_for_owner: OpHandle | None = None
+            need_flush = False
             async with slot.lock:
                 if self._draining:
                     raise HubError("SERVICE_DRAINING", "服务正在发布排空或即将重启，暂停接收新操作")
                 if slot.owner is None:
-                    handle = OpHandle(
-                        kind=kind, state="PREPARING", turn_id=turn_id, session_id=session_id
-                    )
-                    slot.owner = handle
-                    return handle
-                if not interrupt or slot.owner.state == "EXCLUSIVE":
+                    if slot.dirty_finish is not None:
+                        need_flush = True
+                    else:
+                        handle = OpHandle(
+                            kind=kind, state="PREPARING", turn_id=turn_id, session_id=session_id
+                        )
+                        slot.owner = handle
+                        return handle
+                elif not interrupt or slot.owner.state == "EXCLUSIVE":
                     raise HubError("AGENT_BUSY", "该 Agent 正在执行操作，请稍候或先取消当前回合")
-                wait_for_owner = slot.owner
-                self._trigger_cancel_locked(slot, wait_for_owner, persist_cancel=persist_cancel)
+                else:
+                    wait_for_owner = slot.owner
+                    self._trigger_cancel_locked(slot, wait_for_owner, persist_cancel=persist_cancel)
 
+            if need_flush:
+                if not await self.flush_dirty_finish(key, force=True):
+                    raise HubError("STORAGE_UNAVAILABLE", str(STORAGE_CONFLICT["message"]))
+                continue
+
+            assert wait_for_owner is not None
             remaining = deadline - self._clock()
             if remaining <= 0:
                 raise HubError("CANCEL_TIMEOUT", "等待旧回合收敛超时，未启动新回合")
@@ -283,16 +609,24 @@ class Runner:
         *,
         allow_during_drain: bool = False,
     ) -> OpHandle:
-        """Reserve an IDLE slot in EXCLUSIVE (short lock only)."""
+        """Reserve an IDLE slot in EXCLUSIVE (short lock only), flushing dirty_finish first."""
         slot = self.slot(key)
-        async with slot.lock:
-            if not allow_during_drain and self._draining:
-                raise HubError("SERVICE_DRAINING", "服务正在发布排空或即将重启，暂停接收新操作")
-            if slot.owner is not None:
-                raise HubError("AGENT_BUSY", "该 Agent 正在执行操作，请稍候或先取消当前回合")
-            handle = OpHandle(kind=kind, state="EXCLUSIVE")
-            slot.owner = handle
-            return handle
+        while True:
+            need_flush = False
+            async with slot.lock:
+                if not allow_during_drain and self._draining:
+                    raise HubError("SERVICE_DRAINING", "服务正在发布排空或即将重启，暂停接收新操作")
+                if slot.owner is not None:
+                    raise HubError("AGENT_BUSY", "该 Agent 正在执行操作，请稍候或先取消当前回合")
+                if slot.dirty_finish is not None and kind not in ("evict", "idle_reap"):
+                    need_flush = True
+                else:
+                    handle = OpHandle(kind=kind, state="EXCLUSIVE")
+                    slot.owner = handle
+                    return handle
+            if need_flush:
+                if not await self.flush_dirty_finish(key, force=True):
+                    raise HubError("STORAGE_UNAVAILABLE", str(STORAGE_CONFLICT["message"]))
 
     async def transition_to_finalizing(self, key: SlotKey, handle: OpHandle) -> None:
         slot = self.slot(key)
@@ -404,6 +738,7 @@ class Runner:
         owner: OpHandle,
         *,
         persist_cancel: Callable[[str | None], None] | None = None,
+        grace_sec: float | None = None,
     ) -> str | None:
         # Must be called while holding slot.lock (zero await inside).
         if owner.state == "FINALIZING":
@@ -417,19 +752,24 @@ class Runner:
             # Boundary #1: PREPARING never force-kills an existing healthy pooled CLI.
             return owner.turn_id
         if owner.state == "RUNNING" and owner.cancel_task is None:
-            # Boundary #3: coalesce repeated cancels into one 5s-bounded send + converge watchdog.
-            owner.cancel_task = asyncio.create_task(self._run_cancel(slot, owner))
+            # Boundary #3: coalesce repeated cancels into one bounded send + converge watchdog.
+            owner.cancel_task = asyncio.create_task(
+                self._run_cancel(slot, owner, grace_sec=grace_sec)
+            )
         return owner.turn_id
 
-    async def _run_cancel(self, slot: Slot, owner: OpHandle) -> None:
+    async def _run_cancel(
+        self, slot: Slot, owner: OpHandle, *, grace_sec: float | None = None
+    ) -> None:
         target = owner.cli
         if target is None:
             return
+        budget = self._cancel_grace_sec if grace_sec is None else grace_sec
         try:
-            # The 5s grace window wraps BOTH sending the native cancel notification/request AND
+            # The grace window wraps BOTH sending the native cancel notification/request AND
             # waiting for convergence into FINALIZING/done so a blocked stdin pipe still kills on time.
-            async with asyncio.timeout(self._cancel_grace_sec):
-                await self._send_native_cancel(target, owner, timeout=self._cancel_grace_sec)
+            async with asyncio.timeout(budget):
+                await self._send_native_cancel(target, owner, timeout=budget)
                 await owner.finalizing_or_done.wait()
         except (TimeoutError, HubError):
             await self._force_kill_if_still_running(slot, owner, target)
@@ -823,3 +1163,804 @@ class Runner:
                 break
             except TimeoutError:
                 await self.reap_idle_once()
+                await self.flush_all_dirty_once(force=False)
+
+    # ------------------------------------------------------------------
+    # S3b: Turn execution, authoritative memory overlays, R2-4/R3-5 dirty_finish
+    # ------------------------------------------------------------------
+
+    def _emit_turn_finished(
+        self,
+        store: Sessions,
+        project_key: str,
+        agent_id: str,
+        session_id: str,
+        turn_id: str,
+        *,
+        status: str,
+        answer: str,
+        usage: Object | None,
+        error: Object | None,
+        workspace_changed: list[str] | None,
+        workspace_note: str | None,
+        finished_at: str,
+    ) -> None:
+        if self.events is None:
+            return
+        self.events.publish(
+            "turn.finished",
+            {
+                "project_key": project_key,
+                "agent_id": agent_id,
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "status": status,
+                "answer": answer,
+                "usage": usage,
+                "error": error,
+                "workspace_changed": bool(workspace_changed),
+                "workspace_note": workspace_note,
+                "finished_at": finished_at,
+                "last_finished_at": finished_at,
+            },
+        )
+        self._emit_agent_summary(
+            store,
+            project_key,
+            agent_id,
+            status="idle",
+            active_turn_id=None,
+            active_started_at=None,
+            last_finished_at=finished_at,
+            conflict=None,
+        )
+
+    def _emit_agent_summary(
+        self,
+        store: Sessions,
+        project_key: str,
+        agent_id: str,
+        *,
+        status: str | None = None,
+        active_turn_id: str | None = None,
+        active_started_at: str | None = None,
+        last_finished_at: str | None = None,
+        conflict: Object | None = None,
+    ) -> None:
+        if self.events is None:
+            return
+        try:
+            agent = store.agent(agent_id)
+        except (HubError, sqlite3.Error, OSError):
+            return
+        self.events.publish(
+            "agent.updated",
+            _agent_summary_payload(
+                project_key,
+                agent,
+                status=status,
+                active_turn_id=active_turn_id,
+                active_started_at=active_started_at,
+                last_finished_at=last_finished_at,
+                conflict=conflict,
+            ),
+        )
+
+    def _publish_final_projection_diff(
+        self,
+        live: LiveTurn,
+        final_answer: str,
+        final_trace: list[Object],
+    ) -> None:
+        """R2-4: Publish any remaining projection delta/splice ops BEFORE finish() and turn.finished."""
+        ops: list[ProjectionOp] = []
+        ans_changed = final_answer != live.answer
+        splice = _diff_trace_splice(live.trace, final_trace)
+        if splice is not None:
+            index, delete_count, entries = splice
+            ops.append(
+                TraceSpliceOp(
+                    index=index,
+                    delete_count=delete_count,
+                    entries=entries,
+                    answer=final_answer if ans_changed else None,
+                )
+            )
+        elif ans_changed:
+            if final_answer.startswith(live.answer):
+                ops.append(DeltaOp(final_answer[len(live.answer) :]))
+            else:
+                ops.append(AnswerOp(final_answer))
+        if ops:
+            live.apply_ops(ops)
+            if self.events is not None:
+                self.events.publish_ops(
+                    live.project_key, live.agent_id, live.session_id, live.turn_id, ops
+                )
+
+    def _reconcile_zero_rowcount(
+        self, store: Sessions, pending: PendingFinish, *, emit_clear_summary: bool
+    ) -> None:
+        """R3-5: Inspect DB when finish() returns rowcount == 0; never forge turn.finished."""
+        try:
+            row = store.turn(pending.agent_id, pending.turn_id)
+        except HubError as exc:
+            if exc.code != "TURN_NOT_FOUND":
+                raise
+            row = None
+        if row is not None and pending.matches_db_turn(row):
+            if emit_clear_summary:
+                self._emit_agent_summary(
+                    store,
+                    pending.project_key,
+                    pending.agent_id,
+                    status="idle",
+                    last_finished_at=pending.finished_at,
+                    conflict=None,
+                )
+            return
+        logger.warning(
+            "finish() affected 0 rows for %s/%s turn=%s (db_row_present=%s); reconciling via resync",
+            pending.project_key,
+            pending.agent_id,
+            pending.turn_id,
+            row is not None,
+        )
+        if self.events is not None:
+            self.events.resync(
+                "storage_error", project_key=pending.project_key, agent_id=pending.agent_id
+            )
+        if emit_clear_summary:
+            self._emit_agent_summary(
+                store, pending.project_key, pending.agent_id, status="idle", conflict=None
+            )
+
+    async def _persist_finish_with_retry(
+        self,
+        slot: Slot,
+        store: Sessions,
+        pending: PendingFinish,
+    ) -> bool:
+        """Persist terminal turn state: retry transient SQLite locks (5x), fail fast on non-lock errors."""
+        last_exc: BaseException | None = None
+        was_lock = False
+        max_attempts = 1 + len(self._lock_retry_delays)
+        for attempt in range(max_attempts):
+            try:
+                updated = store.finish(
+                    pending.turn_id,
+                    pending.status,
+                    answer=pending.answer,
+                    usage=pending.usage,
+                    trace=pending.trace,
+                    error=pending.error,
+                    workspace_changed=pending.workspace_changed,
+                    workspace_note=pending.workspace_note,
+                    finished_at=pending.finished_at,
+                )
+                if updated == 1:
+                    self._emit_turn_finished(
+                        store,
+                        pending.project_key,
+                        pending.agent_id,
+                        pending.session_id,
+                        pending.turn_id,
+                        status=pending.status,
+                        answer=pending.answer,
+                        usage=pending.usage,
+                        error=pending.error,
+                        workspace_changed=pending.workspace_changed,
+                        workspace_note=pending.workspace_note,
+                        finished_at=pending.finished_at,
+                    )
+                else:
+                    self._reconcile_zero_rowcount(store, pending, emit_clear_summary=False)
+                return True
+            except (sqlite3.Error, OSError) as exc:
+                last_exc = exc
+                if _is_lock_error(exc):
+                    was_lock = True
+                    if attempt < len(self._lock_retry_delays):
+                        await asyncio.sleep(self._lock_retry_delays[attempt])
+                        continue
+                else:
+                    # R3-5: Non-lock storage failure (disk full, readonly, corrupt, OSError):
+                    # do NOT wait for 5 lock retries; move immediately to dirty_finish.
+                    was_lock = False
+                break
+
+        assert last_exc is not None
+        pending.is_lock_error = was_lock
+        pending.last_error = str(last_exc)
+        pending.retry_delay = NON_LOCK_INITIAL_RETRY_SEC
+        pending.next_retry_at = self._clock() + (0.0 if was_lock else NON_LOCK_INITIAL_RETRY_SEC)
+        logger.error(
+            "Failed to persist finish for %s/%s turn=%s db=%s (%s): %s",
+            pending.project_key,
+            pending.agent_id,
+            pending.turn_id,
+            getattr(store.paths, "directory", "<unknown>"),
+            type(last_exc).__name__,
+            last_exc,
+        )
+        async with slot.lock:
+            slot.dirty_finish = pending
+        self._emit_agent_summary(
+            store,
+            pending.project_key,
+            pending.agent_id,
+            status="idle",
+            active_turn_id=None,
+            active_started_at=None,
+            last_finished_at=pending.finished_at,
+            conflict=STORAGE_CONFLICT,
+        )
+        if self.events is not None:
+            self.events.resync(
+                "storage_error", project_key=pending.project_key, agent_id=pending.agent_id
+            )
+        return False
+
+    async def flush_dirty_finish(self, key: SlotKey, *, force: bool = False) -> bool:
+        """Single-flight serial compensation for slot.dirty_finish via slot.flush_task (R3-5)."""
+        slot = self._slots.get(key)
+        if slot is None:
+            return True
+        async with slot.lock:
+            pending = slot.dirty_finish
+            if pending is None:
+                return True
+            if not force and not pending.is_lock_error and self._clock() < pending.next_retry_at:
+                return False
+            if slot.flush_task is not None and not slot.flush_task.done():
+                task = slot.flush_task
+            else:
+                task = asyncio.create_task(
+                    self._run_flush_dirty(slot, pending, advance_backoff=not force)
+                )
+                slot.flush_task = task
+        return await task
+
+    async def _run_flush_dirty(
+        self, slot: Slot, pending: PendingFinish, *, advance_backoff: bool
+    ) -> bool:
+        try:
+            try:
+                updated = pending.store.finish(
+                    pending.turn_id,
+                    pending.status,
+                    answer=pending.answer,
+                    usage=pending.usage,
+                    trace=pending.trace,
+                    error=pending.error,
+                    workspace_changed=pending.workspace_changed,
+                    workspace_note=pending.workspace_note,
+                    finished_at=pending.finished_at,
+                )
+            except (sqlite3.Error, OSError) as exc:
+                pending.last_error = str(exc)
+                if not _is_lock_error(exc):
+                    pending.is_lock_error = False
+                    if advance_backoff:
+                        pending.retry_delay = min(pending.retry_delay * 2.0, NON_LOCK_MAX_RETRY_SEC)
+                        pending.next_retry_at = self._clock() + pending.retry_delay
+                logger.error(
+                    "Dirty finish compensation failed for %s/%s turn=%s (%s): %s",
+                    pending.project_key,
+                    pending.agent_id,
+                    pending.turn_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                return False
+
+            async with slot.lock:
+                if slot.dirty_finish is pending:
+                    slot.dirty_finish = None
+
+            if updated == 1:
+                self._emit_turn_finished(
+                    pending.store,
+                    pending.project_key,
+                    pending.agent_id,
+                    pending.session_id,
+                    pending.turn_id,
+                    status=pending.status,
+                    answer=pending.answer,
+                    usage=pending.usage,
+                    error=pending.error,
+                    workspace_changed=pending.workspace_changed,
+                    workspace_note=pending.workspace_note,
+                    finished_at=pending.finished_at,
+                )
+            else:
+                self._reconcile_zero_rowcount(pending.store, pending, emit_clear_summary=True)
+            return True
+        finally:
+            current = asyncio.current_task()
+            async with slot.lock:
+                if slot.flush_task is current:
+                    slot.flush_task = None
+
+    async def flush_all_dirty_once(self, *, force: bool = False) -> int:
+        """Attempt single-flight compensation for all slots holding dirty_finish."""
+        flushed = 0
+        for key in list(self._slots):
+            slot = self._slots.get(key)
+            if slot is not None and slot.dirty_finish is not None:
+                if await self.flush_dirty_finish(key, force=force):
+                    flushed += 1
+        return flushed
+
+    async def dispatch_turn(
+        self,
+        key: SlotKey,
+        store: Sessions,
+        agent_id: str,
+        prompt: str,
+        action: TurnOpKind,
+        *,
+        source: str | None = None,
+        interrupt: bool = False,
+        verified_myai_digest: str | None = None,
+    ) -> Object:
+        """Reserve slot & DB turn, emit turn.started + agent.updated, and launch background execution."""
+        if action == "compact":
+            self.check_compact_fast_reject(key)
+
+        def persist_cancel(tid: str | None) -> None:
+            if tid:
+                with suppress(HubError):
+                    store.cancel(agent_id, tid)
+
+        handle = await self.acquire_turn(
+            key, action, interrupt=interrupt, persist_cancel=persist_cancel
+        )
+        try:
+            with store.write():
+                turn_id = store.reserve(agent_id, prompt, action, source=source)
+            job = store.turn(agent_id, turn_id)
+            agent = store.agent(agent_id)
+        except BaseException:
+            await self.release_op(key, handle)
+            raise
+
+        live = LiveTurn(
+            project_key=key[0],
+            agent_id=agent_id,
+            session_id=job["session_id"],
+            turn_id=turn_id,
+            action=action,
+            prompt=prompt,
+            source=source,
+            created_at=job["created_at"],
+        )
+        handle.turn_id = turn_id
+        handle.session_id = job["session_id"]
+        handle.live_turn = live
+
+        if self.events is not None:
+            self.events.publish(
+                "turn.started",
+                {
+                    "project_key": key[0],
+                    "agent_id": agent_id,
+                    "session_id": job["session_id"],
+                    "turn_id": turn_id,
+                    "action": action,
+                    "prompt": prompt,
+                    "source": source,
+                    "status": "running",
+                    "created_at": job["created_at"],
+                    "active_started_at": job["created_at"],
+                },
+            )
+            self.events.publish(
+                "agent.updated",
+                _agent_summary_payload(
+                    key[0],
+                    agent,
+                    status="running",
+                    active_turn_id=turn_id,
+                    active_started_at=job["created_at"],
+                    conflict=None,
+                ),
+            )
+
+        task = asyncio.create_task(
+            self._execute_turn(
+                key,
+                handle,
+                store,
+                agent_id,
+                turn_id,
+                verified_myai_digest=verified_myai_digest,
+            )
+        )
+        handle.task = task
+        self._turn_tasks.add(task)
+        task.add_done_callback(self._turn_tasks.discard)
+        return {
+            "agent_id": agent_id,
+            "turn_id": turn_id,
+            "session_id": job["session_id"],
+            "status": "running",
+            "source": source,
+        }
+
+    async def _execute_turn(
+        self,
+        key: SlotKey,
+        handle: OpHandle,
+        store: Sessions,
+        agent_id: str,
+        turn_id: str,
+        *,
+        verified_myai_digest: str | None = None,
+    ) -> None:
+        slot = self.slot(key)
+        live = handle.live_turn
+        assert live is not None
+        reporter = _ProgressReporter(
+            store, turn_id, interval=self._progress_interval_sec, clock=self._clock
+        )
+        deny_write = False
+        before: Probe | None = None
+
+        status = "error"
+        final_answer = live.answer
+        final_trace = [dict(e) for e in live.trace]
+        final_usage: Object | None = None
+        final_error: Object | None = None
+
+        try:
+            agent = store.agent(agent_id)
+            job = store.turn(agent_id, turn_id)
+            session = store.session(agent_id, job["session_id"])
+            deny_write = bool(agent.get("deny_write"))
+            if deny_write:
+                before = await _await_cancellable(
+                    self._snapshot_fn(store.paths.project), handle.cancel_event
+                )
+
+            def on_bind_session(tid: str) -> None:
+                bound, titled = store.bind_session(turn_id, tid)
+                if bound and titled and self.events is not None:
+                    self.events.publish_session_changed(
+                        key[0], agent_id, job["session_id"], "titled"
+                    )
+
+            def on_bind_turn(native_turn: str) -> None:
+                handle.native_turn_id = native_turn
+                store.bind_turn(turn_id, native_turn)
+
+            def on_ops(ops: list[ProjectionOp]) -> None:
+                live.apply_ops(ops)
+                if self.events is not None:
+                    self.events.publish_ops(key[0], agent_id, job["session_id"], turn_id, ops)
+
+            async def send_turn(
+                backend: Any,
+                pooled: PooledCli,
+                final_plan: Plan,
+                boundary_state: dict[str, bool],
+            ) -> Result:
+                if pooled.backend == "agy":
+                    return await backend.run_turn(
+                        pooled.rpc,
+                        pooled.native_session_id,
+                        job["prompt"],
+                        compact=(job["action"] == "compact"),
+                        progress=reporter,
+                        on_ops=on_ops,
+                        cancel_event=handle.cancel_event,
+                        commands_timeout=self._commands_wait_sec,
+                        cancel_timeout=min(3.0, self._cancel_grace_sec),
+                        boundary_state=boundary_state,
+                    )
+                res = await backend.run_turn(
+                    pooled.rpc,
+                    pooled.native_session_id,
+                    final_plan,
+                    job["prompt"],
+                    compact=(job["action"] == "compact"),
+                    seen_turn_ids=pooled.seen_turn_ids,
+                    bind_turn=on_bind_turn,
+                    progress=reporter,
+                    on_ops=on_ops,
+                )
+                boundary_state["confirmed"] = True
+                return res
+
+            result = await self.prepare_and_run_turn(
+                key,
+                handle,
+                store,
+                agent_id,
+                session["thread_id"],
+                send_turn,
+                compact=(job["action"] == "compact"),
+                verified_myai_digest=verified_myai_digest,
+                bind_session=on_bind_session,
+            )
+            if self._shutting_down and result.status == "cancelled":
+                status = "error"
+                final_error = dict(DAEMON_RESTARTED_ERROR)
+            else:
+                status = result.status
+            final_answer = result.answer
+            final_trace = [dict(e) for e in result.trace]
+            final_usage = result.usage
+        except asyncio.CancelledError:
+            if self._shutting_down:
+                status = "error"
+                final_error = dict(DAEMON_RESTARTED_ERROR)
+            else:
+                status = "cancelled"
+            final_answer = live.answer
+            final_trace = [dict(e) for e in live.trace]
+        except HubError as exc:
+            if self._shutting_down and exc.code == "CLI_EXITED":
+                status = "error"
+                final_error = dict(DAEMON_RESTARTED_ERROR)
+            elif handle.cancel_event.is_set() and exc.code == "CLI_EXITED":
+                status = "cancelled"
+            else:
+                status = "error"
+                final_error = exc.payload()
+            final_answer = live.answer
+            final_trace = [dict(e) for e in live.trace]
+        except Exception as exc:
+            status = "error"
+            final_error = {
+                "code": "WORKER_ERROR",
+                "message": f"后端响应异常 ({type(exc).__name__})",
+            }
+            final_answer = live.answer
+            final_trace = [dict(e) for e in live.trace]
+
+        # FINALIZING: stop progress timer, capture REAL finished_at, flush final ops BEFORE finish().
+        try:
+            await self.transition_to_finalizing(key, handle)
+            reporter.close(flush=False)
+            real_finished_at = self._now_fn()
+            self._publish_final_projection_diff(live, final_answer, final_trace)
+
+            changed, note = (
+                await self._compare_fn(store.paths.project, before)
+                if deny_write and before is not None
+                else (None, None)
+            )
+            live.status = status
+            live.answer = final_answer
+            live.trace = [dict(e) for e in final_trace]
+            live.usage = final_usage
+            live.error = final_error
+            live.workspace_changed = changed
+            live.workspace_note = note
+            live.finished_at = real_finished_at
+
+            pending = PendingFinish(
+                store=store,
+                project_key=key[0],
+                agent_id=agent_id,
+                session_id=live.session_id,
+                turn_id=turn_id,
+                status=status,
+                answer=final_answer,
+                trace=[dict(e) for e in final_trace],
+                usage=final_usage,
+                error=final_error,
+                workspace_changed=changed,
+                workspace_note=note,
+                finished_at=real_finished_at,
+                is_lock_error=False,
+                last_error="",
+                next_retry_at=0.0,
+            )
+            await self._persist_finish_with_retry(slot, store, pending)
+        finally:
+            if handle.cancel_task is not None:
+                if not handle.cancel_task.done():
+                    handle.cancel_task.cancel()
+                with suppress(BaseException):
+                    await handle.cancel_task
+            await self.release_op(key, handle)
+
+    async def wait_turn(
+        self,
+        key: SlotKey,
+        store: Sessions,
+        agent_id: str,
+        turn_id: str,
+        timeout: float,
+    ) -> Object:
+        """Event-driven wait for turn completion (independent of execution; wakes on shutdown)."""
+        slot = self._slots.get(key)
+        if slot is not None and slot.dirty_finish is not None:
+            if not await self.flush_dirty_finish(key, force=True):
+                raise HubError("STORAGE_UNAVAILABLE", str(STORAGE_CONFLICT["message"]))
+
+        owner: OpHandle | None = None
+        if slot is not None and slot.owner is not None and slot.owner.turn_id == turn_id:
+            owner = slot.owner
+
+        if owner is not None and not owner.done_event.is_set():
+            done_waiter = asyncio.create_task(owner.done_event.wait())
+            shutdown_waiter = asyncio.create_task(self._shutdown_event.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {done_waiter, shutdown_waiter},
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for t in (done_waiter, shutdown_waiter):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(done_waiter, shutdown_waiter, return_exceptions=True)
+
+            if not owner.done_event.is_set():
+                source = owner.live_turn.source if owner.live_turn is not None else None
+                return {
+                    "agent_id": agent_id,
+                    "turn_id": turn_id,
+                    "status": "running",
+                    "source": source,
+                }
+
+        if slot is not None and slot.dirty_finish is not None:
+            if not await self.flush_dirty_finish(key, force=True):
+                raise HubError("STORAGE_UNAVAILABLE", str(STORAGE_CONFLICT["message"]))
+
+        result = store.turn(agent_id, turn_id)
+        if result["status"] == "running":
+            return {
+                "agent_id": agent_id,
+                "turn_id": turn_id,
+                "status": "running",
+                "source": result["source"],
+            }
+        result.pop("prompt", None)
+        return result
+
+    def overlay_messages_sync(
+        self,
+        key: SlotKey,
+        result: Object,
+        *,
+        include_trace: bool = True,
+    ) -> tuple[Object, Object]:
+        """Zero-await overlay of authoritative in-memory turn state plus (boot_id, sync_seq)."""
+        meta = self.events.sync_meta() if self.events is not None else {}
+        slot = self._slots.get(key)
+        if slot is None:
+            return result, meta
+        live = slot.owner.live_turn if slot.owner is not None else None
+        dirty = slot.dirty_finish
+        if live is None and dirty is None:
+            return result, meta
+
+        items = []
+        for item in result.get("items", []):
+            if live is not None and item.get("turn_id") == live.turn_id:
+                items.append(live.overlay_on(item, include_trace=include_trace))
+            elif dirty is not None and item.get("turn_id") == dirty.turn_id:
+                items.append(dirty.overlay_on(item, include_trace=include_trace))
+            else:
+                items.append(item)
+        return {**result, "items": items}, meta
+
+    async def overlay_messages(
+        self,
+        key: SlotKey,
+        fetch_messages: Callable[[], Object],
+        *,
+        include_trace: bool = True,
+    ) -> tuple[Object, Object]:
+        """Flush dirty_finish first, then atomically read DB + overlay live/dirty + sync_meta."""
+        slot = self._slots.get(key)
+        if slot is not None and slot.dirty_finish is not None:
+            await self.flush_dirty_finish(key, force=True)
+        return self.overlay_messages_sync(key, fetch_messages(), include_trace=include_trace)
+
+    def overlay_agent_sync(self, key: SlotKey, agent: Object) -> Object:
+        """Zero-await overlay of in-memory status, active turn, and dirty_finish conflict."""
+        slot = self._slots.get(key)
+        if slot is None:
+            return agent
+        merged = dict(agent)
+        if slot.dirty_finish is not None:
+            dirty = slot.dirty_finish
+            merged["status"] = "idle"
+            merged["active_turn_id"] = None
+            merged["active_started_at"] = None
+            existing_fin = merged.get("last_finished_at")
+            if not existing_fin or dirty.finished_at > existing_fin:
+                merged["last_finished_at"] = dirty.finished_at
+            merged["conflict"] = dict(STORAGE_CONFLICT)
+        elif slot.owner is not None and slot.owner.live_turn is not None:
+            live = slot.owner.live_turn
+            merged["status"] = "running"
+            merged["active_turn_id"] = live.turn_id
+            merged["active_started_at"] = live.created_at
+        return merged
+
+    async def overlay_agent(self, key: SlotKey, fetch_agent: Callable[[], Object]) -> Object:
+        """Flush dirty_finish first, then atomically read DB agent + overlay memory state."""
+        slot = self._slots.get(key)
+        if slot is not None and slot.dirty_finish is not None:
+            await self.flush_dirty_finish(key, force=True)
+        return self.overlay_agent_sync(key, fetch_agent())
+
+    # ------------------------------------------------------------------
+    # S3b: Fault-tolerant startup recovery & signal-safe graceful shutdown
+    # ------------------------------------------------------------------
+
+    def recover_project(self, project_key: str, store: Sessions) -> int:
+        """Recover stranded running turns for one project and record it in recovered_projects."""
+        count = store.recover_daemon_restart()
+        self.recovered_projects.add(project_key)
+        return count
+
+    def recover_on_startup(
+        self, projects: Iterable[tuple[str, Callable[[], Sessions]]]
+    ) -> dict[str, int]:
+        """Recover all registered projects; isolate per-project failures for deferred recovery."""
+        recovered: dict[str, int] = {}
+        for project_key, load_store in projects:
+            try:
+                store = load_store()
+                recovered[project_key] = self.recover_project(project_key, store)
+            except Exception as exc:
+                logger.warning(
+                    "Startup recovery skipped project %s (%s): %s; will retry on first load",
+                    project_key,
+                    type(exc).__name__,
+                    exc,
+                )
+        return recovered
+
+    def begin_shutdown(self) -> None:
+        """Synchronous, idempotent shutdown hook safe to call from signal / Server.handle_exit.
+
+        Stops accepting new operations, closes all active SSE streams via EventBus.close_all(),
+        and wakes all in-flight wait_turn() waiters so uvicorn does not block waiting for open
+        long-lived HTTP requests before entering lifespan teardown.
+        """
+        self._draining = True
+        self._shutting_down = True
+        self._shutdown_event.set()
+        if self.events is not None:
+            self.events.close_all()
+
+    async def shutdown(self, *, grace_sec: float = 3.0) -> None:
+        """Full async teardown called from lifespan finally: converge turns, flush dirty, close CLIs."""
+        self.begin_shutdown()
+        await self.stop_reaper()
+
+        # Trigger native cancel on all active turns with shutdown grace_sec.
+        for slot in list(self._slots.values()):
+            async with slot.lock:
+                owner = slot.owner
+                if owner is not None and owner.kind in ("send", "compact"):
+                    self._trigger_cancel_locked(slot, owner, grace_sec=grace_sec)
+
+        # Wait for all active turn tasks to converge and persist DAEMON_RESTARTED.
+        active_tasks = list(self._turn_tasks)
+        if active_tasks:
+            _, pending = await asyncio.wait(active_tasks, timeout=grace_sec + 0.25)
+            if pending:
+                for slot in list(self._slots.values()):
+                    async with slot.lock:
+                        owner = slot.owner
+                        target = owner.cli if owner is not None else None
+                    if owner is not None and owner.state == "RUNNING" and target is not None:
+                        await self._force_kill_if_still_running(slot, owner, target)
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        # Final single-flight compensation pass for any remaining dirty_finish entries.
+        await self.flush_all_dirty_once(force=True)
+
+        # Close all remaining idle pooled CLI processes via EXCLUSIVE.
+        await self.evict_all_idle()

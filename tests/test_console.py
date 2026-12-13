@@ -674,6 +674,7 @@ class Race:
 
 async def test_pick_vanished_agent(page, paths, console):
     race = await Race().start(page, paths, console)
+    await page.fill("#draft", "A2 draft")
     # An explicitly chosen agent that vanished is reported, never replaced.
     await race.api("agent/delete", project=race.other, agent_id=race.ids["Pa"])
     await race.pick("Pa")
@@ -682,6 +683,8 @@ async def test_pick_vanished_agent(page, paths, console):
     await expect(race.chatbar).to_contain_text("已不可用")
     await expect(race.chatbar).not_to_contain_text("Pb")
     await expect(page.locator(".agent.active")).to_have_count(0)
+    # The disabled box shows no draft from the previous project.
+    await expect(page.locator("#draft")).to_have_value("")
     # The same holds when it vanishes while its history loads.
     race.hold("Gone")
     await race.pick("Gone")
@@ -691,6 +694,9 @@ async def test_pick_vanished_agent(page, paths, console):
     await expect(race.banner).to_contain_text("「Gone」已关闭或删除")
     await expect(page.locator("#folderName")).to_have_text("A")
     await expect(page.locator(".agent.active")).to_have_count(0)
+    # The cached draft of the earlier session is kept.
+    await race.pick("A2")
+    await expect(page.locator("#draft")).to_have_value("A2 draft")
 
 
 async def test_slow_switch(page, paths, console):
@@ -757,16 +763,108 @@ async def test_stale_details(page, paths, console):
         race.release("A1")
     await page.evaluate("fetch('/app.css').then((r) => r.ok)")
     await expect(page.locator("#drawer")).to_be_hidden()
-    # An open drawer cannot close an agent after the page moved on.
+    # An open drawer cannot close an agent once the page starts moving on.
     await page.locator("#chatbar [data-action=details]").click()
     await expect(page.locator("#drawer")).to_be_visible()
+    race.hold("Pb")
     await page.evaluate("history.back()")
-    await expect(page.locator("#folderName")).to_have_text("P")
+    await race.arrived("Pb")
     await page.locator('#actions [data-action="closeAgent"]').click()
     await expect(page.locator("#toast")).to_contain_text("Agent 已切换")
     await expect(page.locator("#drawer")).to_be_hidden()
+    race.release("Pb")
+    await expect(page.locator("#folderName")).to_have_text("P")
     names = [a["name"] for a in (await race.api("agent/list"))["agents"]]
     assert "A2" in names
+
+
+async def test_history_race(page, paths, console):
+    race = await Race().start(page, paths, console)
+    await race.pick("Pb")
+    await expect(race.chatbar).to_contain_text("Pb")
+    # Back to A, then forward to P before A has answered.
+    race.hold("A2")
+    await page.evaluate("history.back()")
+    await race.arrived("A2")
+    await page.evaluate("history.forward()")
+    await expect(race.main).to_have_attribute("aria-busy", "false")
+    await expect(race.chatbar).to_contain_text("Pb")
+    async with page.expect_response(lambda r: r.url.endswith("/api/session/list")):
+        race.release("A2")
+    await page.evaluate("fetch('/app.css').then((r) => r.ok)")
+    # The late answer for A is dropped: address bar and page agree on P.
+    await expect(page.locator("#folderName")).to_have_text("P")
+    await expect(race.chatbar).to_contain_text("Pb")
+    assert race.other in page.url
+
+
+async def test_stale_create(page, paths, console):
+    race = await Race().start(page, paths, console)
+    await race.pick("Pb")
+    await expect(race.chatbar).to_contain_text("Pb")
+    await race.pick("A1")
+    await expect(page.locator("#folderName")).to_have_text("A")
+    # A create drawer opened in A creates nothing once history starts moving to P.
+    await page.get_by_role("button", name="在 A 新建子代理").click()
+    await expect(page.locator("#heading")).to_have_text("新建子代理 · A")
+    await page.fill("#name", "Late")
+    race.hold("Pb")
+    await page.evaluate("history.back()")
+    await race.arrived("Pb")
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#toast")).to_contain_text("项目已切换")
+    await expect(page.locator("#drawer")).to_be_hidden()
+    race.release("Pb")
+    await expect(page.locator("#folderName")).to_have_text("P")
+    await expect(race.main).to_have_attribute("aria-busy", "false")
+    for project in (None, race.other):
+        for backend in ("agy", "codex"):
+            listed = await race.api("agent/list", backend, project=project)
+            assert "Late" not in [a["name"] for a in listed["agents"]]
+
+
+async def test_stale_presets(page, paths, console):
+    race = await Race().start(page, paths, console)
+    for name, project in (("A role", None), ("P role", race.other)):
+        await race.api("hub/preset_create", project=project, profile={"name": name})
+
+    async def presets(project):
+        listed = await race.api("hub/preset_list", project=project)
+        return [(p["name"], p["description"]) for p in listed["presets"]]
+
+    before = {"A": await presets(None), "P": await presets(race.other)}
+    assert before == {"A": [("A role", "")], "P": [("P role", "")]}
+    drawer, rows = page.locator("#drawer"), page.locator(".preset h3")
+
+    async def edit_preset(name):
+        await page.locator('.rail-head [data-action="presets"]').click()
+        await expect(rows).to_have_text([name + "本项目"])
+        row = page.locator("#panel .preset").filter(has_text=name)
+        await row.locator('[data-action="edit"]').click()
+        await page.fill("#description", "unsaved")
+
+    await race.pick("Pb")
+    await expect(race.chatbar).to_contain_text("Pb")
+    await race.pick("A1")
+    await expect(page.locator("#folderName")).to_have_text("A")
+    # History moving to P closes the presets drawer opened in A.
+    await edit_preset("A role")
+    await page.evaluate("history.back()")
+    await expect(page.locator("#folderName")).to_have_text("P")
+    await expect(drawer).to_be_hidden()
+    await expect(page.locator("#toast")).to_contain_text("已关闭未提交的窗口")
+    # Saving while history moves back to A changes neither project.
+    await edit_preset("P role")
+    race.hold("A1")
+    await page.evaluate("history.forward()")
+    await race.arrived("A1")
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#toast")).to_contain_text("项目已切换")
+    await expect(drawer).to_be_hidden()
+    race.release("A1")
+    await expect(page.locator("#folderName")).to_have_text("A")
+    await expect(race.main).to_have_attribute("aria-busy", "false")
+    assert {"A": await presets(None), "P": await presets(race.other)} == before
 
 
 async def test_native_directory_drop(page, paths, console):

@@ -123,6 +123,9 @@ function paint() {
     )
     thread.classList.add('stale')
     renderTurns(m.turns, a)
+    // Show an empty box; the previous session keeps its cached draft.
+    draft.value = ''
+    draft.style.height = 'auto'
     draft.disabled = true
     draft.placeholder = '此 Agent 已不可用'
     $('#send').disabled = true
@@ -226,6 +229,7 @@ function renderTurns(items, a = current()) {
 }
 // R5: the selected agent left the list. Keep its last view and never pick another agent.
 function lose(agent, turns = []) {
+  saveDraft()
   state.missing = { agent, turns }
   state.current = null
   state.session = null
@@ -372,6 +376,7 @@ async function navigate(key, id = null, { mode = 'pick', push = true } = {}) {
     state.operator = operator
     state.trouble = null
     apply(view, true, gone)
+    if (entering) closeDrawers()
     return true
   } catch (e) {
     if (token !== nav) return false
@@ -380,6 +385,14 @@ async function navigate(key, id = null, { mode = 'pick', push = true } = {}) {
   } finally {
     if (token === nav) setBusy(false)
   }
+}
+// Entering another project closes any open drawer: drawers belong to the project
+// that opened them, so forms never submit into another project.
+function closeDrawers() {
+  const drawer = $('#drawer')
+  if (!drawer.open) return
+  drawer.close()
+  notice(`已切换到「${here().name}」，已关闭未提交的窗口`)
 }
 const remembered = (key) => state.last.get(key) || sessionStorage.getItem('last-agent:' + key)
 const go = (key, push = true) => navigate(key, remembered(key), { mode: 'enter', push })
@@ -592,10 +605,9 @@ const actions = {
       return navigate(state.key, id, { mode: 'pick' })
     },
     closed: () => navigate(state.key, null, { mode: 'list' }),
-    // Details may act only on the agent and project they were opened for.
+    // Drawers may act only in the project and navigation they were opened for.
     token: () => nav,
-    still: (key, id, token) =>
-      token === nav && !navigating && key === state.key && current()?.agent_id === id,
+    fresh: (key, token) => token === nav && !navigating && key === state.key,
   }),
   refresh,
   rollback,
@@ -645,9 +657,11 @@ window.addEventListener('resize', () => {
   if ($('#quotaPop').matches(':popover-open')) placeUsage()
   if (!phone() && document.body.classList.contains('open')) setRail(false, false)
 })
+// Every history step starts a new navigation, even back to the committed project:
+// it must void any slower navigation still in flight.
 window.addEventListener('popstate', () => {
   const key = new URLSearchParams(location.search).get('project') || history.state?.project
-  if (key && key !== state.key) go(key, false)
+  if (key) go(key, false)
 })
 draft.oninput = () => setDraft(draft.value)
 draft.onkeydown = (e) => {

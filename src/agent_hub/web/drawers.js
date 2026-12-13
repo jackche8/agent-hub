@@ -22,7 +22,7 @@ const detailsHint =
   '<p class="hint">追加会保留原生提示，替换会改用自定义角色提示。后端的安全规则仍然生效。</p>'
 const modesLabel = { replace: '替换', append: '追加' }
 const roleTitle = (p) => (p.scope === 'global' ? `${p.label} · ${p.name}` : p.name)
-const importRoles = () => post('operator/preset_import', {})
+const importRoles = (key) => post('operator/preset_import', {}, key)
 const modelCache = {}
 async function loadModel(backend, selected, target) {
   const el = $(target)
@@ -44,17 +44,25 @@ async function loadModel(backend, selected, target) {
   }
 }
 // hooks come from the page: it owns routing, project switching and the selection.
-export function drawers(state, { reload, go, addAndOpen, created, closed, rail, token, still }) {
+export function drawers(state, { reload, go, addAndOpen, created, closed, rail, token, fresh }) {
   const dialog = $('#drawer'),
     panel = $('#panel')
   let save,
     presets = [],
-    bound = null // { key, agent, at }: the agent the details drawer was opened for.
-  const fresh = () => bound && still(bound.key, bound.agent.agent_id, bound.at)
-  function stale() {
+    bound = null, // { key, agent, at }: the agent the details drawer was opened for.
+    scope = null // { key, at }: the project the presets or create drawer was opened for.
+  const moved = '项目已切换，请重新打开这个窗口'
+  const same = (key, at, agent) => fresh(key, at) && state.current?.agent_id === agent.agent_id
+  const live = () => bound && same(bound.key, bound.at, bound.agent)
+  const valid = (s) => !!s && fresh(s.key, s.at)
+  // A drawer that outlived its project is closed; it never acts on another project.
+  // A committed navigation closes drawers itself and already says so.
+  function stale(message = 'Agent 已切换，请重新打开详情') {
     bound = null
+    scope = null
+    if (!dialog.open) return
     dismiss()
-    throw Error('Agent 已切换，请重新打开详情')
+    throw Error(message)
   }
   function open(heading, html, actions = '', onSave = null) {
     $('#heading').textContent = heading
@@ -67,8 +75,8 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     save = onSave
   }
   const dismiss = () => dialog.close()
-  const getPresets = async () => {
-    presets = (await call('hub/preset_list')).presets
+  const getPresets = async (key) => {
+    presets = (await call('hub/preset_list', 'agy', {}, key)).presets
   }
   const byId = (id) => presets.find((p) => p.preset_id === id)
   const presetOptions = (id) =>
@@ -77,7 +85,10 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       .map((p) => option(p.preset_id, roleTitle(p) + (p.scope === 'global' ? '（全局）' : ''), id))
       .join('')
   async function settings() {
-    state.operator = await post('operator/settings', {})
+    const s = (scope = { key: state.key, at: token() })
+    const operator = await post('operator/settings', {}, s.key)
+    if (!valid(s)) return
+    state.operator = operator
     const data = state.operator.settings
     open(
       '全局设置',
@@ -88,9 +99,12 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       ${mode(data.mode, false)}${detailsHint}</div>`,
       button('dismiss', '取消') + submit('保存设置'),
       async () => {
-        state.operator = await post('operator/settings', {
-          settings: { mcp_only: $('#only').checked, mode: $('#mode').value, permissions: read() },
-        })
+        if (!valid(s)) return stale(moved)
+        state.operator = await post(
+          'operator/settings',
+          { settings: { mcp_only: $('#only').checked, mode: $('#mode').value, permissions: read() } },
+          s.key,
+        )
         dismiss()
         await reload(undefined, true)
         notice('已更新全局设置，下一回合生效')
@@ -107,14 +121,19 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     $('#only').onchange = paint
     paint()
   }
-  async function list() {
+  // Opened from the rail, the presets drawer binds to the current project. Later steps
+  // pass that scope back and stop once it is no longer current.
+  const presetsHere = () => list((scope = { key: state.key, at: token() }))
+  async function list(s) {
+    if (!valid(s)) return stale(moved)
     open('角色预设', '正在获取预设…')
-    await getPresets()
+    await getPresets(s.key)
+    if (!valid(s)) return stale(moved)
     const rows = presets
       .map((p) => {
         const id = `data-id="${esc(p.preset_id)}"`
-        const scope = p.scope === 'global' ? '全局' : '本项目'
-        return `<div class="preset"><h3>${esc(roleTitle(p))}<span class="tag">${scope}</span></h3>
+        const tag = p.scope === 'global' ? '全局' : '本项目'
+        return `<div class="preset"><h3>${esc(roleTitle(p))}<span class="tag">${tag}</span></h3>
       <p>${esc(p.description || '没有描述')}</p>${p.note ? `<p class="info">${esc(p.note)}</p>` : ''}
       <div class="inline">${button('create', '使用预设', 'plus', 'line small', id)}
         ${button('edit', '编辑', 'edit', 'small', id)}${button('remove', '删除', 'trash', 'small danger', id)}</div></div>`
@@ -128,6 +147,8 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     )
   }
   async function edit({ id }) {
+    if (!valid(scope)) return stale(moved)
+    const s = scope
     const p = byId(id) || {}
     const shared = p.scope === 'global'
     open(
@@ -142,7 +163,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       <div class="pair">${engines.map((b) => field(title(b) + ' 模型', `<select id="model-${b}"></select>`)).join('')}</div>
       ${p.note ? `<div class="info">${esc(p.note)}</div>` : ''}
       <div id="permissions"></div></div>`,
-      button('presets', '返回') + submit(shared ? '保存全局预设' : '保存预设'),
+      button('backToPresets', '返回') + submit(shared ? '保存全局预设' : '保存预设'),
       async () => {
         const models = Object.fromEntries(
           engines.map((b) => [b, $('#model-' + b).value]).filter(([, v]) => v),
@@ -157,9 +178,10 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
           permissions: read(),
         }
         const data = id ? { profile, preset_id: id } : { profile }
-        if (shared) await post('operator/preset_update', data)
-        else await call(id ? 'hub/preset_update' : 'hub/preset_create', 'codex', data)
-        await list()
+        if (!valid(s)) return stale(moved)
+        if (shared) await post('operator/preset_update', data, s.key)
+        else await call(id ? 'hub/preset_update' : 'hub/preset_create', 'codex', data, s.key)
+        await list(s)
       },
     )
     $('#name').readOnly = shared
@@ -171,7 +193,12 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
   }
   async function create({ id, project }) {
     if (project && project !== state.key && !(await go(project))) return
-    const [operator] = await Promise.all([post('operator/settings', {}), getPresets()])
+    // The drawer belongs to this project and navigation. It never creates elsewhere.
+    const key = state.key,
+      at = token()
+    const [operator] = await Promise.all([post('operator/settings', {}, key), getPresets(key)])
+    if (!fresh(key, at)) return
+    scope = { key, at }
     state.operator = operator
     const p = byId(id)
     const backend = () => $('#backend input:checked').value
@@ -206,7 +233,8 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
           effort: override('#effort', role?.effort) || null,
           permissions: read(),
         }
-        const a = await call('agent/create', backend(), data)
+        if (!fresh(key, at)) return stale(moved)
+        const a = await call('agent/create', backend(), data, key)
         dismiss()
         await created(a.agent_id)
         $('#draft').focus()
@@ -242,7 +270,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       at = token()
     const info = await call('agent/get', a.backend, { agent_id: a.agent_id }, key)
     // The selection may change while details load. A stale answer never opens the drawer.
-    if (!still(key, a.agent_id, at)) return
+    if (!same(key, at, a)) return
     bound = { key, agent: a, at }
     const effective = info.effective
     // A conflict blocks the run, so the configured servers are not loaded.
@@ -274,7 +302,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       preset: { ...info.profile, deny_write: info.deny_write },
     })
     save = async () => {
-      if (!fresh()) return stale()
+      if (!live()) return stale()
       await call('mcp/restrict', a.backend, { agent_id: a.agent_id, permissions: read() }, key)
       await details()
     }
@@ -307,52 +335,61 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       if (result.path && $('#projectPath')) $('#projectPath').value = result.path
     },
     settings,
-    presets: list,
+    presets: presetsHere,
+    backToPresets: () => list(scope),
     create,
     edit,
     details,
     submit: () => save(),
     restrict: () => save(),
     importForCreate: async () => {
+      if (!valid(scope)) return stale(moved)
+      const s = scope
       const control = $('[data-action="importForCreate"]')
-      await importRoles()
-      await getPresets()
-      if (!control.isConnected) return
+      await importRoles(s.key)
+      await getPresets(s.key)
+      if (!control.isConnected || !valid(s)) return
       if (!presets.length) throw Error('未找到 Claude Code 角色，请检查全局 agents 目录。')
       $('#preset').innerHTML = presetOptions()
       control.replaceWith(`已导入 ${presets.length} 个预设`)
       $('#preset').focus()
     },
     import: async () => {
+      if (!valid(scope)) return stale(moved)
+      const s = scope
       if (
         presets.some((p) => p.scope === 'global') &&
         !confirm('用 Claude Code 的描述与系统提示词更新全局预设？所有项目都会同步，已建 Agent 不变。')
       ) return
-      const result = await importRoles()
-      await list()
+      const result = await importRoles(s.key)
+      await list(s)
+      if (!valid(s)) return
       panel.insertAdjacentHTML(
         'afterbegin',
         `<p class="info">已同步 ${result.presets.length} 个预设，保留 ${result.skipped.length} 个同名自定义预设。</p>`,
       )
     },
     remove: async ({ id }) => {
+      if (!valid(scope)) return stale(moved)
+      const s = scope
       const p = byId(id)
       const shared = p.scope === 'global'
       const target = shared ? '从所有项目删除全局预设' : '删除本项目预设'
       if (!confirm(`${target}「${p.label}」？已创建的 Agent 会保留。`)) return
-      if (shared) await post('operator/preset_delete', { preset_id: id })
-      else await call('hub/preset_delete', 'agy', { preset_id: id })
-      await list()
+      if (!valid(s)) return stale(moved)
+      if (shared) await post('operator/preset_delete', { preset_id: id }, s.key)
+      else await call('hub/preset_delete', 'agy', { preset_id: id }, s.key)
+      await list(s)
     },
     compact: async () => {
-      if (!fresh()) return stale()
+      if (!live()) return stale()
       const { key, agent } = bound
       await call('session/compact', agent.backend, { agent_id: agent.agent_id, wait: false }, key)
       dismiss()
       await reload()
     },
     closeAgent: async () => {
-      if (!fresh()) return stale()
+      if (!live()) return stale()
       const { key, agent } = bound
       await call('agent/close', agent.backend, { agent_id: agent.agent_id }, key)
       dismiss()

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CASES = {
     "test_global_role_console": (
         "web/drawers.js",
-        "if (shared) await post('operator/preset_update', data)",
+        "if (shared) await post('operator/preset_update', data, s.key)",
         "if (shared) await Promise.resolve()",
     ),
     "test_global_role_service": (
@@ -74,9 +74,24 @@ CASES = {
         "if (!state.key || polling) return",
     ),
     "test_switch_locks_view": ("web/app.js", "if (el) el.inert = on", "if (el) el.inert = false"),
+    "test_history_race": (
+        "web/app.js",
+        "  if (key) go(key, false)",
+        "  if (key && key !== state.key) go(key, false)",
+    ),
+    "test_stale_create": (
+        "web/drawers.js",
+        "if (!fresh(key, at)) return stale(",
+        "if (false) return stale(",
+    ),
+    "test_stale_presets": (
+        "web/app.js",
+        "if (entering) closeDrawers()",
+        "if (false) closeDrawers()",
+    ),
     "test_stale_details": (
         "web/drawers.js",
-        "if (!still(key, a.agent_id, at)) return",
+        "if (!same(key, at, a)) return",
         "if (false) return",
     ),
     "test_drawers_and_mobile": (

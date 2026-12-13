@@ -1855,29 +1855,75 @@ async def test_codex_tools_cap_and_rpc_item_started(paths):
     assert snaps[1][1][0]["status"] == "completed" and len(snaps[1][1][0]["output"]) == 4096
     assert len(turn.trace) == 2 and turn.trace[1]["status"] == "error"
 
-    # 128 cap applies across both tools and archived messages; each message archived at most once.
-    cap = Turn("thr-cap", "turn-cap")
-    for i in range(127):
-        cap.started({"type": "commandExecution", "id": f"cmd-{i}", "command": f"echo {i}"})
-    cap.delta("m1", "a" * 5000)
-    cap.delta("m2", "second")  # Archives m1 as slot 128 (with describe truncation).
-    cap.delta("m3", "third")  # Cap already reached; m2 is not added beyond 128.
-    assert len(cap.trace) == 128
-    assert cap.trace[-1]["kind"] == "message" and len(cap.trace[-1]["output"]) == 4096
-    cap.item(
+    # Independent caps: 128 tools + 32 displaced messages (merged chronologically, up to 160 total)
+    # so switching candidates never evicts an already-visible running or completed tool.
+    for existing_tools, complete_before_switch in ((126, False), (127, False), (127, True)):
+        cap = Turn("thr-cap", "turn-cap")
+        for i in range(existing_tools):
+            cap.started({"type": "commandExecution", "id": f"cmd-{i}", "command": f"echo {i}"})
+        cap.delta("cand-a", "A")
+        last_id = f"cmd-{existing_tools}"
+        cap.started(
+            {"type": "commandExecution", "id": last_id, "command": f"echo {existing_tools}"}
+        )
+        assert cap.trace[-1]["arguments"] == f"echo {existing_tools}"
+        assert cap.trace[-1]["status"] == "running"
+        if complete_before_switch:
+            cap.item(
+                {
+                    "type": "commandExecution",
+                    "id": last_id,
+                    "command": f"echo {existing_tools}",
+                    "status": "completed",
+                    "aggregatedOutput": "final-out",
+                }
+            )
+        cap.delta(
+            "cand-f", "F"
+        )  # Displaces A before last_id chronologically; last_id stays visible.
+        assert len(cap.trace) == existing_tools + 2
+        assert cap.trace[-2]["kind"] == "message" and cap.trace[-2]["output"] == "A"
+        assert cap.trace[-1]["arguments"] == f"echo {existing_tools}"
+        if not complete_before_switch:
+            assert cap.trace[-1]["status"] == "running"
+            cap.item(
+                {
+                    "type": "commandExecution",
+                    "id": last_id,
+                    "command": f"echo {existing_tools}",
+                    "status": "completed",
+                    "aggregatedOutput": "final-out",
+                }
+            )
+        assert cap.trace[-1]["status"] == "completed" and cap.trace[-1]["output"] == "final-out"
+        # Tool beyond independent cap 128 is ignored.
+        if existing_tools == 127:
+            cap.started({"type": "commandExecution", "id": "cmd-over", "command": "echo over"})
+            assert len(cap.trace) == 129
+
+    # Independent message cap of 32 keeps the earliest 32 displaced messages while preserving all 128 tools.
+    full_cap = Turn("thr-full", "turn-full")
+    for i in range(132):
+        full_cap.started({"type": "commandExecution", "id": f"tool-{i}", "command": f"run {i}"})
+    full_cap.delta("msg-0", "a" * 5000)
+    for i in range(1, 40):
+        full_cap.delta(f"msg-{i}", f"text-{i}")
+    full_cap.item(
         {
             "type": "commandExecution",
-            "id": "cmd-0",
-            "command": "echo 0",
+            "id": "tool-127",
+            "command": "run 127",
             "status": "completed",
-            "aggregatedOutput": "done-0",
+            "aggregatedOutput": "done-127",
         }
     )
-    assert (
-        len(cap.trace) == 128
-        and cap.trace[0]["status"] == "completed"
-        and cap.trace[0]["output"] == "done-0"
-    )
+    tools_in_trace = [e for e in full_cap.trace if e["kind"] != "message"]
+    msgs_in_trace = [e for e in full_cap.trace if e["kind"] == "message"]
+    assert len(tools_in_trace) == 128 and tools_in_trace[-1]["output"] == "done-127"
+    assert len(msgs_in_trace) == 32
+    assert len(msgs_in_trace[0]["output"]) == 4096
+    assert [m["output"] for m in msgs_in_trace[1:]] == [f"text-{i}" for i in range(1, 32)]
+    assert len(full_cap.trace) == 160 and full_cap.answer() == "text-39"
 
     # Real Rpc._read forwards item/started notifications rather than dropping them.
     fake_server = paths.project / "fake_codex_rpc.py"

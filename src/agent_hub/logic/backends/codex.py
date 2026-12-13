@@ -23,6 +23,8 @@ _TOOL_KINDS = frozenset(
         "dynamicToolCall",
     }
 )
+_TOOL_TRACE_LIMIT = 128
+_MESSAGE_TRACE_LIMIT = 32
 
 
 def _tool_entry(item: Object, *, started: bool, previous: Object | None = None) -> Object:
@@ -81,32 +83,36 @@ class Turn:
 
     @property
     def trace(self) -> list[Object]:
-        """Derive process trace deterministically from tools + previously displayed non-current candidates.
+        """Derive process trace deterministically from tools (max 128) + displaced messages (max 32).
 
-        Entries are merged in first-occurrence order (seq) and share a deterministic 128-entry cap
-        (keeping the earliest 128 items). Each displaced candidate appears at most once with its latest text;
-        candidates that were already displayed remain even if later reclassified as commentary, while
-        never-displayed commentary never enters trace.
+        Tool entries keep an independent cap of 128; previously displayed non-current candidate
+        messages keep an independent cap of the earliest 32 by first-occurrence order (seq).
+        The two sets are merged chronologically (up to 160 entries total), so neither category
+        can evict already-displayed entries from the other.
         """
         if self._trace_dirty:
-            merged: list[tuple[int, Object]] = [(seq, dict(entry)) for seq, entry in self._tools]
-            for msg in self._messages.values():
-                if msg.was_candidate and msg is not self._candidate and msg.text:
-                    merged.append(
-                        (
-                            msg.seq,
-                            {
-                                "kind": "message",
-                                "tool": "message",
-                                "server": "",
-                                "status": "completed",
-                                "arguments": "",
-                                "output": describe(msg.text),
-                            },
-                        )
-                    )
+            messages = [
+                (
+                    msg.seq,
+                    {
+                        "kind": "message",
+                        "tool": "message",
+                        "server": "",
+                        "status": "completed",
+                        "arguments": "",
+                        "output": describe(msg.text),
+                    },
+                )
+                for msg in self._messages.values()
+                if msg.was_candidate and msg is not self._candidate and msg.text
+            ]
+            messages.sort(key=lambda pair: pair[0])
+            merged: list[tuple[int, Object]] = [
+                *((seq, dict(entry)) for seq, entry in self._tools),
+                *messages[:_MESSAGE_TRACE_LIMIT],
+            ]
             merged.sort(key=lambda pair: pair[0])
-            self._trace_cache = [entry for _, entry in merged[:128]]
+            self._trace_cache = [entry for _, entry in merged]
             self._trace_dirty = False
         return self._trace_cache
 
@@ -166,7 +172,7 @@ class Turn:
                 self._tools[idx] = (seq, _tool_entry(item, started=True, previous=prev))
                 self._trace_dirty = True
                 return True
-            if len(self._tools) < 128:
+            if len(self._tools) < _TOOL_TRACE_LIMIT:
                 entry = _tool_entry(item, started=True)
                 if item_id:
                     self._tool_index[item_id] = len(self._tools)
@@ -258,7 +264,7 @@ class Turn:
                 self._tools[idx] = (seq, _tool_entry(item, started=False, previous=prev))
                 self._trace_dirty = True
                 return True
-            if len(self._tools) < 128:
+            if len(self._tools) < _TOOL_TRACE_LIMIT:
                 entry = _tool_entry(item, started=False)
                 if item_id:
                     self._tool_index[item_id] = len(self._tools)

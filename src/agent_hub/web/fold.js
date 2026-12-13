@@ -9,7 +9,7 @@ import { esc, icon } from './shared.js'
 const LIMIT = { answer: 560, note: 280 }
 const LINES = 8
 const chosen = new Map() // part key → { turn, open }
-const sizes = new Map() // part key → { turn, chars, tall }, measured at `width`
+const sizes = new Map() // part key → { turn, chars, tall }, measured in a column `width` wide
 const watched = new Set() // turns shown while running
 let width = 0
 let newest = null
@@ -43,19 +43,22 @@ export function partHTML(m, { kind, key, tag, cls, name: [attr, value], inner, c
   return `<${tag} class="${cls}${open ? '' : ' folded'}" ${fold} id="${id}">${inner}</${tag}><button type="button" class="fold-bar text" ${attr}="${esc(value)}/fold" data-fold-for="${esc(key)}" data-turn-of="${esc(m.turn_id)}" aria-expanded="${open}" aria-controls="${id}">${icon('chevronDown')}${label}</button>`
 }
 
-// Sizes hold for the width of the thread they were measured in. A new width drops them, so
-// every part shows unfolded once more and is measured again. A scrollbar coming or going
-// (under 24px) keeps them: it hardly moves a message across its limit.
+// Sizes hold for the width of the column of turns they were measured in (at most 760px, so a
+// wide window that changes size keeps them). A new width drops them, so every part shows
+// unfolded once more and is measured again. A change under 24px keeps them: it hardly moves
+// a message across its limit.
 export function resize(at) {
-  if (Math.abs(at - width) < 24) return
+  if (!at || Math.abs(at - width) < 24) return
   width = at
   sizes.clear()
 }
 // Measure the parts shown before their size was known, all reads in one pass, and mark them
 // measured. Returns how many it measured and the turns that hold a part taller than its
-// limit: they render again, with the bar.
+// limit: they render again, with the bar. A part that holds the focus (the reader is in it)
+// stays open, as if the reader opened it: closing it would hide what they are on.
 export function measure(root) {
   const parts = [...root.querySelectorAll('[data-chars]')]
+  if (parts.length && !width) width = parts[0].closest('[data-turn]').clientWidth
   const tall = parts.map((el) => {
     if (!el.matches('.q')) return el.scrollHeight > LIMIT[el.matches('.tl-note') ? 'note' : 'answer']
     const s = getComputedStyle(el)
@@ -66,6 +69,7 @@ export function measure(root) {
   parts.forEach((el, i) => {
     const turn = el.closest('[data-turn]').dataset.turn
     sizes.set(el.dataset.fold, { turn, chars: +el.dataset.chars, tall: tall[i] })
+    if (tall[i] && el.contains(document.activeElement)) chosen.set(el.dataset.fold, { turn, open: true })
     el.removeAttribute('data-chars')
     if (tall[i]) turns.add(turn)
   })

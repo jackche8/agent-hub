@@ -286,7 +286,7 @@ function renderTurns(items, a = current()) {
   keepOnly(ids)
   keepFolds(ids)
   for (const id of opened.keys()) if (!ids.has(id)) opened.delete(id)
-  resize(thread.clientWidth)
+  resize(thread.querySelector('.turn')?.clientWidth)
   if (!items.length) {
     const hint = state.missing ? '没有可显示的对话记录。' : '输入第一条消息，开始这段会话。'
     put(
@@ -355,6 +355,9 @@ function morph(into, from) {
 // one opens again. Boxes marked data-stick follow their end only in a live update
 // (`follow`); after a reader's click only a box that is new starts at its end.
 function patch(root, html, follow, self = false) {
+  // A fold bar with the focus leaves the page while its message is measured again; the
+  // focus goes to the bar that replaces it.
+  const bar = root.contains(document.activeElement) && document.activeElement.closest('.fold-bar')
   const boxes = [...root.querySelectorAll('[data-stick]')]
   const ends = new Set(follow ? boxes.filter(atEnd).map((b) => b.dataset.stick) : [])
   const open = new Set([...root.querySelectorAll('details[open]')].map((d) => d.dataset.key))
@@ -367,6 +370,8 @@ function patch(root, html, follow, self = false) {
   if (self) attributes(root, from)
   morph(root, from)
   refold(root)
+  if (bar && !bar.isConnected)
+    root.querySelector(`[data-fold-for="${CSS.escape(bar.dataset.foldFor)}"]`)?.focus({ preventScroll: true })
   settle()
   stick(root, ends, new Set(boxes.map((b) => b.dataset.stick)))
 }

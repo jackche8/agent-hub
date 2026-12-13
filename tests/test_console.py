@@ -2705,3 +2705,81 @@ async def test_earlier_keeps_typing_focus(page, paths, console):
         await expect(draft).to_be_focused()
     finally:
         store.close()
+
+
+async def test_focused_reply_stays_open(page, paths, console):
+    """A reply that passes its limit while the reader is on a link in it stays open: nothing
+    the reader is on goes out of sight."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Reader"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        shots = "\n\n".join(f"![截图 {i}](https://img.test/tall-{i}.svg)" for i in range(2))
+        text = "两张截图：\n\n" + shots + "\n\n[原始日志](https://example.com/log)"
+        pictured = finished(store, aid, "截图", text)
+        finished(store, aid, "下一轮", "好")
+        requested, release = asyncio.Event(), asyncio.Event()
+        urls = set()
+        tall = SVG.replace(b'height="300"', b'height="275"')
+
+        async def image(route):
+            urls.add(route.request.url)
+            if len(urls) == 2:
+                requested.set()
+            await release.wait()
+            await route.fulfill(body=tall, content_type="image/svg+xml")
+
+        await page.route("https://img.test/**", image)
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{pictured}"]')
+        answer, link = turn.locator(".a.md"), turn.get_by_role("link", name="原始日志")
+        await asyncio.wait_for(requested.wait(), 10)
+        await link.focus()
+        release.set()
+        await expect(turn.locator('[data-part="answer/fold"]')).to_have_text("收起")
+        assert (await answer.bounding_box())["height"] > 560
+        await expect(answer).not_to_have_class(re.compile(r"\bfolded\b"))
+        await expect(link).to_be_focused()
+        box, end = await link.bounding_box(), await answer.bounding_box()
+        assert box["y"] + box["height"] <= end["y"] + end["height"]
+    finally:
+        store.close()
+
+
+async def test_resize_keeps_fold_bar_focus(page, paths, console):
+    """A fold bar keeps the focus when the window changes size: as it is while the column keeps
+    its width, and moved to its new self when the message is measured again."""
+    await page.clock.install()
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Resizer"))["agent_id"]
+    store = Sessions(paths)
+    try:
+        old = history(store, aid, 1, answer=LONG_REPLY)[0]
+        finished(store, aid, "下一轮", "好")
+        await page.goto(console)
+        bar = page.locator(f'.turn[data-turn="{old}"] [data-part="answer/fold"]')
+        await expect(bar).to_have_attribute("aria-expanded", "false")
+        await bar.focus()
+        await bar.evaluate("b => { b.probe = true }")
+        await page.evaluate(
+            "() => addEventListener('resize', () => { document.body.dataset.seen = innerWidth })"
+        )
+
+        async def resize(width):
+            await page.set_viewport_size({"width": width, "height": 820})
+            await expect(page.locator("body")).to_have_attribute("data-seen", str(width))
+            await page.clock.run_for(500)
+
+        # The column stays 760px wide: nothing is measured again, the same bar keeps the focus.
+        await resize(1170)
+        await expect(bar).to_be_focused()
+        assert await bar.evaluate("b => b.probe === true")
+        # A narrower column: the reply is measured again and its new bar takes the focus.
+        await resize(700)
+        await expect(bar).to_be_focused()
+        assert await bar.evaluate("b => b.probe === undefined")
+        await page.keyboard.press("Enter")
+        await expect(bar).to_have_attribute("aria-expanded", "true")
+        await expect(bar).to_be_focused()
+    finally:
+        store.close()

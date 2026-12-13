@@ -686,7 +686,8 @@ async def test_create_warns_without_file_tools(paths, monkeypatch):
         )
         assert agy_search["agent_id"]
         assert len(agy_search["warnings"]) == 1
-        assert agy_search["warnings"][0].startswith("该 Agent 没有文件读写工具")
+        assert "按配置推断" in agy_search["warnings"][0]
+        assert "该 Agent 没有文件读写工具" in agy_search["warnings"][0]
         assert (
             ".mcp.json" in agy_search["warnings"][0] and "myai_tools" in agy_search["warnings"][0]
         )
@@ -696,7 +697,8 @@ async def test_create_warns_without_file_tools(paths, monkeypatch):
             "codex", permissions=Permissions(builtins={"codex": ["web_search"]})
         )
         assert len(codex_search["warnings"]) == 1
-        assert codex_search["warnings"][0].startswith("该 Agent 没有文件读写工具")
+        assert "按配置推断" in codex_search["warnings"][0]
+        assert "该 Agent 没有文件读写工具" in codex_search["warnings"][0]
 
         # agent_run also propagates warnings.
         def fake_start(s, aid, prompt, action, *, source=None):
@@ -829,3 +831,328 @@ def test_preset_baselines_trimmed_and_migrated(paths, tmp_path):
         assert baselines[("project", "old-local")]["deny_write"] is True
         assert baselines[("global", "coder")]["permissions"]["mcp_servers"] == []
         assert baselines[("global", "coder")]["deny_write"] is False
+
+
+def test_workspace_large_file_staged_and_budget(paths, monkeypatch):
+    import hashlib
+    import subprocess
+
+    from agent_hub.logic import workspace
+
+    project = paths.project
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+
+    git("init")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    (project / "staged.txt").write_text("v1\n")
+    (project / "small.txt").write_text("s1\n")
+    git("add", "staged.txt", "small.txt")
+    git("commit", "-m", "init")
+
+    # Verify snapshot never runs `git diff ... --binary` and uses stat (not content hash) for >1MB files.
+    big = project / "big.bin"
+    big.write_bytes(b"x" * (1024 * 1024 + 4096))
+    (project / "small.txt").write_text("s2\n")
+
+    seen_git_args = []
+    real_run = subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        seen_git_args.append(cmd)
+        return real_run(cmd, *args, **kwargs)
+
+    hashed_files = []
+    real_digest = hashlib.file_digest
+
+    def spy_digest(fh, algo):
+        hashed_files.append(Path(fh.name).name)
+        return real_digest(fh, algo)
+
+    monkeypatch.setattr(workspace.subprocess, "run", spy_run)
+    monkeypatch.setattr(workspace.hashlib, "file_digest", spy_digest)
+
+    before = workspace.snapshot(project)
+    assert before.snapshot is not None
+    assert not any("--binary" in cmd for cmd in seen_git_args)
+    assert "small.txt" in hashed_files
+    assert "big.bin" not in hashed_files
+
+    # Modifying >1MB file size/mtime is detected without hashing its bytes.
+    big.write_bytes(b"x" * (1024 * 1024 + 4097))
+    changed, note = workspace.compare(project, before)
+    assert changed == ["big.bin"]
+    assert note and "回合期间工作区有变化" in note
+    assert "big.bin" not in hashed_files
+
+    # Staged-only modification (same XY="MM", same worktree content, different index blob SHA) is detected.
+    (project / "staged.txt").write_text("v2\n")
+    git("add", "staged.txt")
+    (project / "staged.txt").write_text("v3\n")
+    before_stage = workspace.snapshot(project)
+    assert before_stage.snapshot is not None
+    (project / "staged.txt").write_text("v2-alt\n")
+    git("add", "staged.txt")
+    (project / "staged.txt").write_text("v3\n")
+    changed_stage, note_stage = workspace.compare(project, before_stage)
+    assert changed_stage == ["staged.txt"]
+    assert note_stage and "回合期间工作区有变化" in note_stage
+
+    # Exceeding the time budget returns None + timeout reason cleanly.
+    timed = workspace.snapshot(project, budget=0)
+    assert timed.snapshot is None
+    assert timed.reason and "超时" in timed.reason
+    changed_t, note_t = workspace.compare(project, timed)
+    assert changed_t is None and note_t and "超时" in note_t
+
+
+async def test_workspace_errors_non_utf8_and_isolation(paths, tmp_path, monkeypatch):
+    import subprocess
+
+    from agent_hub.biz import worker
+    from agent_hub.logic import workspace
+    from agent_hub.logic.backends.base import Result
+
+    project = paths.project
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+
+    git("init")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    (project / "a.txt").write_text("a\n")
+    git("add", "a.txt")
+    git("commit", "-m", "init")
+
+    # 1. Non-UTF-8 filename is encoded safely with backslashreplace without crashing the turn.
+    raw_name = b"bad_\xff\xfe.txt"
+    action = {"fn": lambda: Result("completed", "kept", [], None), "n": 0}
+
+    class FakeDriver:
+        async def run(self, plan, previous, prompt, bind, compact=False):
+            action["n"] += 1
+            bind(f"thr-b3-{action['n']}", f"nat-{action['n']}")
+            return action["fn"]()
+
+    monkeypatch.setattr(worker, "driver", lambda store, backend, aid: FakeDriver())
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        rev_preset = store.save(Profile(name="reviewer"))
+        rev = await service.agent_create("codex", name="Rev", preset_id=rev_preset["preset_id"])
+        aid = rev["agent_id"]
+
+        def write_non_utf8():
+            with open(os.fsencode(project) + b"/" + raw_name, "wb") as fh:
+                fh.write(b"raw")
+            return Result("completed", "kept", [], None)
+
+        action["fn"] = write_non_utf8
+        with store.write():
+            tid = store.reserve(aid, "check", "send")
+        await worker.execute(store, aid, tid)
+        res = await service.agent_wait("codex", aid, tid, timeout_sec=1)
+        assert res["status"] == "completed" and res["answer"] == "kept"
+        assert res["workspace_changed"] == [r"bad_\xff\xfe.txt"]
+        assert "回合期间工作区有变化" in res["workspace_note"]
+        assert r"bad_\xff\xfe.txt" in res["workspace_note"]
+
+        # 2. Exceptions in snapshot or compare are isolated; turn result is preserved.
+        action["fn"] = lambda: Result("completed", "kept", [], None)
+        with monkeypatch.context() as mp:
+            mp.setattr(worker, "snapshot", lambda p: (_ for _ in ()).throw(RuntimeError("boom1")))
+            with store.write():
+                tid2 = store.reserve(aid, "check2", "send")
+            await worker.execute(store, aid, tid2)
+            res2 = await service.agent_wait("codex", aid, tid2, timeout_sec=1)
+            assert res2["status"] == "completed" and res2["answer"] == "kept"
+            assert res2["workspace_changed"] is None and res2["workspace_note"]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(worker, "compare", lambda p, b: (_ for _ in ()).throw(RuntimeError("boom2")))
+            with store.write():
+                tid3 = store.reserve(aid, "check3", "send")
+            await worker.execute(store, aid, tid3)
+            res3 = await service.agent_wait("codex", aid, tid3, timeout_sec=1)
+            assert res3["status"] == "completed" and res3["answer"] == "kept"
+            assert res3["workspace_changed"] is None and res3["workspace_note"]
+
+    # 3. Distinct failure categories: non-git, git unavailable, timeout, corrupted repo.
+    plain = tmp_path / "not_git"
+    plain.mkdir()
+    p_nongit = workspace.snapshot(plain)
+    assert p_nongit.snapshot is None and "非 Git 仓库" in p_nongit.reason
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            workspace.subprocess,
+            "run",
+            lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("no git")),
+        )
+        p_nogit = workspace.snapshot(project)
+        assert p_nogit.snapshot is None and "git 不可用" in p_nogit.reason
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            workspace.subprocess,
+            "run",
+            lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("git", 1)),
+        )
+        p_timeout = workspace.snapshot(project)
+        assert p_timeout.snapshot is None and "超时" in p_timeout.reason
+
+    corrupt = tmp_path / "corrupt_repo"
+    corrupt.mkdir()
+    subprocess.run(["git", "-C", str(corrupt), "init"], check=True, capture_output=True)
+    (corrupt / ".git/index").write_bytes(b"CORRUPT_INDEX_DATA")
+    p_corrupt = workspace.snapshot(corrupt)
+    assert p_corrupt.snapshot is None and "损坏" in p_corrupt.reason
+
+
+def test_concurrent_legacy_db_migration(tmp_path):
+    import sqlite3
+    import subprocess
+    import sys
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_hub.logic.preset_store import Store
+
+    legacy_sql = """
+        CREATE TABLE agents(
+            agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL,
+            active_session_id TEXT NOT NULL, rewind_pid INTEGER, closed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+        );
+        CREATE TABLE sessions(
+            session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+            title TEXT NOT NULL, thread_id TEXT UNIQUE, created_at TEXT NOT NULL
+        );
+        CREATE TABLE turns(
+            turn_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+            session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE, action TEXT NOT NULL,
+            prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
+            previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
+            created_at TEXT NOT NULL, finished_at TEXT
+        );
+    """
+
+    def make_legacy(name: str) -> Paths:
+        proj = tmp_path / f"{name}_proj"
+        proj.mkdir()
+        lp = Paths(proj, tmp_path / f"{name}_state")
+        with closing(Store(lp)):
+            pass
+        with closing(sqlite3.connect(lp.directory / "hub.db")) as raw:
+            raw.executescript(legacy_sql)
+        return lp
+
+    # 1. Multi-thread concurrent open of a legacy DB.
+    thread_paths = make_legacy("threads")
+    barrier = threading.Barrier(4)
+
+    def opener(_):
+        barrier.wait(timeout=5)
+        with closing(Sessions(thread_paths)) as s:
+            return s.agents(True)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(opener, range(4)))
+    assert results == [[], [], [], []]
+
+    # 2. Multi-process concurrent open of a legacy DB.
+    proc_paths = make_legacy("procs")
+    code = "\n".join(
+        [
+            "import sys",
+            "from contextlib import closing",
+            "from pathlib import Path",
+            "from agent_hub.logic.common import Paths",
+            "from agent_hub.logic.sessions import Sessions",
+            "p = Paths(Path(sys.argv[1]), Path(sys.argv[2]))",
+            "with closing(Sessions(p)) as s:",
+            "    assert s.agents(True) == []",
+        ]
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", code, str(proc_paths.project), str(proc_paths.data)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    for proc in procs:
+        out, err = proc.communicate(timeout=15)
+        assert proc.returncode == 0, f"stdout={out} stderr={err}"
+
+    for lp in (thread_paths, proc_paths):
+        with closing(Sessions(lp)) as store:
+            agent_cols = {r["name"] for r in store.db.execute("PRAGMA table_info(agents)")}
+            turn_cols = {r["name"] for r in store.db.execute("PRAGMA table_info(turns)")}
+            assert "source" in agent_cols
+            assert {"workspace_changed", "workspace_note", "source"} <= turn_cols
+
+
+async def test_send_requires_files_before_enqueue(paths, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from agent_hub.biz import jobs, runtime
+
+    (paths.project / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"myai_tools": {"command": "unused"}}})
+    )
+    probe = AsyncMock(return_value=["fs_read"])
+    monkeypatch.setattr(runtime, "discover", probe)
+    start_spy = MagicMock(side_effect=AssertionError("should not enqueue turn"))
+    monkeypatch.setattr(jobs, "start", start_spy)
+
+    with closing(Sessions(paths)) as store:
+        store.configure(Settings(mcp_only=True))
+        service = Service(store)
+        created = await service.agent_create("agy", name="McpOnly")
+        aid = created["agent_id"]
+
+        # myai_tools stops exposing file tools -> agent_send and agent_run reject before enqueue.
+        probe.return_value = ["terminal_exec"]
+        with pytest.raises(HubError) as send_exc:
+            await service.agent_send("agy", aid, "hello")
+        assert send_exc.value.code == "MYAI_REQUIRED"
+        start_spy.assert_not_called()
+        assert not store.messages(aid, None, None, 10, False)["items"]
+
+        with pytest.raises(HubError) as run_exc:
+            await service.agent_run("agy", prompt="hello")
+        assert run_exc.value.code == "MYAI_REQUIRED"
+        start_spy.assert_not_called()
+
+
+async def test_last_turn_follows_active_session(paths):
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        created = await service.agent_create("codex", name="Multi")
+        aid = created["agent_id"]
+        s1 = created["active_session_id"]
+        assert service.agent_get("codex", aid)["last_turn"] is None
+
+        with store.write():
+            t1 = store.reserve(aid, "p1", "send")
+        store.finish(t1, "completed", answer="a1")
+        assert service.agent_get("codex", aid)["last_turn"]["turn_id"] == t1
+
+        # Creating a new empty session switches active_session_id -> last_turn becomes None.
+        s2 = service.session_create("codex", aid, title="Second")["session_id"]
+        assert service.agent_get("codex", aid)["last_turn"] is None
+
+        with store.write():
+            t2 = store.reserve(aid, "p2", "send")
+        store.finish(t2, "completed", answer="a2")
+        assert service.agent_get("codex", aid)["last_turn"]["turn_id"] == t2
+
+        # Switching back to session 1 shows session 1's last turn again.
+        service.session_switch("codex", aid, s1)
+        assert service.agent_get("codex", aid)["last_turn"]["turn_id"] == t1
+        service.session_switch("codex", aid, s2)
+        assert service.agent_get("codex", aid)["last_turn"]["turn_id"] == t2

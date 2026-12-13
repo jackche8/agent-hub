@@ -174,13 +174,14 @@ class Service:
         return result
 
     def agent_get(self, backend: Engine, agent_id: Label):
+        """Return agent details, effective permissions, conflict, and active session's last_turn."""
         a = self.store.agent(agent_id)
         effective = plan_for(self.store, a, enforce=False).public()
         return {
             **a,
             "effective": effective,
             "conflict": effective["conflict"],
-            "last_turn": self.store.last_turn(agent_id),
+            "last_turn": self.store.last_turn(agent_id, a["active_session_id"]),
         }
 
     async def agent_create(
@@ -218,6 +219,26 @@ class Service:
             "warnings": plan_warnings(plan),
         }
 
+    async def _dispatch_send(
+        self,
+        agent_id: Label,
+        prompt: Prompt,
+        wait: bool,
+        timeout_sec: Timeout,
+        interrupt: bool,
+        *,
+        verified: bool = False,
+    ):
+        agent = self.store.agent(agent_id)
+        plan = plan_for(self.store, agent)
+        if not verified:
+            await require_files(plan)
+        if interrupt and (key := agent["active_turn_id"]):
+            self.store.cancel(agent_id, key)
+            await jobs.wait_for(self.store, agent_id, key, 10)
+        key = jobs.start(self.store, agent_id, prompt, "send", source=_SOURCE.get())
+        return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
+
     async def agent_run(
         self,
         backend: Engine,
@@ -235,7 +256,9 @@ class Service:
         a = await self.agent_create(
             backend, name, preset_id, model, effort, system_prompt, mode, permissions
         )
-        turn = await self.agent_send(backend, a["agent_id"], prompt, wait, timeout_sec)
+        turn = await self._dispatch_send(
+            a["agent_id"], prompt, wait, timeout_sec, False, verified=True
+        )
         return {**turn, "warnings": a["warnings"]}
 
     async def agent_send(
@@ -247,13 +270,7 @@ class Service:
         timeout_sec: Timeout = 120,
         interrupt: bool = False,
     ):
-        agent = self.store.agent(agent_id)
-        if interrupt and (key := agent["active_turn_id"]):
-            self.store.cancel(agent_id, key)
-            await jobs.wait_for(self.store, agent_id, key, 10)
-        plan_for(self.store, agent)
-        key = jobs.start(self.store, agent_id, prompt, "send", source=_SOURCE.get())
-        return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
+        return await self._dispatch_send(agent_id, prompt, wait, timeout_sec, interrupt)
 
     async def agent_wait(
         self, backend: Engine, agent_id: Label, turn_id: Label, timeout_sec: Timeout = 120
@@ -295,7 +312,8 @@ class Service:
     async def session_compact(
         self, backend: Engine, agent_id: Label, wait: bool = True, timeout_sec: Timeout = 120
     ):
-        plan_for(self.store, self.store.agent(agent_id))
+        plan = plan_for(self.store, self.store.agent(agent_id))
+        await require_files(plan)
         key = jobs.start(self.store, agent_id, "", "compact", source=_SOURCE.get())
         return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
 

@@ -317,8 +317,8 @@ def plan_warnings(plan: Plan) -> list[str]:
         return []
     native_names = "/".join(sorted(NATIVE_FILE_TOOLS[plan.backend]))
     return [
-        f"该 Agent 没有文件读写工具：当前有效权限未开启内置文件/命令工具（{native_names}），"
-        "且未挂载可用的 myai_tools 文件工具。如需访问项目文件，请改用带文件或终端能力的预设"
+        f"按配置推断，该 Agent 没有文件读写工具：当前有效权限未开启内置文件/命令工具（{native_names}），"
+        "且配置中未包含 myai_tools 的文件工具。如需访问项目文件，请改用带文件或终端能力的预设"
         "（如 coder、reviewer），或放开对应内置工具，或在项目 .mcp.json 登记并允许 myai_tools。"
     ]
 

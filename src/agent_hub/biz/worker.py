@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..logic.common import HubError, Paths
 from ..logic.sessions import Sessions
-from ..logic.workspace import compare, snapshot
+from ..logic.workspace import Probe, compare, snapshot
 from .runtime import driver, plan_for, require_files
 
 
@@ -32,12 +32,26 @@ async def cancellation(store, key):
         await asyncio.sleep(0.2)
 
 
+async def _safe_snapshot(project: Path) -> Probe:
+    try:
+        return await asyncio.to_thread(snapshot, project)
+    except Exception:
+        return Probe(reason="工作区检测异常，未检测工作区变化")
+
+
+async def _safe_compare(project: Path, before: Probe) -> tuple[list[str] | None, str | None]:
+    try:
+        return await asyncio.to_thread(compare, project, before)
+    except Exception:
+        return None, "工作区检测异常，未检测工作区变化"
+
+
 async def execute(store, aid, key):
     with store.write():
         if store.turn(aid, key)["status"] != "running":
             return
         deny_write = bool(store.agent(aid)["deny_write"])
-    before = await asyncio.to_thread(snapshot, store.paths.project) if deny_write else None
+    before = await _safe_snapshot(store.paths.project) if deny_write else None
     work = asyncio.create_task(perform(store, aid, key))
     cancel = asyncio.create_task(cancellation(store, key))
     status, kwargs = "error", {}
@@ -66,11 +80,7 @@ async def execute(store, aid, key):
     finally:
         cancel.cancel()
         await asyncio.gather(cancel, return_exceptions=True)
-    changed, note = (
-        await asyncio.to_thread(compare, store.paths.project, before)
-        if deny_write
-        else (None, None)
-    )
+    changed, note = await _safe_compare(store.paths.project, before) if deny_write else (None, None)
     store.finish(key, status, workspace_changed=changed, workspace_note=note, **kwargs)
 
 

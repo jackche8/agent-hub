@@ -67,13 +67,26 @@ class Sessions(Store):
     def __init__(self, paths: Paths):
         super().__init__(paths)
         self.db.executescript(_SCHEMA)
-        agent_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(agents)")}
-        if "source" not in agent_cols:
-            self.db.execute("ALTER TABLE agents ADD COLUMN source TEXT")
-        cols = {row["name"] for row in self.db.execute("PRAGMA table_info(turns)")}
-        for col in ("workspace_changed", "workspace_note", "source"):
-            if col not in cols:
-                self.db.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT")
+        self._migrate_columns()
+
+    def _migrate_columns(self):
+        required = {
+            "agents": ("source",),
+            "turns": ("workspace_changed", "workspace_note", "source"),
+        }
+
+        def missing():
+            todo = []
+            for table, needed in required.items():
+                cols = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+                todo.extend((table, col) for col in needed if col not in cols)
+            return todo
+
+        if not missing():
+            return
+        with self.write():
+            for table, col in missing():
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
 
     def recover(self):
         for row in self.db.execute(
@@ -259,9 +272,12 @@ class Sessions(Store):
             raise HubError("TURN_NOT_FOUND", "No such turn for this agent.")
         return _turn(row)
 
-    def last_turn(self, agent_id: str) -> Record | None:
+    def last_turn(self, agent_id: str, session_id: str | None = None) -> Record | None:
+        """Return the latest turn in the agent's active (or given) session, without prompt/trace."""
+        sid = session_id if session_id is not None else self.agent(agent_id)["active_session_id"]
         row = self.db.execute(
-            "SELECT * FROM turns WHERE agent_id=? ORDER BY rowid DESC LIMIT 1", (agent_id,)
+            "SELECT * FROM turns WHERE agent_id=? AND session_id=? ORDER BY rowid DESC LIMIT 1",
+            (agent_id, sid),
         ).fetchone()
         if row is None:
             return None

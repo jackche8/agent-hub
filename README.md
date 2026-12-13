@@ -123,11 +123,24 @@ AGY 1.5.30 可能绕过私有配置中的 disabled 同名占位，直接启动�
 
 AGY 每次续聊先从前一个原生会话分叉，回退时验证旧会话可恢复。Codex 使用 thread/fork 的 beforeTurnId。首轮回退重设为空白会话。后端不支持时显示错误，保留原历史。网页打开时查询额度，每 30 分钟和按下刷新时重新查询。失败时该后端只显示错误。展开额度可查看各周期用量。
 
+## 开发与发布
+
+本机的 `.venv` 是生产环境：控制台、各会话的 `agent-hub mcp` 和每个回合的 worker 都从这里加载代码，装的是某个提交的固定副本，不随源码改动。开发和测试用可编辑安装的 `.venv-dev`，改源码不会影响正在跑的 Agent。
+
+```bash
+uv venv --python 3.12 .venv-dev && uv pip install --python .venv-dev/bin/python -e . --group dev   # 首次
+.venv-dev/bin/python scripts/release.py            # 把已提交的 HEAD 装进 .venv，新回合立即生效
+.venv-dev/bin/python scripts/release.py --restart  # 没有回合在跑时顺带重启控制台
+.venv-dev/bin/python scripts/release.py <提交>     # 回滚到指定提交
+```
+
+发布记录写在 `.venv/agent-hub-release`。已启动的 MCP 进程要等所属会话重启才换新版本。
+
 ## 验证与分层
 
 ```bash
-.venv/bin/python scripts/gate.py
-.venv/bin/python scripts/gate.py --mutations --live
+.venv-dev/bin/python scripts/gate.py
+.venv-dev/bin/python scripts/gate.py --mutations --live
 ```
 
 单一入口限制 300 秒。需要本机两个 CLI、Chrome 或 Playwright Chromium，以及可读取的 MYAI 源代码与其虚拟环境。测试默认使用 `/data/projects/MYAI`，可用 MYAI_APP_ROOT 指定。测试在系统临时目录创建独立登记库、项目、回收站和 CLI 设置。--live 会使用已登录的模型与 Claude 的 coder 预设，每个后端一个主场景。--mutations 不运行 live 测试，在临时副本故意改坏规则，检查相对应的测试确实失败。

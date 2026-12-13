@@ -9,7 +9,7 @@ from pydantic import ConfigDict, Field, StringConstraints, TypeAdapter, Validati
 from ..logic import claude_presets
 from ..logic.common import Engine, HubError, Object
 from ..logic.desktop import confirm_desktop
-from ..logic.mcp_catalog import discover, read_catalog
+from ..logic.mcp_catalog import discover, read_catalog, workspace_conflict
 from ..logic.sessions import Sessions
 from ..logic.tool_policy import (
     BUILTINS,
@@ -22,6 +22,7 @@ from ..logic.tool_policy import (
     Settings,
     Strict,
     mount_tools,
+    mounted_servers,
     narrow,
     permitted_servers,
     validate_prompt,
@@ -126,16 +127,31 @@ class Service:
             raise validation(exc) from exc
 
     def agent_list(self, backend: Engine, include_closed: bool = False):
+        raw = [a for a in self.store.agents(include_closed) if a["backend"] == backend]
+        has_workspace = (
+            backend == "agy"
+            and bool(raw)
+            and (self.store.paths.project / ".agents/mcp_config.json").exists()
+        )
+        catalog, workspace = (
+            read_catalog(self.store.paths.project) if has_workspace else ({}, set())
+        )
+        settings = self.store.settings() if workspace else None
         agents = []
-        for a in self.store.agents(include_closed):
-            if a["backend"] == backend:
-                profile = a.pop("profile")
-                agents.append({**a, "model": profile["models"].get(backend)})
+        for a in raw:
+            profile = a.pop("profile")
+            conflict = None
+            if workspace:
+                acl = narrow(settings.permissions, Profile.model_validate(profile).permissions)
+                servers = mounted_servers(settings, acl, catalog, a["deny_write"])
+                conflict = workspace_conflict(workspace, servers, self.store.paths.project)
+            agents.append({**a, "model": profile["models"].get(backend), "conflict": conflict})
         return {"agents": agents}
 
     def agent_get(self, backend: Engine, agent_id: Label):
         a = self.store.agent(agent_id)
-        return {**a, "effective": plan_for(self.store, a).public()}
+        effective = plan_for(self.store, a, enforce_workspace=False).public()
+        return {**a, "effective": effective, "conflict": effective["conflict"]}
 
     async def agent_create(
         self,
@@ -244,6 +260,7 @@ class Service:
     async def session_compact(
         self, backend: Engine, agent_id: Label, wait: bool = True, timeout_sec: Timeout = 120
     ):
+        plan_for(self.store, self.store.agent(agent_id))
         key = jobs.start(self.store, agent_id, "", "compact")
         return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
 
@@ -287,13 +304,16 @@ class Service:
         except ValidationError as exc:
             raise validation(exc) from exc
         name = preview.server
-        tools = await self.operator_tools(name)
         settings = Settings() if preview.operator_mode else self.store.settings()
         acl = narrow(settings.permissions, preview.role)
         selected = permitted_servers(settings)
-        if (selected is not None and name not in selected) or (
+        outside = (selected is not None and name not in selected) or (
             acl.mcp_servers is not None and name not in acl.mcp_servers
-        ):
+        )
+        if outside and not preview.operator_mode:
+            return {"tools": [], "allowed": []}
+        tools = await self.operator_tools(name)
+        if outside:
             return {"tools": tools, "allowed": []}
         spec = mount_tools(name, {"enabled_tools": tools}, acl, preview.deny_write)
         return {"tools": tools, "allowed": spec["enabled_tools"] if spec else []}
@@ -307,7 +327,7 @@ class Service:
             p = Profile.model_validate(agent["profile"])
             p.permissions = narrow(p.permissions, permissions)
             agent["profile"] = p.model_dump()
-            plan = plan_for(self.store, agent)
+            plan = plan_for(self.store, agent, enforce_workspace=False)
             self.store.set_profile(agent_id, agent["profile"])
         return plan.public()
 
@@ -331,12 +351,21 @@ class Service:
     def hub_preset_list(self, backend: Engine):
         return {"presets": self.store.presets()}
 
-    def hub_preset_create(self, backend: Engine, profile: Profile):
-        validate_prompt(backend, profile.system_prompt)
-        return self.store.save(profile)
+    def _validate_preset_prompt(self, backend: Engine, profile: Profile):
+        settings = self.store.settings()
+        validate_prompt(
+            backend,
+            profile.system_prompt,
+            mode=profile.mode or settings.mode,
+            mcp_only=settings.mcp_only,
+        )
+
+    async def hub_preset_create(self, backend: Engine, profile: Profile):
+        self._validate_preset_prompt(backend, profile)
+        return await self.access.presets(lambda: self.store.save(profile))
 
     async def hub_preset_update(self, backend: Engine, preset_id: Label, profile: Profile):
-        validate_prompt(backend, profile.system_prompt)
+        self._validate_preset_prompt(backend, profile)
         return await self.access.presets(lambda: self.store.save(profile, preset_id), preset_id)
 
     def hub_preset_delete(self, backend: Engine, preset_id: Label):
@@ -357,7 +386,7 @@ class Service:
                 return self.store.delete(pid, shared=True)
             if op == "preset_update":
                 profile = Profile.model_validate(body.get("profile"))
-                validate_prompt("agy", profile.system_prompt)
+                self._validate_preset_prompt("agy", profile)
                 return await self.access.presets(
                     lambda: self.store.save(profile, pid, shared=True), pid
                 )

@@ -41,7 +41,7 @@ def main(*, confirm=confirm_desktop):
                     keep_custom=args.keep_custom,
                 )
             except HubError as exc:
-                parser.error(str(exc))
+                parser.error(f"{exc.code}: {exc}")
             if conflicts and not args.accept_existing:
                 names = "、".join(conflicts)
                 if not args.keep_custom:
@@ -54,7 +54,7 @@ def main(*, confirm=confirm_desktop):
         try:
             asyncio.run(service.access.register(store.paths))
         except HubError as exc:
-            parser.error(str(exc))
+            parser.error(f"{exc.code}: {exc}")
         if args.mode == "mcp":
             mcp_server(service).run(transport="stdio")
         else:

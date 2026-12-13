@@ -3,7 +3,7 @@
 from ..logic.backends.agy import Agy
 from ..logic.backends.codex import Codex
 from ..logic.common import Engine, HubError, Object
-from ..logic.mcp_catalog import check_workspace, discover, read_catalog
+from ..logic.mcp_catalog import discover, read_catalog, workspace_conflict
 from ..logic.sessions import Sessions
 from ..logic.tool_policy import FILE_TOOLS, Plan, Profile, compile_plan
 
@@ -12,7 +12,7 @@ def driver(store: Sessions, backend: Engine, agent_id: str = "catalog"):
     return {"agy": Agy, "codex": Codex}[backend](store.paths, agent_id)
 
 
-def plan_for(store: Sessions, agent: Object) -> Plan:
+def plan_for(store: Sessions, agent: Object, *, enforce_workspace: bool = True) -> Plan:
     catalog, workspace = read_catalog(store.paths.project)
     plan = compile_plan(
         agent["backend"],
@@ -22,7 +22,10 @@ def plan_for(store: Sessions, agent: Object) -> Plan:
         deny_write=agent["deny_write"],
     )
     if plan.backend == "agy":
-        check_workspace(workspace, plan.servers)
+        conflict = workspace_conflict(workspace, plan.servers, store.paths.project)
+        if conflict and enforce_workspace:
+            raise HubError(conflict["code"], conflict["message"])
+        plan.conflict = conflict
     return plan
 
 

@@ -31,6 +31,7 @@ BUILTINS = {
 SAFE = {"agy": AGY_SAFE, "codex": ["web_search"]}
 WRITE_TOOLS = {"fs_delete", "file_edit", "fs_mkdir", "fs_write"}
 FILE_TOOLS = {"fs_read", "fs_list", "fs_info", "grep", "glob", *WRITE_TOOLS}
+AGY_BASE_PROMPT = "Assist the user in this project."
 
 
 class Strict(BaseModel):
@@ -89,11 +90,18 @@ class Profile(Strict):
     permissions: Permissions = Field(default_factory=Permissions)
 
 
-def validate_prompt(backend: Engine, text: str):
+def agy_prompt(text: str, *, mode: Mode = "append", mcp_only: bool = False) -> str:
+    if mcp_only and mode == "append":
+        return AGY_BASE_PROMPT + ("\n\n" + text if text else "")
+    return text
+
+
+def validate_prompt(backend: Engine, text: str, *, mode: Mode = "append", mcp_only: bool = False):
+    rendered = agy_prompt(text, mode=mode, mcp_only=mcp_only) if backend == "agy" else text
     size, limit, unit = (
-        (len(text.encode()), 24000, "UTF-8 字节")
+        (len(rendered.encode()), 24000, "UTF-8 字节")
         if backend == "agy"
-        else (len(text), 64000, "字符")
+        else (len(rendered), 64000, "字符")
     )
     if size > limit:
         raise HubError("PROMPT_LIMIT", f"{backend} 收到 {size} {unit}，上限 {limit} {unit}")
@@ -134,6 +142,7 @@ class Plan:
     servers: Object
     mcp_only: bool
     custom: bool
+    conflict: Object | None = None
 
     def public(self):
         return {
@@ -147,6 +156,7 @@ class Plan:
             "disabled_tools": {
                 n: s["disabled_tools"] for n, s in self.servers.items() if s.get("disabled_tools")
             },
+            "conflict": self.conflict,
         }
 
     def codex_params(self) -> Object:
@@ -264,6 +274,19 @@ def mount_tools(name: str, spec: Object, acl: Permissions, deny_write: bool):
     return mounted
 
 
+def mounted_servers(
+    settings: Settings, acl: Permissions, catalog: Object, deny_write: bool
+) -> Object:
+    selected = intersection(permitted_servers(settings), acl.mcp_servers)
+    servers = {}
+    for name, spec in catalog.items():
+        if selected is not None and name not in selected:
+            continue
+        if (mounted := mount_tools(name, spec, acl, deny_write)) is not None:
+            servers[name] = mounted
+    return servers
+
+
 def compile_plan(
     backend: Engine,
     settings: Settings,
@@ -272,17 +295,11 @@ def compile_plan(
     *,
     deny_write: bool = False,
 ) -> Plan:
-    validate_prompt(backend, profile.system_prompt)
-    acl = narrow(settings.permissions, profile.permissions)
     mode = profile.mode or settings.mode
+    validate_prompt(backend, profile.system_prompt, mode=mode, mcp_only=settings.mcp_only)
+    acl = narrow(settings.permissions, profile.permissions)
     native = native_tools(backend, settings, acl, deny_write)
-    selected = intersection(permitted_servers(settings), acl.mcp_servers)
-    servers = {}
-    for name, spec in catalog.items():
-        if selected is not None and name not in selected:
-            continue
-        if (mounted := mount_tools(name, spec, acl, deny_write)) is not None:
-            servers[name] = mounted
+    servers = mounted_servers(settings, acl, catalog, deny_write)
     if settings.mcp_only:
         spec = servers.get("myai_tools")
         if not spec or not any(allowed(spec, t) for t in FILE_TOOLS):

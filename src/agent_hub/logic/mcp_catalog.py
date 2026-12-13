@@ -105,14 +105,27 @@ def read_catalog(project: Path) -> tuple[Object, set[str]]:
     return catalog, workspace
 
 
-def check_workspace(workspace: set[str], servers: Object):
+def workspace_conflict(
+    workspace: set[str], servers: Object, project: Path | None = None
+) -> Object | None:
     # AGY 1.5.30 can start workspace commands despite a disabled private namesake.
     if excluded := workspace.difference(servers):
-        raise HubError(
-            "AGY_MCP_CONFLICT",
-            f"AGY 可能直接启动 .agents/mcp_config.json 中被排除的服务：{', '.join(sorted(excluded))}。"
-            "请移出该文件或改用仅在 .mcp.json 中声明。",
+        location = (
+            str(project / ".agents/mcp_config.json")
+            if project is not None
+            else ".agents/mcp_config.json"
         )
+        return HubError(
+            "AGY_MCP_CONFLICT",
+            f"AGY 可能直接启动 {location} 中被排除的服务：{', '.join(sorted(excluded))}。"
+            "请移出该文件或改用仅在 .mcp.json 中声明。",
+        ).payload()
+    return None
+
+
+def check_workspace(workspace: set[str], servers: Object, project: Path | None = None):
+    if conflict := workspace_conflict(workspace, servers, project):
+        raise HubError(conflict["code"], conflict["message"])
 
 
 def allowed(spec: Object, tool: str) -> bool:

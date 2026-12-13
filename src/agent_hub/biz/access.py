@@ -34,21 +34,44 @@ class Access:
             self.store.configure(settings)
 
     async def presets(self, apply, pid=None):
-        """Preview the actual import/update (including role caps), never await under a DB lock."""
+        """Preview the actual create/import/update (including role caps), never await under a DB lock."""
 
         def snapshot():
-            rows = [self.store.preset(pid)] if pid else self.store.presets()
-            return {row["preset_id"]: row for row in rows}
+            active = {row["preset_id"]: row for row in self.store.presets()}
+            return active, self.store.baselines()
+
+        def baselines_for(row, active, active_names, deleted):
+            refs = []
+            old = active.get(row["preset_id"])
+            if old:
+                refs.append(old)
+            if not old or (old["scope"], old["name"]) != (row["scope"], row["name"]):
+                if same := deleted.get((row["scope"], row["name"])):
+                    refs.append(same)
+                if row["scope"] != "global":
+                    shared = active_names.get(("global", row["name"])) or deleted.get(
+                        ("global", row["name"])
+                    )
+                    if shared:
+                        refs.append(shared)
+            return refs
 
         with self.store.write() as transaction:
             settings = self.store.settings()
             previous = snapshot()
+            active, deleted = previous
+            active_names = {(row["scope"], row["name"]): row for row in active.values()}
             result = apply()
             changes = []
-            for row in [result] if pid else result["presets"]:
-                if old := previous.get(row["preset_id"]):
-                    if added := widened(settings, settings, old, row):
-                        changes.append(f"{row['scope']} {old['name']!r}: " + "；".join(added))
+            rows = result["presets"] if "presets" in result else [result]
+            for row in rows:
+                added = []
+                for base in baselines_for(row, active, active_names, deleted):
+                    for item in widened(settings, settings, base, row):
+                        if item not in added:
+                            added.append(item)
+                if added:
+                    changes.append(f"{row['scope']} {row['name']!r}: " + "；".join(added))
             if not changes:
                 return result
             transaction.rollback()

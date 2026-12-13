@@ -16,6 +16,8 @@ PROJECT="$PWD"
 
 打开 [本机控制台](http://localhost:4320/)。只监听本机，请勿转发到公共网络。旧 AGY Hub 的 4319 端口已保留。
 
+首次登记项目需要 `DISPLAY` 或 `WAYLAND_DISPLAY`，确认框最多等 60 秒，启动器等待时间要超过 60 秒。
+
 MYAI、ppwiki 和 Claude Code 角色文件需要自行配置。首次体验可直接创建 Agent。项目的 `.mcp.json`、`.agents/mcp_config.json` 和 `.pp/` 含本机配置或工作记录，默认由 Git 忽略。
 
 ### 添加项目和子代理

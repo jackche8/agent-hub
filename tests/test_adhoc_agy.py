@@ -2,11 +2,15 @@
 
 import asyncio
 import json
+import re
+import subprocess
 import sys
 from contextlib import closing
 
 import pytest
+import yaml
 
+from agent_hub.biz import worker
 from agent_hub.biz.service import Service
 from agent_hub.logic.backends.agy import Agy
 from agent_hub.logic.common import HubError
@@ -90,13 +94,112 @@ def test_agy_append_guard(paths):
             {"myai_tools": {"command": "unused"}},
         )
         config = agy.prepare(plan) / "config/agents"
-        md = (config / "guard.md").read_text()
-        assert "excludeDefaultComponents: true" in md
-        assert "hooks: [./hub-guard.json]" in md
-        assert "manage_task" not in md and "run_command" not in md
-        assert md.endswith("\nEXTRA\n")
-        assert ("Assist the user in this project." in md) == (mode == "append")
-        hooks = json.loads((config / "hub-guard.json").read_text())
-        (guard,) = hooks["hub-mcp-only"]["PreToolUse"]
-        assert guard["matcher"] == "^manage_task$"
-        assert '"decision":"deny"' in guard["hooks"][0]["command"]
+        raw = (config / "guard.md").read_text()
+        _, front, body = raw.split("---\n", 2)
+        meta = yaml.safe_load(front)
+        assert meta["excludeDefaultComponents"] is True
+        assert meta["inheritCustomizations"] is False
+        assert "manage_task" not in meta["tools"]
+        assert "run_command" not in meta["tools"]
+        expected = "Assist the user in this project.\n\nEXTRA\n" if mode == "append" else "EXTRA\n"
+        assert body == expected
+
+        hook_files = meta.get("hooks") or []
+        assert hook_files
+        denied_manage_task = False
+        for rel in hook_files:
+            doc = json.loads((config / rel).read_text())
+            for group in doc.values():
+                for guard in group.get("PreToolUse", []):
+                    matcher = guard["matcher"]
+                    assert not re.search(matcher, "search_web")
+                    assert not re.search(matcher, "manage_task_extra")
+                    if re.search(matcher, "manage_task"):
+                        for hook in guard["hooks"]:
+                            res = subprocess.run(
+                                hook["command"],
+                                shell=True,
+                                input=json.dumps({"tool_name": "manage_task"}),
+                                capture_output=True,
+                                text=True,
+                                check=True,
+                                timeout=5,
+                            )
+                            decision = json.loads(res.stdout)
+                            assert decision["decision"] == "deny"
+                            denied_manage_task = True
+        assert denied_manage_task
+
+
+async def test_agy_mcp_conflict_inspect_vs_run(paths):
+    workspace = paths.project / ".agents/mcp_config.json"
+    workspace.parent.mkdir(parents=True)
+    entries = {"myai_tools": {"command": "unused"}}
+    workspace.write_text(json.dumps({"mcpServers": entries}))
+    acl = Permissions(mcp_servers=["myai_tools"])
+
+    with closing(Sessions(paths)) as store:
+        service = Service(store)
+        agy_agent = await service.agent_create("agy", name="Agy", permissions=acl)
+        codex_agent = await service.agent_create("codex", name="Codex", permissions=acl)
+        agy_id, codex_id = agy_agent["agent_id"], codex_agent["agent_id"]
+
+        # Introduce an excluded server into .agents/mcp_config.json after creation.
+        entries["excluded"] = {"command": "unused-excluded"}
+        workspace.write_text(json.dumps({"mcpServers": entries}))
+
+        # get / list / mcp.status succeed and report conflict with absolute project path.
+        listed = service.agent_list("agy")["agents"]
+        assert len(listed) == 1
+        conflict = listed[0]["conflict"]
+        assert conflict["code"] == "AGY_MCP_CONFLICT"
+        assert "excluded" in conflict["message"]
+        assert str(paths.project) in conflict["message"]
+
+        details = service.agent_get("agy", agy_id)
+        assert details["conflict"] == conflict
+        assert details["effective"]["conflict"] == conflict
+
+        status = service.mcp_status("agy", agy_id)
+        assert status["conflict"] == conflict
+
+        # Codex agents are unaffected.
+        assert service.agent_list("codex")["agents"][0]["conflict"] is None
+        assert service.agent_get("codex", codex_id)["conflict"] is None
+        assert service.mcp_status("codex", codex_id)["conflict"] is None
+
+        # Create, send and worker turn startup all reject with AGY_MCP_CONFLICT + absolute path.
+        with pytest.raises(HubError) as create_exc:
+            await service.agent_create("agy", permissions=acl)
+        assert create_exc.value.code == "AGY_MCP_CONFLICT"
+        assert "excluded" in str(create_exc.value)
+        assert str(paths.project) in str(create_exc.value)
+
+        with pytest.raises(HubError) as send_exc:
+            await service.agent_send("agy", agy_id, "hello")
+        assert send_exc.value.code == "AGY_MCP_CONFLICT"
+        assert "excluded" in str(send_exc.value)
+        assert str(paths.project) in str(send_exc.value)
+
+        with store.write():
+            turn_id = store.reserve(agy_id, "hello", "send")
+        await worker.execute(store, agy_id, turn_id)
+        turn = store.turn(agy_id, turn_id)
+        assert turn["status"] == "error"
+        assert turn["error"]["code"] == "AGY_MCP_CONFLICT"
+        assert "excluded" in turn["error"]["message"]
+        assert str(paths.project) in turn["error"]["message"]
+
+        catalog, _ = read_catalog(paths.project)
+        plan = compile_plan("agy", Settings(), Profile(name="t", permissions=acl), catalog)
+        with pytest.raises(HubError) as prep_exc:
+            Agy(paths, agy_id).prepare(plan)
+        assert prep_exc.value.code == "AGY_MCP_CONFLICT"
+        assert str(paths.project) in str(prep_exc.value)
+
+        # Removing the excluded server clears the conflict on inspect.
+        entries.pop("excluded")
+        workspace.write_text(json.dumps({"mcpServers": entries}))
+        assert service.agent_list("agy")["agents"][0]["conflict"] is None
+        assert service.agent_get("agy", agy_id)["conflict"] is None
+        assert service.mcp_status("agy", agy_id)["conflict"] is None

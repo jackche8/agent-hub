@@ -5,15 +5,18 @@ from pathlib import Path
 
 import pytest
 
+from agent_hub.biz.service import Service
 from agent_hub.logic import claude_presets
 from agent_hub.logic.backends.agy import Agy
 from agent_hub.logic.backends.codex import Codex
 from agent_hub.logic.common import HubError, Paths
 from agent_hub.logic.mcp_catalog import connect, discover, read_catalog
 from agent_hub.logic.preset_store import Store
+from agent_hub.logic.sessions import Sessions
 from agent_hub.logic.tool_policy import (
     AGY_SAFE,
     BUILTINS,
+    REVIEW_LIMIT,
     Permissions,
     Profile,
     Settings,
@@ -372,3 +375,94 @@ def test_codex_approval():
         "codex", Settings(mcp_only=True), Profile(name="t"), {"myai_tools": {"command": "unused"}}
     )
     assert plan.codex_params()["approvalPolicy"] == "never"
+
+
+def test_project_reviewer_limit(paths):
+    wide = Permissions(
+        builtins={"agy": BUILTINS["agy"], "codex": BUILTINS["codex"]},
+        mcp_servers=["myai_tools", "other"],
+        mcp_tools={
+            "myai_tools": ["fs_read", "fs_write", "file_edit", "fs_delete", "terminal_exec"]
+        },
+    )
+    with closing(Store(paths)) as store:
+        saved = store.save(Profile(name="reviewer", permissions=wide))
+        assert saved["scope"] == "project"
+        assert saved["deny_write"]
+        assert saved["permission_limit"] == REVIEW_LIMIT.model_dump()
+        permissions = Permissions.model_validate(saved["permissions"])
+        for engine, terminal, forbidden in (
+            ("agy", "run_command", {"edit_file", "write_file", "invoke_subagent"}),
+            ("codex", "shell", {"apply_patch"}),
+        ):
+            plan = compile_plan(
+                engine,
+                Settings(),
+                Profile(name="reviewer", permissions=permissions),
+                {"myai_tools": {"command": "local"}, "other": {"command": "unknown"}},
+                deny_write=saved["deny_write"],
+            )
+            assert terminal in plan.native and forbidden.isdisjoint(plan.native)
+            assert set(plan.servers) == {"myai_tools"}
+            allowed = plan.servers["myai_tools"]["enabled_tools"]
+            assert {"terminal_exec", "fs_read"} <= set(allowed)
+            assert not {"file_edit", "fs_delete", "fs_mkdir", "fs_write"}.intersection(allowed)
+            if engine == "codex":
+                assert plan.codex_params()["sandbox"] == "read-only"
+
+        # Renaming another project preset to reviewer must also enforce REVIEW_LIMIT.
+        store.delete(saved["preset_id"])
+        other = store.save(Profile(name="custom", permissions=wide))
+        renamed = store.save(Profile(name="reviewer", permissions=wide), other["preset_id"])
+        assert renamed["deny_write"] and renamed["permission_limit"] == REVIEW_LIMIT.model_dump()
+
+
+async def test_agy_rendered_prompt_utf8_limit(paths):
+    catalog = {"myai_tools": {"command": "unused"}}
+    # Base prompt + "\n\n" is 34 UTF-8 bytes, leaving 23966 bytes for user text.
+    exact_3 = "测" * 7988 + "ab"
+    assert len(exact_3.encode()) == 23966
+    over_3 = "测" * 7989
+    assert len(over_3.encode()) == 23967
+    exact_4 = "😀" * 5991 + "ab"
+    assert len(exact_4.encode()) == 23966
+    over_4 = "😀" * 5992
+    assert len(over_4.encode()) == 23968
+    raw_24000 = "测" * 8000
+    assert len(raw_24000.encode()) == 24000
+
+    append_only = Settings(mcp_only=True, mode="append")
+    for text in (exact_3, exact_4):
+        plan = compile_plan("agy", append_only, Profile(name="t", system_prompt=text), catalog)
+        md = (Agy(paths, "ok").prepare(plan) / "config/agents/ok.md").read_text()
+        body = md.split("---\n", 2)[2].removesuffix("\n")
+        assert len(body.encode()) == 24000
+
+    for text in (over_3, over_4, raw_24000):
+        with pytest.raises(HubError) as exc:
+            compile_plan("agy", append_only, Profile(name="t", system_prompt=text), catalog)
+        assert exc.value.code == "PROMPT_LIMIT"
+
+    # Replace mode and non-mcp_only append mode do not prepend the base prompt.
+    compile_plan(
+        "agy",
+        Settings(mcp_only=True, mode="replace"),
+        Profile(name="t", system_prompt=raw_24000),
+        catalog,
+    )
+    compile_plan(
+        "agy",
+        Settings(mcp_only=False, mode="append"),
+        Profile(name="t", system_prompt=raw_24000),
+        catalog,
+    )
+
+    # Rejected at agent_create before persisting an agent.
+    (paths.project / ".mcp.json").write_text(json.dumps({"mcpServers": catalog}))
+    with closing(Sessions(paths)) as store:
+        store.configure(append_only)
+        service = Service(store)
+        with pytest.raises(HubError) as exc:
+            await service.agent_create("agy", system_prompt=raw_24000)
+        assert exc.value.code == "PROMPT_LIMIT"
+        assert not store.agents(True)

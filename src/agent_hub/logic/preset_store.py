@@ -34,6 +34,9 @@ class Store:
                     id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, profile TEXT NOT NULL,
                     source TEXT NOT NULL, deny_write INTEGER NOT NULL
                 )""")
+            self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.preset_baselines(
+                    name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL
+                )""")
         self.db.execute("""CREATE TEMP VIEW visible_presets AS
             SELECT *, 'global' AS scope FROM global_settings.presets
             UNION ALL SELECT *, 'project' AS scope FROM main.presets""")
@@ -84,7 +87,7 @@ class Store:
     def _preset(row):
         profile = json.loads(row["profile"])
         role = row["name"] if row["scope"] == "global" else None
-        limit = REVIEW_LIMIT if role == "reviewer" else None
+        limit = REVIEW_LIMIT if row["name"] == "reviewer" else None
         if limit:
             profile["permissions"] = narrow(
                 Permissions.model_validate(profile["permissions"]), limit
@@ -115,6 +118,16 @@ class Store:
         rows = self.db.execute("SELECT * FROM visible_presets ORDER BY scope, name")
         return [self._preset(row) for row in rows]
 
+    def baselines(self):
+        rows = self.db.execute(
+            "SELECT name, profile, deny_write, 'global' AS scope FROM global_settings.preset_baselines "
+            "UNION ALL SELECT name, profile, deny_write, 'project' AS scope FROM main.preset_baselines"
+        )
+        return {
+            (row["scope"], row["name"]): self._preset({**dict(row), "id": "", "source": ""})
+            for row in rows
+        }
+
     def save(self, profile: Profile, pid=None, *, imported=False, deny=False, shared=False):
         old = self.preset(pid) if pid else None
         if old and (old["scope"] == "global") != shared:
@@ -126,15 +139,23 @@ class Store:
         source = "claude" if imported else old["source"] if old else "user"
         pid = pid or ident("p")
         db = "global_settings" if shared else "main"
-        try:
-            self.db.execute(
-                f"""INSERT INTO {db}.presets VALUES(?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET name=excluded.name,profile=excluded.profile,
-                deny_write=excluded.deny_write""",
-                (pid, profile.name, profile.model_dump_json(), source, int(deny)),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise HubError("DUPLICATE", f"名称 {profile.name} 已被使用") from exc
+        with nullcontext() if self.db.in_transaction else self.write():
+            if old and old["name"] != profile.name:
+                old_profile = Profile.model_validate({k: old[k] for k in Profile.model_fields})
+                self.db.execute(
+                    f"INSERT OR REPLACE INTO {db}.preset_baselines VALUES(?,?,?)",
+                    (old["name"], old_profile.model_dump_json(), int(old["deny_write"])),
+                )
+            try:
+                self.db.execute(
+                    f"""INSERT INTO {db}.presets VALUES(?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET name=excluded.name,profile=excluded.profile,
+                    deny_write=excluded.deny_write""",
+                    (pid, profile.name, profile.model_dump_json(), source, int(deny)),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise HubError("DUPLICATE", f"名称 {profile.name} 已被使用") from exc
+            self.db.execute(f"DELETE FROM {db}.preset_baselines WHERE name=?", (profile.name,))
         return self.preset(pid)
 
     def import_all(self, entries, *, operator=False):
@@ -235,6 +256,13 @@ class Store:
 
     def delete(self, pid, *, shared=False):
         db = "global_settings" if shared else "main"
-        if not self.db.execute(f"DELETE FROM {db}.presets WHERE id=?", (pid,)).rowcount:
-            raise HubError("PRESET_NOT_FOUND", "找不到本项目预设")
+        with nullcontext() if self.db.in_transaction else self.write():
+            row = self.db.execute(f"SELECT * FROM {db}.presets WHERE id=?", (pid,)).fetchone()
+            if not row:
+                raise HubError("PRESET_NOT_FOUND", "找不到本项目预设")
+            self.db.execute(
+                f"INSERT OR REPLACE INTO {db}.preset_baselines VALUES(?,?,?)",
+                (row["name"], row["profile"], row["deny_write"]),
+            )
+            self.db.execute(f"DELETE FROM {db}.presets WHERE id=?", (pid,))
         return {"deleted": pid}

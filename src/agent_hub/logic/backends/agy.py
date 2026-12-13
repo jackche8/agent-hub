@@ -9,7 +9,7 @@ from contextlib import suppress
 
 from ..common import HubError, Object
 from ..mcp_catalog import check_workspace, read_catalog
-from ..tool_policy import Plan
+from ..tool_policy import AGY_BASE_PROMPT, Plan, agy_prompt
 from .base import Backend, Result, describe
 from .rpc import Rpc
 
@@ -85,9 +85,7 @@ def project_events(updates: list[Object], stop: str) -> Result:
 
 def render_agent(name: str, plan: Plan):
     exclude = plan.mcp_only or plan.mode == "replace"
-    prompt = plan.prompt
-    if plan.mcp_only and plan.mode == "append":
-        prompt = "Assist the user in this project." + ("\n\n" + prompt if prompt else "")
+    prompt = agy_prompt(plan.prompt, mode=plan.mode, mcp_only=plan.mcp_only)
     return "\n".join(
         [
             "---",
@@ -102,7 +100,7 @@ def render_agent(name: str, plan: Plan):
             f"inheritMcp: {str(bool(plan.servers)).lower()}",
             f"tools: [{', '.join(plan.native)}]",
             "---",
-            prompt or "Assist the user in this project.",
+            prompt or AGY_BASE_PROMPT,
             "",
         ]
     )
@@ -162,7 +160,7 @@ class Agy(Backend):
         profile = self.home / ".gemini"
         config = profile / "config"
         _, workspace = read_catalog(self.paths.project)
-        check_workspace(workspace, plan.servers)
+        check_workspace(workspace, plan.servers, self.paths.project)
         payload = {}
         for name, spec in plan.servers.items():
             # AGY's generic MCP caller has no native per-tool permission check.

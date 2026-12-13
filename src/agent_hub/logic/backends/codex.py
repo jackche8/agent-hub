@@ -666,30 +666,6 @@ class Codex(Backend):
         async with self.connect() as cli:
             return await self.thread(cli, plan, previous, before=turn_id)
 
-    async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
-        # Temporary S1 compatibility shell (removed in S4 when Runner replaces worker.py).
-        async with self.connect() as cli:
-            tid = await self.thread(cli, plan, previous)
-            if compact:
-                bind(tid, None)
-                return await self.run_turn(
-                    cli,
-                    tid,
-                    plan,
-                    prompt,
-                    compact=True,
-                    bind_turn=lambda native: bind(tid, native),
-                    progress=progress,
-                )
-            return await self.run_turn(
-                cli,
-                tid,
-                plan,
-                prompt,
-                bind_turn=lambda native: bind(tid, native),
-                progress=progress,
-            )
-
     async def tool_names(self, cli: Rpc, tid: str, names: list[str]) -> dict[str, list[str]]:
         """Return discovered names only. Never expose provider credentials or tool content."""
         params: Object = {"threadId": tid}

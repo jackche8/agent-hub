@@ -10,7 +10,6 @@ from contextlib import closing
 import pytest
 import yaml
 
-from agent_hub.biz import worker
 from agent_hub.biz.service import Service
 from agent_hub.logic.backends.agy import Agy
 from agent_hub.logic.common import HubError
@@ -181,10 +180,12 @@ async def test_agy_mcp_conflict_inspect_vs_run(paths):
         assert "excluded" in str(send_exc.value)
         assert str(paths.project) in str(send_exc.value)
 
-        with store.write():
-            turn_id = store.reserve(agy_id, "hello", "send")
-        await worker.execute(store, agy_id, turn_id)
-        turn = store.turn(agy_id, turn_id)
+        dispatched = await service.runner.dispatch_turn(
+            (paths.key, agy_id), store, agy_id, "hello", "send"
+        )
+        turn = await service.runner.wait_turn(
+            (paths.key, agy_id), store, agy_id, dispatched["turn_id"], 5.0
+        )
         assert turn["status"] == "error"
         assert turn["error"]["code"] == "AGY_MCP_CONFLICT"
         assert "excluded" in turn["error"]["message"]
@@ -228,7 +229,9 @@ async def test_myai_required_inspect_vs_run(paths):
             status = service.mcp_status(backend, aid)
             assert status["conflict"] == conflict
 
-            restricted = service.mcp_restrict(backend, aid, Permissions(builtins={backend: []}))
+            restricted = await service.mcp_restrict(
+                backend, aid, Permissions(builtins={backend: []})
+            )
             assert restricted["conflict"] == conflict
 
             with pytest.raises(HubError) as create_exc:
@@ -239,10 +242,12 @@ async def test_myai_required_inspect_vs_run(paths):
                 await service.agent_send(backend, aid, "hello")
             assert send_exc.value.code == "MYAI_REQUIRED"
 
-            with store.write():
-                tid = store.reserve(aid, "hello", "send")
-            await worker.execute(store, aid, tid)
-            turn = store.turn(aid, tid)
+            dispatched = await service.runner.dispatch_turn(
+                (paths.key, aid), store, aid, "hello", "send"
+            )
+            turn = await service.runner.wait_turn(
+                (paths.key, aid), store, aid, dispatched["turn_id"], 5.0
+            )
             assert turn["status"] == "error"
             assert turn["error"]["code"] == "MYAI_REQUIRED"
 

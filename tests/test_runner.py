@@ -897,10 +897,12 @@ def test_sessions_bind_split_finish_rowcount_and_recover_daemon_restart(paths):
             == "nt-1"
         )
 
-        # 4. Compat bind() wrapper still works while running.
+        # 4. bind_session + bind_turn work cleanly on a second turn (legacy bind() removed in S4).
+        assert not hasattr(store, "bind")
         with store.write():
             t2 = store.reserve(aid, "second", "send")
-        store.bind(t2, "thr-2", "nt-2")
+        assert store.bind_session(t2, "thr-2") == (True, False)
+        assert store.bind_turn(t2, "nt-2") is True
         assert store.session(aid, sid)["thread_id"] == "thr-2"
         assert (
             store.db.execute("SELECT native_turn FROM turns WHERE turn_id=?", (t2,)).fetchone()[0]

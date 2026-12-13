@@ -10,9 +10,11 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from conftest import bridge, start_test_serve
 
+from agent_hub.biz.mcp_bridge import McpBridge, mcp_bridge_server
 from agent_hub.biz.service import Service
-from agent_hub.biz.transport import http_app, mcp_server
+from agent_hub.biz.transport import http_app
 from agent_hub.logic.common import HubError, Paths
 from agent_hub.logic.desktop import confirm_desktop
 from agent_hub.logic.mcp_catalog import connect
@@ -82,8 +84,21 @@ async def test_project_confirmation(paths):
 async def test_preset_confirmation(paths):
     confirm = AsyncMock(return_value=False)
     with closing(Sessions(paths)) as store:
+        store.register(paths)
         service = Service(store, confirm)
-        client = mcp_server(service)
+        app = http_app(service, token="test-tok", write_token=False)
+        (paths.data / "service.token").write_text("test-tok", encoding="utf-8")
+        client = mcp_bridge_server(
+            paths.project,
+            paths.data,
+            autostart=False,
+            bridge=McpBridge(
+                paths.project,
+                paths.data,
+                autostart=False,
+                transport=httpx.ASGITransport(app=app),
+            ),
+        )
         pid = store.save(Profile(name="p"))["preset_id"]
         params = {"preset_id": pid, "profile": {"name": "p"}}
         restricted = {"name": "p", "permissions": {"mcp_tools": {"myai_tools": ["fs_read"]}}}
@@ -323,6 +338,7 @@ async def confirm(message):
     return Path({str(allow_flag)!r}).exists()
 main(confirm=confirm)
 """
+    serve_proc, serve_port = start_test_serve(stdio_paths, entry=entry)
     env = {
         k: os.environ[k]
         for k in ("PATH", "HOME", "PYTHONPATH", "CLAUDE_CONFIG_DIR", "LANG")
@@ -331,65 +347,88 @@ main(confirm=confirm)
     spec = {
         "command": sys.executable,
         "args": [
-            "-c",
-            entry,
+            "-m",
+            "agent_hub",
             "mcp",
             "--project",
             str(stdio_paths.project),
             "--data-dir",
             str(stdio_paths.data),
+            "--port",
+            str(serve_port),
+            "--no-autostart",
         ],
         "env": env,
     }
-    async with connect(spec) as client:
-        deleted = await client.call_tool(
-            "hub", {"op": "preset_delete", "backend": "agy", "params": {"preset_id": wid}}
-        )
-        assert not deleted.isError
+    try:
+        async with connect(spec) as client:
+            deleted = await client.call_tool(
+                "hub", {"op": "preset_delete", "backend": "agy", "params": {"preset_id": wid}}
+            )
+            assert not deleted.isError
 
-        recreate = await client.call_tool(
-            "hub",
-            {"op": "preset_create", "backend": "agy", "params": {"profile": {"name": "worker"}}},
-        )
-        assert recreate.isError
-        assert recreate.structuredContent["error"]["code"] == "CONFIRM_CANCELLED"
-
-        shadow = await client.call_tool(
-            "hub",
-            {"op": "preset_create", "backend": "agy", "params": {"profile": {"name": "coder"}}},
-        )
-        assert shadow.isError
-        assert shadow.structuredContent["error"]["code"] == "CONFIRM_CANCELLED"
-
-        rev = await client.call_tool(
-            "hub",
-            {
-                "op": "preset_create",
-                "backend": "agy",
-                "params": {
-                    "profile": {
-                        "name": "reviewer",
-                        "permissions": {"builtins": {"agy": BUILTINS["agy"]}},
-                    }
+            recreate = await client.call_tool(
+                "hub",
+                {
+                    "op": "preset_create",
+                    "backend": "agy",
+                    "params": {"profile": {"name": "worker"}},
                 },
-            },
-        )
-        assert not rev.isError
-        assert rev.structuredContent["deny_write"]
-        assert rev.structuredContent["permission_limit"] == REVIEW_LIMIT.model_dump()
-        assert "edit_file" not in rev.structuredContent["permissions"]["builtins"]["agy"]
+            )
+            assert recreate.isError
+            assert recreate.structuredContent["error"]["code"] == "CONFIRM_CANCELLED"
 
-        allow_flag.write_text("yes")
-        approved_recreate = await client.call_tool(
-            "hub",
-            {"op": "preset_create", "backend": "agy", "params": {"profile": {"name": "worker"}}},
-        )
-        assert not approved_recreate.isError
-        approved_shadow = await client.call_tool(
-            "hub",
-            {"op": "preset_create", "backend": "agy", "params": {"profile": {"name": "coder"}}},
-        )
-        assert not approved_shadow.isError
+            shadow = await client.call_tool(
+                "hub",
+                {
+                    "op": "preset_create",
+                    "backend": "agy",
+                    "params": {"profile": {"name": "coder"}},
+                },
+            )
+            assert shadow.isError
+            assert shadow.structuredContent["error"]["code"] == "CONFIRM_CANCELLED"
+
+            rev = await client.call_tool(
+                "hub",
+                {
+                    "op": "preset_create",
+                    "backend": "agy",
+                    "params": {
+                        "profile": {
+                            "name": "reviewer",
+                            "permissions": {"builtins": {"agy": BUILTINS["agy"]}},
+                        }
+                    },
+                },
+            )
+            assert not rev.isError
+            assert rev.structuredContent["deny_write"]
+            assert rev.structuredContent["permission_limit"] == REVIEW_LIMIT.model_dump()
+            assert "edit_file" not in rev.structuredContent["permissions"]["builtins"]["agy"]
+
+            allow_flag.write_text("yes")
+            approved_recreate = await client.call_tool(
+                "hub",
+                {
+                    "op": "preset_create",
+                    "backend": "agy",
+                    "params": {"profile": {"name": "worker"}},
+                },
+            )
+            assert not approved_recreate.isError
+            approved_shadow = await client.call_tool(
+                "hub",
+                {
+                    "op": "preset_create",
+                    "backend": "agy",
+                    "params": {"profile": {"name": "coder"}},
+                },
+            )
+            assert not approved_shadow.isError
+    finally:
+        serve_proc.terminate()
+        serve_proc.wait(timeout=10)
 
 
 async def test_operator_preview_skips_discover_outside_scope(paths, monkeypatch):
@@ -452,12 +491,30 @@ async def test_operator_preview_skips_discover_outside_scope(paths, monkeypatch)
             assert probe.await_count == 2
 
 
-def test_stdio_register_preserves_error_codes(paths):
-    base_env = {k: os.environ[k] for k in ("PATH", "HOME", "PYTHONPATH", "LANG") if k in os.environ}
-    common_args = ["mcp", "--project", str(paths.project), "--data-dir", str(paths.data)]
+async def test_stdio_register_preserves_error_codes(paths):
+    import socket
 
+    base_env = {k: os.environ[k] for k in ("PATH", "HOME", "PYTHONPATH", "LANG") if k in os.environ}
+
+    def free_port() -> str:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return str(sock.getsockname()[1])
+
+    # 1. `serve` startup registration preserves CONFIRM_UNAVAILABLE / CONFIRM_TIMEOUT / CONFIRM_CANCELLED.
     unavailable = subprocess.run(
-        [sys.executable, "-m", "agent_hub", *common_args],
+        [
+            sys.executable,
+            "-m",
+            "agent_hub",
+            "serve",
+            "--project",
+            str(paths.project),
+            "--data-dir",
+            str(paths.data),
+            "--port",
+            free_port(),
+        ],
         env=base_env,
         capture_output=True,
         text=True,
@@ -475,7 +532,18 @@ async def confirm(message):
 main(confirm=confirm)
 """
     timed_out = subprocess.run(
-        [sys.executable, "-c", timeout_entry, *common_args],
+        [
+            sys.executable,
+            "-c",
+            timeout_entry,
+            "serve",
+            "--project",
+            str(paths.project),
+            "--data-dir",
+            str(paths.data),
+            "--port",
+            free_port(),
+        ],
         env=base_env,
         capture_output=True,
         text=True,
@@ -492,7 +560,18 @@ async def confirm(message):
 main(confirm=confirm)
 """
     cancelled = subprocess.run(
-        [sys.executable, "-c", cancel_entry, *common_args],
+        [
+            sys.executable,
+            "-c",
+            cancel_entry,
+            "serve",
+            "--project",
+            str(paths.project),
+            "--data-dir",
+            str(paths.data),
+            "--port",
+            free_port(),
+        ],
         env=base_env,
         capture_output=True,
         text=True,
@@ -501,6 +580,31 @@ main(confirm=confirm)
     assert cancelled.returncode != 0
     assert cancelled.stdout == ""
     assert "CONFIRM_CANCELLED" in cancelled.stderr
+
+    # 2. Lazy MCP registration over /internal/mcp/register preserves CONFIRM_TIMEOUT and CONFIRM_CANCELLED.
+    extra = paths.project.parent / "unregistered_mcp_proj"
+    extra.mkdir()
+    with closing(Sessions(paths)) as store:
+        store.register(paths)
+        confirm = AsyncMock(side_effect=HubError("CONFIRM_TIMEOUT", "桌面确认超时，已拒绝变更"))
+        service = Service(store, confirm)
+        app = http_app(service, token="tok-reg", write_token=False)
+        (paths.data / "service.token").write_text("tok-reg", encoding="utf-8")
+        mb = McpBridge(
+            extra,
+            paths.data,
+            autostart=False,
+            transport=httpx.ASGITransport(app=app),
+        )
+        res_timeout = await mb.call("agent", "list", "agy", {})
+        assert res_timeout["status"] == "error"
+        assert res_timeout["error"]["code"] == "CONFIRM_TIMEOUT"
+
+        confirm.side_effect = None
+        confirm.return_value = False
+        res_cancel = await mb.call("agent", "list", "agy", {})
+        assert res_cancel["status"] == "error"
+        assert res_cancel["error"]["code"] == "CONFIRM_CANCELLED"
 
 
 async def test_sync_roles_confirmation(paths, tmp_path):
@@ -675,28 +779,8 @@ async def test_agent_and_turn_source_tracking(paths, tmp_path):
             ).json()["items"]
             assert len(msgs) == 1 and msgs[0]["source"] == "console"
 
-    # Real stdio MCP subprocess against the same project DB records "mcp".
-    entry = """
-from agent_hub.__main__ import main
-async def approve(message):
-    return True
-main(confirm=approve)
-"""
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "PYTHONPATH", "LANG") if k in os.environ}
-    spec = {
-        "command": sys.executable,
-        "args": [
-            "-c",
-            entry,
-            "mcp",
-            "--project",
-            str(paths.project),
-            "--data-dir",
-            str(paths.data),
-        ],
-        "env": env,
-    }
-    async with connect(spec) as client:
+    # Real stdio MCP thin shell forwarding to test serve daemon records "mcp".
+    async with bridge(paths) as client:
         spoof_mcp = await client.call_tool(
             "agent",
             {

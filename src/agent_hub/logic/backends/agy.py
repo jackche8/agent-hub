@@ -321,20 +321,16 @@ class Agy(Backend):
             on_exit=on_exit,
         )
 
-    async def session(self, cli, plan, previous, *, fork=True):
+    async def session(self, cli, plan, previous):
         params = {"cwd": str(self.paths.project), "mcpServers": []}
         method = "session/new"
         if previous:
             params["sessionId"] = previous
-            method = "session/fork" if fork else "session/resume"
-            if fork and "fork" not in cli.hello["agentCapabilities"].get("sessionCapabilities", {}):
-                raise HubError(
-                    "ROLLBACK_UNAVAILABLE", "当前 AGY 不支持 session/fork，无法保留回退点"
-                )
+            method = "session/resume"
         result = await cli.request(method, params)
-        sid = result.get("sessionId") or (previous if not fork else None)
-        if not sid or (previous and (sid == previous) == fork):
-            raise HubError("SESSION_MISMATCH", "AGY 未返回预期的原生分支")
+        sid = result.get("sessionId") or previous
+        if not sid:
+            raise HubError("SESSION_MISMATCH", "AGY 未返回预期的原生会话 ID")
         if plan.model:
             await cli.request("session/set_model", {"sessionId": sid, "modelId": plan.model})
         return sid
@@ -343,7 +339,7 @@ class Agy(Backend):
         """Open or resume a single native session on a resident AGY ACP process (never forks)."""
         cli.reset_commands(previous)
         try:
-            return await self.session(cli, plan, previous, fork=False)
+            return await self.session(cli, plan, previous)
         except HubError as exc:
             if previous and exc.code == "CLI_RPC_ERROR":
                 raise HubError("SESSION_RESUME_FAILED", f"AGY 无法续接原生会话：{exc}") from exc
@@ -510,20 +506,3 @@ class Agy(Backend):
                 progress(note, result.trace)
             return Result(result.status, note, result.trace, result.usage)
         return result
-
-    async def rewind(self, plan, previous, turn_id):
-        # Temporary S1 compatibility shell (removed in S4 when AGY fork/rollback is retired).
-        if not previous:
-            return None
-        async with self.connect(plan) as cli:
-            return await self.session(cli, plan, previous, fork=False)
-
-    async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
-        # Temporary S1 compatibility shell (removed in S4 when Runner replaces worker.py).
-        async with self.connect(plan) as cli:
-            sid = await self.session(cli, plan, previous)
-            bind(sid, None)
-            if not compact:
-                return await self.run_turn(cli, sid, prompt, progress=progress)
-        await self.command("conversations", "compact", "--yes", sid)
-        return Result("completed", "已运行 AGY 原生会话压缩", [], None)

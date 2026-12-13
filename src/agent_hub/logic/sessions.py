@@ -318,11 +318,6 @@ class Sessions(Store):
             )
             return cur.rowcount > 0
 
-    def bind(self, key: str, tid: str, native: str | None):
-        """Temporary S3b compatibility wrapper (removed in S4 with old worker.py)."""
-        self.bind_session(key, tid)
-        self.bind_turn(key, native)
-
     def checkpoint(self, aid, key):
         with self.write():
             agent = self.agent(aid, idle=True)

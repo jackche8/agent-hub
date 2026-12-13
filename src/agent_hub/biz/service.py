@@ -30,10 +30,12 @@ from ..logic.tool_policy import (
     narrow,
     native_tools,
     permitted_servers,
+    spec_digest,
     validate_prompt,
 )
-from . import jobs
 from .access import Access
+from .events import EventBus
+from .runner import Runner, _agent_summary_payload
 from .runtime import driver, plan_for, require_files, verify_file_tools
 
 AgentOp = Literal[
@@ -70,6 +72,28 @@ OPS = {
     "mcp": get_args(McpOp),
     "hub": get_args(HubOp),
 }
+_DRAIN_ALLOWED: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("agent", "list"),
+        ("agent", "get"),
+        ("agent", "messages"),
+        ("agent", "wait"),
+        ("agent", "cancel"),
+        ("agent", "help"),
+        ("session", "list"),
+        ("session", "help"),
+        ("mcp", "catalog"),
+        ("mcp", "tools"),
+        ("mcp", "status"),
+        ("mcp", "help"),
+        ("hub", "status"),
+        ("hub", "models"),
+        ("hub", "usage"),
+        ("hub", "settings"),
+        ("hub", "preset_list"),
+        ("hub", "help"),
+    }
+)
 Prompt = Annotated[str, StringConstraints(min_length=1, max_length=500000, pattern=r"\S")]
 Timeout = Annotated[float, Field(gt=0, le=3600, allow_inf_nan=False)]
 type Source = Literal["mcp", "console"]
@@ -96,9 +120,53 @@ def validation(exc):
 
 
 class Service:
-    def __init__(self, store: Sessions, confirm=confirm_desktop):
+    def __init__(
+        self,
+        store: Sessions,
+        confirm=confirm_desktop,
+        *,
+        runner: Runner | None = None,
+        events: EventBus | None = None,
+    ):
         self.store = store
         self.access = Access(store, confirm)
+        if events is not None:
+            self.events = events
+        elif runner is not None and runner.events is not None:
+            self.events = runner.events
+        else:
+            self.events = EventBus()
+        self.runner = runner if runner is not None else Runner(self.events)
+
+    def _slot_key(self, agent_id: str) -> tuple[str, str]:
+        return (self.store.paths.key, agent_id)
+
+    def _publish_agent_updated(
+        self,
+        agent: Object,
+        *,
+        conflict: Object | None = None,
+        deleted: bool = False,
+    ) -> None:
+        model = agent.get("model")
+        if model is None and isinstance(agent.get("profile"), dict):
+            models = agent["profile"].get("models")
+            if isinstance(models, dict):
+                model = models.get(agent.get("backend"))
+        payload_agent = agent if model is None else {**agent, "model": model}
+        self.events.publish(
+            "agent.updated",
+            _agent_summary_payload(
+                self.store.paths.key,
+                payload_agent,
+                status=agent.get("status"),
+                active_turn_id=agent.get("active_turn_id"),
+                active_started_at=agent.get("active_started_at"),
+                last_finished_at=agent.get("last_finished_at"),
+                conflict=conflict,
+                deleted=deleted,
+            ),
+        )
 
     def schema(self, domain, op):
         if domain not in OPS or op not in OPS[domain]:
@@ -118,7 +186,6 @@ class Service:
         *,
         source: Source | None = None,
     ):
-        self.store.recover()
         if backend not in ("agy", "codex"):
             raise HubError("BACKEND", f"收到 {backend}，需要 agy 或 codex")
         token = _SOURCE.set(source)
@@ -134,9 +201,17 @@ class Service:
                         for name in ([target] if target else OPS[domain])
                     }
                 }
+            if self.runner.draining and (domain, op) not in _DRAIN_ALLOWED:
+                raise HubError("SERVICE_DRAINING", "服务正在排空或停机，暂不接受新变更。")
             if aid := args.get("agent_id"):
                 if not isinstance(aid, str) or self.store.agent(aid)["backend"] != backend:
                     raise HubError("AGENT_SCOPE", "Agent 不属于所选后端")
+                if (domain == "agent" and op in ("get", "messages")) or (
+                    domain == "mcp" and op == "status"
+                ):
+                    await self.runner.flush_dirty_finish(self._slot_key(aid), force=True)
+            elif domain == "agent" and op == "list":
+                await self.runner.flush_all_dirty_once(force=True)
             result = self.schema(domain, op).validate_python({"backend": backend, **args})
             return await result if inspect.isawaitable(result) else result
         except ValidationError as exc:
@@ -181,30 +256,57 @@ class Service:
                 if not conflict and backend == "agy" and workspace:
                     conflict = workspace_conflict(workspace, servers, self.store.paths.project)
             ft = file_tools_state(backend, native, servers, self.store.probe_result)
-            agents.append(
-                {
-                    **a,
-                    "model": profile["models"].get(backend),
-                    "conflict": conflict,
-                    "file_tools": ft,
-                }
-            )
-        result: Object = {"agents": agents}
+            entry = {
+                **a,
+                "model": profile["models"].get(backend),
+                "conflict": conflict,
+                "file_tools": ft,
+            }
+            agents.append(self.runner.overlay_agent_sync(self._slot_key(a["agent_id"]), entry))
+        result: Object = {"agents": agents, **self.events.sync_meta()}
         if needs_conflict_catalog and catalog_error:
             result["warnings"] = [catalog_error["message"]]
         return result
 
+    def _commands_for(self, agent_id: str) -> list[Object] | None:
+        pooled = self.runner.pooled_for(self._slot_key(agent_id))
+        if pooled is None or pooled.dirty or not pooled.rpc.is_alive:
+            return None
+        if pooled.native_session_id and hasattr(pooled.rpc, "commands_for"):
+            cmds = pooled.rpc.commands_for(pooled.native_session_id)
+            if cmds is not None:
+                return cmds
+        if pooled.commands_ready.is_set() and pooled.commands is not None:
+            return [dict(c) for c in pooled.commands]
+        return None
+
     def agent_get(self, backend: Engine, agent_id: Label):
-        """Return agent details, effective permissions, conflict, file_tools, and active session's last_turn."""
+        """Return agent details, effective permissions, conflict, file_tools, last_turn, commands, and sync_meta."""
+        key = self._slot_key(agent_id)
         a = self.store.agent(agent_id)
         plan = plan_for(self.store, a, enforce=False)
         effective = plan.public()
+        merged_agent = self.runner.overlay_agent_sync(
+            key,
+            {
+                **a,
+                "effective": effective,
+                "conflict": effective["conflict"],
+                "file_tools": plan.file_tools,
+            },
+        )
+        last = self.store.last_turn(agent_id, a["active_session_id"])
+        if last is not None:
+            overlaid_last, _ = self.runner.overlay_messages_sync(
+                key, {"items": [last]}, include_trace=False
+            )
+            last = overlaid_last["items"][0]
+            last.pop("prompt", None)
         return {
-            **a,
-            "effective": effective,
-            "conflict": effective["conflict"],
-            "file_tools": plan.file_tools,
-            "last_turn": self.store.last_turn(agent_id, a["active_session_id"]),
+            **merged_agent,
+            "last_turn": last,
+            "commands": self._commands_for(agent_id),
+            **self.events.sync_meta(),
         }
 
     async def agent_create(
@@ -236,8 +338,13 @@ class Service:
         }
         plan = plan_for(self.store, config)
         warnings = await verify_file_tools(self.store, plan)
+        created = self.store.create(profile.name, config, source=_SOURCE.get())
+        self._publish_agent_updated(
+            {**created, "model": profile.models.get(backend)},
+            conflict=plan.conflict,
+        )
         return {
-            **self.store.create(profile.name, config, source=_SOURCE.get()),
+            **created,
             "effective": plan.public(),
             "file_tools": plan.file_tools,
             "warnings": warnings,
@@ -257,11 +364,28 @@ class Service:
         plan = plan_for(self.store, agent)
         if not verified:
             await require_files(plan, self.store)
-        if interrupt and (key := agent["active_turn_id"]):
-            self.store.cancel(agent_id, key)
-            await jobs.wait_for(self.store, agent_id, key, 10)
-        key = jobs.start(self.store, agent_id, prompt, "send", source=_SOURCE.get())
-        return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
+        digest = spec_digest(plan.servers["myai_tools"]) if plan.mcp_only else None
+        key = self._slot_key(agent_id)
+        dispatched = await self.runner.dispatch_turn(
+            key,
+            self.store,
+            agent_id,
+            prompt,
+            "send",
+            source=_SOURCE.get(),
+            interrupt=interrupt,
+            verified_myai_digest=digest,
+        )
+        if not wait:
+            return {
+                "agent_id": agent_id,
+                "turn_id": dispatched["turn_id"],
+                "status": "running",
+                "source": _SOURCE.get(),
+            }
+        return await self.runner.wait_turn(
+            key, self.store, agent_id, dispatched["turn_id"], timeout_sec
+        )
 
     async def agent_run(
         self,
@@ -299,10 +423,26 @@ class Service:
     async def agent_wait(
         self, backend: Engine, agent_id: Label, turn_id: Label, timeout_sec: Timeout = 120
     ):
-        return await jobs.wait_for(self.store, agent_id, turn_id, timeout_sec)
+        return await self.runner.wait_turn(
+            self._slot_key(agent_id), self.store, agent_id, turn_id, timeout_sec
+        )
 
-    def agent_cancel(self, backend: Engine, agent_id: Label, turn_id: Label | None = None):
-        return {"cancel_requested": self.store.cancel(agent_id, turn_id)}
+    async def agent_cancel(self, backend: Engine, agent_id: Label, turn_id: Label | None = None):
+        key = self._slot_key(agent_id)
+        slot = self.runner.slot(key)
+        owner = slot.owner
+        active_in_runner = owner.turn_id if owner and owner.kind in ("send", "compact") else None
+        active_in_db = self.store.agent(agent_id)["active_turn_id"]
+        active = active_in_runner or active_in_db
+        if turn_id and active != turn_id:
+            raise HubError("TURN_NOT_RUNNING", "That turn is no longer active.")
+        cancelled = await self.runner.request_cancel(
+            key,
+            persist_cancel=lambda tid: self.store.cancel(agent_id, tid) if tid else None,
+        )
+        if cancelled is None and active_in_db:
+            cancelled = self.store.cancel(agent_id, turn_id)
+        return {"cancel_requested": cancelled}
 
     def agent_messages(
         self,
@@ -313,48 +453,141 @@ class Service:
         limit: Annotated[int, Field(ge=1, le=10000)] = 200,
         include_trace: bool = True,
     ):
-        return self.store.messages(agent_id, session_id, turn_id, limit, include_trace)
+        raw = self.store.messages(agent_id, session_id, turn_id, limit, include_trace)
+        overlaid, meta = self.runner.overlay_messages_sync(
+            self._slot_key(agent_id), raw, include_trace=include_trace
+        )
+        return {**overlaid, **meta}
 
-    def agent_close(self, backend: Engine, agent_id: Label):
-        return self.store.lifecycle(agent_id, "close")
+    async def agent_close(self, backend: Engine, agent_id: Label):
+        result = await self.runner.run_exclusive(
+            self._slot_key(agent_id),
+            "lifecycle",
+            lambda: self.store.lifecycle(agent_id, "close"),
+            evict_process=True,
+        )
+        self._publish_agent_updated(result)
+        return result
 
-    def agent_reopen(self, backend: Engine, agent_id: Label):
-        return self.store.lifecycle(agent_id, "reopen")
+    async def agent_reopen(self, backend: Engine, agent_id: Label):
+        result = await self.runner.run_exclusive(
+            self._slot_key(agent_id),
+            "lifecycle",
+            lambda: self.store.lifecycle(agent_id, "reopen"),
+            evict_process=True,
+        )
+        self._publish_agent_updated(result)
+        return result
 
-    def agent_delete(self, backend: Engine, agent_id: Label):
-        return self.store.lifecycle(agent_id, "delete")
+    async def agent_delete(self, backend: Engine, agent_id: Label):
+        before: dict[str, Object] = {}
+
+        def _delete():
+            before["agent"] = self.store.agent(agent_id)
+            return self.store.lifecycle(agent_id, "delete")
+
+        result = await self.runner.run_exclusive(
+            self._slot_key(agent_id),
+            "lifecycle",
+            _delete,
+            evict_process=True,
+        )
+        if "agent" in before:
+            self._publish_agent_updated(before["agent"], deleted=True)
+        return result
 
     def session_list(self, backend: Engine, agent_id: Label):
-        return self.store.sessions(agent_id)
+        return {**self.store.sessions(agent_id), **self.events.sync_meta()}
 
-    def session_create(self, backend: Engine, agent_id: Label, title: str = ""):
-        return self.store.activate(agent_id, title=title)
+    async def session_create(self, backend: Engine, agent_id: Label, title: str = ""):
+        result = await self.runner.run_exclusive(
+            self._slot_key(agent_id),
+            "switch",
+            lambda: self.store.activate(agent_id, title=title),
+            evict_process=True,
+        )
+        self.events.publish_session_changed(
+            self.store.paths.key, agent_id, result["session_id"], "created"
+        )
+        self._publish_agent_updated(self.store.agent(agent_id))
+        return result
 
-    def session_switch(self, backend: Engine, agent_id: Label, session_id: Label):
-        return self.store.activate(agent_id, session_id)
+    async def session_switch(self, backend: Engine, agent_id: Label, session_id: Label):
+        result = await self.runner.run_exclusive(
+            self._slot_key(agent_id),
+            "switch",
+            lambda: self.store.activate(agent_id, session_id),
+            evict_process=True,
+        )
+        self.events.publish_session_changed(
+            self.store.paths.key, agent_id, result["session_id"], "switched"
+        )
+        self._publish_agent_updated(self.store.agent(agent_id))
+        return result
 
     async def session_compact(
         self, backend: Engine, agent_id: Label, wait: bool = True, timeout_sec: Timeout = 120
     ):
-        plan = plan_for(self.store, self.store.agent(agent_id))
+        agent = self.store.agent(agent_id)
+        plan = plan_for(self.store, agent)
         await require_files(plan, self.store)
-        key = jobs.start(self.store, agent_id, "", "compact", source=_SOURCE.get())
-        return await jobs.wait_for(self.store, agent_id, key, timeout_sec if wait else 0)
+        digest = spec_digest(plan.servers["myai_tools"]) if plan.mcp_only else None
+        key = self._slot_key(agent_id)
+        dispatched = await self.runner.dispatch_turn(
+            key,
+            self.store,
+            agent_id,
+            "",
+            "compact",
+            source=_SOURCE.get(),
+            verified_myai_digest=digest,
+        )
+        if not wait:
+            return {
+                "agent_id": agent_id,
+                "turn_id": dispatched["turn_id"],
+                "status": "running",
+                "source": _SOURCE.get(),
+            }
+        return await self.runner.wait_turn(
+            key, self.store, agent_id, dispatched["turn_id"], timeout_sec
+        )
 
     async def session_rollback(self, backend: Engine, agent_id: Label, turn_id: Label):
-        row = self.store.checkpoint(agent_id, turn_id)
-        try:
-            plan = plan_for(self.store, self.store.agent(agent_id))
-            cli = driver(self.store, backend, agent_id)
-            branch = await cli.rewind(plan, row["previous"], row["native_turn"])
-            self.store.restore(row, branch)
-            return {"session_id": row["session_id"], "draft": row["prompt"], "turn_id": turn_id}
-        except HubError as exc:
-            raise HubError(
-                "ROLLBACK_UNAVAILABLE", f"{backend} 无法回退，对话保持原状。{exc}"
-            ) from exc
-        finally:
-            self.store.release(agent_id)
+        # Decision #26: AGY no longer forks per turn or supports rollback; one Agent = one native session.
+        if backend == "agy":
+            raise HubError("ROLLBACK_UNAVAILABLE", "AGY 不支持回退，每个 Agent 对应一个原生会话。")
+
+        async def _rollback():
+            row = self.store.checkpoint(agent_id, turn_id)
+            try:
+                plan = plan_for(self.store, self.store.agent(agent_id))
+                cli = driver(self.store, backend, agent_id)
+                branch = await cli.rewind(plan, row["previous"], row["native_turn"])
+                self.store.restore(row, branch)
+                return {
+                    "session_id": row["session_id"],
+                    "draft": row["prompt"],
+                    "turn_id": turn_id,
+                }
+            except HubError as exc:
+                raise HubError(
+                    "ROLLBACK_UNAVAILABLE", f"{backend} 无法回退，对话保持原状。{exc}"
+                ) from exc
+            finally:
+                self.store.release(agent_id)
+
+        result = await self.runner.run_exclusive(
+            self._slot_key(agent_id),
+            "rollback",
+            _rollback,
+            evict_process=True,
+        )
+        self.events.publish_session_changed(
+            self.store.paths.key, agent_id, result["session_id"], "rolled_back"
+        )
+        self._publish_agent_updated(self.store.agent(agent_id))
+        return result
 
     def mcp_catalog(self, backend: Engine):
         catalog, _ = read_catalog(self.store.paths.project)
@@ -398,15 +631,23 @@ class Service:
     def mcp_status(self, backend: Engine, agent_id: Label):
         return self.agent_get(backend, agent_id)["effective"]
 
-    def mcp_restrict(self, backend: Engine, agent_id: Label, permissions: Permissions):
-        with self.store.write():
-            agent = self.store.agent(agent_id, idle=True)
-            p = Profile.model_validate(agent["profile"])
-            p.permissions = narrow(p.permissions, permissions)
-            agent["profile"] = p.model_dump()
-            plan = plan_for(self.store, agent, enforce=False)
-            self.store.set_profile(agent_id, agent["profile"])
-        return plan.public()
+    async def mcp_restrict(self, backend: Engine, agent_id: Label, permissions: Permissions):
+        def _restrict():
+            with self.store.write():
+                agent = self.store.agent(agent_id, idle=True)
+                p = Profile.model_validate(agent["profile"])
+                p.permissions = narrow(p.permissions, permissions)
+                agent["profile"] = p.model_dump()
+                plan = plan_for(self.store, agent, enforce=False)
+                self.store.set_profile(agent_id, agent["profile"])
+            return plan.public()
+
+        return await self.runner.run_exclusive(
+            self._slot_key(agent_id),
+            "restrict",
+            _restrict,
+            evict_process=True,
+        )
 
     def hub_status(self, backend: Engine):
         return {
@@ -454,6 +695,8 @@ class Service:
 
     async def operator_preset(self, op: str, body: Object):
         """Global changes are explicit console actions, outside the project MCP surface."""
+        if self.runner.draining:
+            raise HubError("SERVICE_DRAINING", "服务正在排空或停机，暂不接受新变更。")
         if op == "preset_import":
             entries = claude_presets.discover()
             return await self.access.presets(lambda: self.store.import_all(entries, operator=True))
@@ -538,10 +781,13 @@ class Service:
     async def operator(self, settings: Object | None = None):
         # Deliberately outside OPS. The operator owns the global ceiling, never the MCP caller.
         if settings is not None:
+            if self.runner.draining:
+                raise HubError("SERVICE_DRAINING", "服务正在排空或停机，暂不接受新变更。")
             try:
                 await self.access.configure(Settings.model_validate(settings))
             except ValidationError as exc:
                 raise validation(exc) from exc
+            await self.runner.evict_all_idle()
         catalog, catalog_error = {}, None
         try:
             catalog, _ = read_catalog(self.store.paths.project)

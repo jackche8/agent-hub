@@ -2,12 +2,10 @@ import json
 import os
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..common import Object, Paths
-from ..tool_policy import Plan
 
 
 def describe(value):
@@ -50,7 +48,7 @@ class Result:
 
 
 class Backend(ABC):
-    """One native process per turn. A cancelled task interrupts the active CLI request."""
+    """Native CLI protocol adapter driven by Runner over a resident Rpc session."""
 
     def __init__(self, paths: Paths, agent_id: str):
         self.paths = paths
@@ -64,20 +62,6 @@ class Backend(ABC):
         ) as tmp:
             tmp.write(content)
         os.replace(tmp.name, path)
-
-    @abstractmethod
-    async def run(
-        self,
-        plan: Plan,
-        previous: str | None,
-        prompt: str,
-        bind: Callable,
-        compact: bool = False,
-        progress: Callable[[str, list[Object]], None] | None = None,
-    ) -> Result: ...
-
-    @abstractmethod
-    async def rewind(self, plan: Plan, previous: str | None, turn_id: str | None) -> str | None: ...
 
     @abstractmethod
     async def models(self) -> Object: ...

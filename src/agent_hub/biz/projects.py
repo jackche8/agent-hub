@@ -1,4 +1,4 @@
-"""Console routing only. Every Service and every MCP process retains a single project."""
+"""Console and internal multi-project routing sharing one Runner and EventBus."""
 
 from pathlib import Path
 
@@ -13,6 +13,8 @@ class Projects:
         self.start = start.store.paths
         self.store = start.store
         self.access = start.access
+        self.events = start.events
+        self.runner = start.runner
         self.services = {self.start.key: start}
 
     async def add(self, raw):
@@ -55,16 +57,54 @@ class Projects:
                 match = str(candidate)
         return {"paths": sorted(map(str, candidates)), "match": match}
 
+    def _get_or_open(self, key: str, path: Path) -> Service:
+        if key not in self.services:
+            self.services[key] = Service(
+                Sessions(Paths(path, self.start.data)),
+                self.access.confirm,
+                runner=self.runner,
+                events=self.events,
+            )
+        service = self.services[key]
+        if key not in self.runner.recovered_projects:
+            self.runner.recover_project(key, service.store)
+        return service
+
     def resolve(self, key):
         key = key or self.start.key
         path = self.store.registered().get(key)
         if path is None or not path.is_dir() or path.resolve() != path:
             raise HubError("PROJECT_SCOPE", "找不到已添加的本机项目，请重新选择目录")
-        if key not in self.services:
-            self.services[key] = Service(
-                Sessions(Paths(path, self.start.data)), self.access.confirm
-            )
-        return self.services[key]
+        return self._get_or_open(key, path)
+
+    def resolve_explicit(self, key: str | None) -> Service:
+        """Resolve an explicit registered project key without falling back to the default project."""
+        if not isinstance(key, str) or not key:
+            raise HubError("PROJECT_NOT_REGISTERED", "缺少显式项目标识，请重新登记项目")
+        path = self.store.registered().get(key)
+        if path is None or not path.is_dir() or path.resolve() != path:
+            raise HubError("PROJECT_NOT_REGISTERED", "项目未登记或目录不存在，请重新登记项目")
+        return self._get_or_open(key, path)
+
+    def recover_all_on_startup(self) -> dict[str, int]:
+        """Run single-project fault-tolerant startup recovery across all registered projects."""
+        loaders = []
+        for key, path in self.store.registered().items():
+
+            def _load(k: str = key, p: Path = path) -> Sessions:
+                if not p.is_dir() or p.resolve() != p:
+                    raise FileNotFoundError(f"Project directory unavailable: {p}")
+                if k not in self.services:
+                    self.services[k] = Service(
+                        Sessions(Paths(p, self.start.data)),
+                        self.access.confirm,
+                        runner=self.runner,
+                        events=self.events,
+                    )
+                return self.services[k].store
+
+            loaders.append((key, _load))
+        return self.runner.recover_on_startup(loaders)
 
     def close(self):
         for key, service in self.services.items():

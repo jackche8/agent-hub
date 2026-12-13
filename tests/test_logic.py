@@ -237,10 +237,10 @@ async def test_acyclic_native_sessions(paths):
     )
     async with agy.connect(limited) as cli:
         first = await agy.session(cli, limited, None)
-        fork = await agy.session(cli, limited, first)
-        assert first != fork
+        resumed = await agy.session(cli, limited, first)
+        assert first == resumed
         assert "run_command" not in (agy.home / ".gemini/config/agents/agent-test.md").read_text()
-    assert await agy.rewind(limited, first, None) == first
+    assert not hasattr(agy, "rewind")
 
 
 async def test_myai_real_cli_and_proxy(managed):
@@ -293,7 +293,8 @@ def test_history_checkpoint(paths):
     for i in range(3):
         with store.write():
             key = store.reserve(aid, str(i), "send")
-        store.bind(key, f"s{i}", None)
+        store.bind_session(key, f"s{i}")
+        store.bind_turn(key, None)
         store.finish(key, "completed")
         if i == 1:
             target = key
@@ -484,7 +485,7 @@ async def test_deny_write_workspace_detection(paths, tmp_path, monkeypatch):
     import sqlite3
     import subprocess
 
-    from agent_hub.biz import worker
+    from agent_hub.biz.runner import Runner
     from agent_hub.logic.backends.base import Result
 
     project = paths.project
@@ -507,17 +508,62 @@ async def test_deny_write_workspace_detection(paths, tmp_path, monkeypatch):
 
     action = {"fn": lambda: Result("completed", "ok", [], None), "n": 0}
 
-    class FakeDriver:
-        async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
+    class _FakeCli:
+        def __init__(self):
+            self.is_alive = True
+            self.interrupted = asyncio.Event()
+
+        async def __aenter__(self):
+            return self
+
+        async def request(self, method, params, timeout=30):
+            if method == "turn/interrupt":
+                self.interrupted.set()
+            return {}
+
+        async def close(self):
+            self.is_alive = False
+            self.interrupted.set()
+
+    cli_ref: dict[str, _FakeCli] = {}
+
+    class FakeCodexBackend:
+        def launch_config(self, plan, session_id):
+            return ("fake-codex", plan.model, session_id)
+
+        def connect_resident(self, plan=None, *, on_exit=None):
+            cli = _FakeCli()
+            cli_ref["cli"] = cli
+            return cli
+
+        async def open_thread(self, cli, plan, previous, *, bind_session=None):
+            tid = previous or f"thread-{action['n'] + 1}"
+            if bind_session is not None:
+                bind_session(tid)
+            return tid
+
+        async def run_turn(
+            self,
+            cli,
+            tid,
+            plan,
+            prompt,
+            *,
+            compact=False,
+            seen_turn_ids=None,
+            bind_turn=None,
+            progress=None,
+            on_ops=None,
+        ):
             action["n"] += 1
-            bind(f"thread-{action['n']}", f"native-{action['n']}")
+            if bind_turn is not None:
+                bind_turn(f"native-{action['n']}")
             res = action["fn"]()
             return await res if asyncio.iscoroutine(res) else res
 
-    monkeypatch.setattr(worker, "driver", lambda store, backend, aid: FakeDriver())
-
     with closing(Sessions(paths)) as store:
-        service = Service(store)
+        runner = Runner(backend_factory=lambda s, b, a: FakeCodexBackend())
+        service = Service(store, runner=runner)
         rev_preset = store.save(Profile(name="reviewer"))
         reviewer = await service.agent_create(
             "codex", name="Rev", preset_id=rev_preset["preset_id"]
@@ -527,28 +573,17 @@ async def test_deny_write_workspace_detection(paths, tmp_path, monkeypatch):
 
         async def run_turn(aid, fn):
             action["fn"] = fn
-            with store.write():
-                tid = store.reserve(aid, "check", "send")
-            await worker.execute(store, aid, tid)
-            return tid
+            dispatched = await runner.dispatch_turn((paths.key, aid), store, aid, "check", "send")
+            await runner.wait_turn((paths.key, aid), store, aid, dispatched["turn_id"], 5.0)
+            return dispatched["turn_id"]
 
         # 1. Modifying tracked + creating untracked file is reported on run/wait/get/messages.
-        from agent_hub.biz import jobs
-
         def edit_files():
             (project / "tracked.txt").write_text("v2\n")
             (project / "new.txt").write_text("added\n")
             return Result("completed", "done", [], None)
 
         action["fn"] = edit_files
-
-        def inline_start(s, aid, prompt, act, *, source=None):
-            with s.write():
-                key = s.reserve(aid, prompt, act, source=source)
-            asyncio.get_running_loop().create_task(worker.execute(s, aid, key))
-            return key
-
-        monkeypatch.setattr(jobs, "start", inline_start)
         ran = await service.agent_run(
             "codex", prompt="review", preset_id=rev_preset["preset_id"], wait=True, timeout_sec=5
         )
@@ -598,17 +633,22 @@ async def test_deny_write_workspace_detection(paths, tmp_path, monkeypatch):
         assert "回合期间工作区有变化" in waited["workspace_note"]
 
         # 5. Cancelled turn that modified a file still reports the change.
-        with store.write():
-            cancel_tid = store.reserve(rev_id, "cancel-me", "send")
+        entered_cancel = asyncio.Event()
 
         async def edit_then_cancel():
             (project / "cancelled.txt").write_text("partial\n")
-            store.cancel(rev_id, cancel_tid)
-            await asyncio.sleep(5)
+            entered_cancel.set()
+            await cli_ref["cli"].interrupted.wait()
+            raise asyncio.CancelledError()
 
         action["fn"] = edit_then_cancel
-        await worker.execute(store, rev_id, cancel_tid)
-        waited = await service.agent_wait("codex", rev_id, cancel_tid, timeout_sec=1)
+        dispatched = await runner.dispatch_turn(
+            (paths.key, rev_id), store, rev_id, "cancel-me", "send"
+        )
+        cancel_tid = dispatched["turn_id"]
+        await asyncio.wait_for(entered_cancel.wait(), timeout=2.0)
+        await service.agent_cancel("codex", rev_id, cancel_tid)
+        waited = await service.agent_wait("codex", rev_id, cancel_tid, timeout_sec=5)
         assert waited["status"] == "cancelled"
         assert waited["workspace_changed"] == ["cancelled.txt"]
         assert "回合期间工作区有变化" in waited["workspace_note"]
@@ -623,23 +663,28 @@ async def test_deny_write_workspace_detection(paths, tmp_path, monkeypatch):
         assert waited["status"] == "completed"
         assert waited["workspace_changed"] is None
         assert waited["workspace_note"] is None
+        await runner.shutdown()
 
     # 7. Non-git directory skips check and notes it in workspace_note.
     plain_dir = tmp_path / "plain_project"
     plain_dir.mkdir()
     plain_paths = Paths(plain_dir, tmp_path / "plain_state")
     with closing(Sessions(plain_paths)) as store:
-        service = Service(store)
+        plain_runner = Runner(backend_factory=lambda s, b, a: FakeCodexBackend())
+        service = Service(store, runner=plain_runner)
         rev_preset = store.save(Profile(name="reviewer"))
         rev = await service.agent_create("codex", name="Rev", preset_id=rev_preset["preset_id"])
         action["fn"] = lambda: Result("completed", "ok", [], None)
-        with store.write():
-            tid = store.reserve(rev["agent_id"], "check", "send")
-        await worker.execute(store, rev["agent_id"], tid)
-        waited = await service.agent_wait("codex", rev["agent_id"], tid, timeout_sec=1)
+        dispatched = await plain_runner.dispatch_turn(
+            (plain_paths.key, rev["agent_id"]), store, rev["agent_id"], "check", "send"
+        )
+        waited = await service.agent_wait(
+            "codex", rev["agent_id"], dispatched["turn_id"], timeout_sec=5
+        )
         assert waited["status"] == "completed"
         assert waited["workspace_changed"] is None
         assert waited["workspace_note"] and "未检测" in waited["workspace_note"]
+        await plain_runner.shutdown()
 
     # 8. Legacy DB without workspace_changed / workspace_note migrates cleanly.
     legacy_dir = tmp_path / "legacy_project"
@@ -675,8 +720,6 @@ async def test_deny_write_workspace_detection(paths, tmp_path, monkeypatch):
 
 
 async def test_create_warns_without_file_tools(paths, monkeypatch):
-    from agent_hub.biz import jobs
-
     with closing(Sessions(paths)) as store:
         service = Service(store)
 
@@ -701,11 +744,18 @@ async def test_create_warns_without_file_tools(paths, monkeypatch):
         assert "该 Agent 没有文件读写工具" in codex_search["warnings"][0]
 
         # agent_run also propagates warnings.
-        def fake_start(s, aid, prompt, action, *, source=None):
+        async def fake_dispatch(key, s, aid, prompt, action, *, source=None, **_kw):
             with s.write():
-                return s.reserve(aid, prompt, action, source=source)
+                tid = s.reserve(aid, prompt, action, source=source)
+            return {
+                "agent_id": aid,
+                "turn_id": tid,
+                "session_id": s.agent(aid)["active_session_id"],
+                "status": "running",
+                "source": source,
+            }
 
-        monkeypatch.setattr(jobs, "start", fake_start)
+        monkeypatch.setattr(service.runner, "dispatch_turn", fake_dispatch)
         run_res = await service.agent_run(
             "codex",
             prompt="hello",
@@ -922,7 +972,8 @@ def test_workspace_large_file_staged_and_budget(paths, monkeypatch):
 async def test_workspace_errors_non_utf8_and_isolation(paths, tmp_path, monkeypatch):
     import subprocess
 
-    from agent_hub.biz import worker
+    from agent_hub.biz import runner as runner_mod
+    from agent_hub.biz.runner import Runner
     from agent_hub.logic import workspace
     from agent_hub.logic.backends.base import Result
 
@@ -942,15 +993,49 @@ async def test_workspace_errors_non_utf8_and_isolation(paths, tmp_path, monkeypa
     raw_name = b"bad_\xff\xfe.txt"
     action = {"fn": lambda: Result("completed", "kept", [], None), "n": 0}
 
-    class FakeDriver:
-        async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
+    class _FakeCli:
+        is_alive = True
+
+        async def __aenter__(self):
+            return self
+
+        async def close(self):
+            self.is_alive = False
+
+    class FakeBackend:
+        def launch_config(self, plan, session_id):
+            return ("fake-b3", plan.model, session_id)
+
+        def connect_resident(self, plan=None, *, on_exit=None):
+            return _FakeCli()
+
+        async def open_thread(self, cli, plan, previous, *, bind_session=None):
+            tid = previous or f"thr-b3-{action['n'] + 1}"
+            if bind_session is not None:
+                bind_session(tid)
+            return tid
+
+        async def run_turn(
+            self,
+            cli,
+            tid,
+            plan,
+            prompt,
+            *,
+            compact=False,
+            seen_turn_ids=None,
+            bind_turn=None,
+            progress=None,
+            on_ops=None,
+        ):
             action["n"] += 1
-            bind(f"thr-b3-{action['n']}", f"nat-{action['n']}")
+            if bind_turn is not None:
+                bind_turn(f"nat-{action['n']}")
             return action["fn"]()
 
-    monkeypatch.setattr(worker, "driver", lambda store, backend, aid: FakeDriver())
     with closing(Sessions(paths)) as store:
-        service = Service(store)
+        runner = Runner(backend_factory=lambda s, b, a: FakeBackend())
+        service = Service(store, runner=runner)
         rev_preset = store.save(Profile(name="reviewer"))
         rev = await service.agent_create("codex", name="Rev", preset_id=rev_preset["preset_id"])
         aid = rev["agent_id"]
@@ -961,10 +1046,7 @@ async def test_workspace_errors_non_utf8_and_isolation(paths, tmp_path, monkeypa
             return Result("completed", "kept", [], None)
 
         action["fn"] = write_non_utf8
-        with store.write():
-            tid = store.reserve(aid, "check", "send")
-        await worker.execute(store, aid, tid)
-        res = await service.agent_wait("codex", aid, tid, timeout_sec=1)
+        res = await service.agent_send("codex", aid, "check", wait=True, timeout_sec=5)
         assert res["status"] == "completed" and res["answer"] == "kept"
         assert res["workspace_changed"] == [r"bad_\xff\xfe.txt"]
         assert "回合期间工作区有变化" in res["workspace_note"]
@@ -973,22 +1055,21 @@ async def test_workspace_errors_non_utf8_and_isolation(paths, tmp_path, monkeypa
         # 2. Exceptions in snapshot or compare are isolated; turn result is preserved.
         action["fn"] = lambda: Result("completed", "kept", [], None)
         with monkeypatch.context() as mp:
-            mp.setattr(worker, "snapshot", lambda p: (_ for _ in ()).throw(RuntimeError("boom1")))
-            with store.write():
-                tid2 = store.reserve(aid, "check2", "send")
-            await worker.execute(store, aid, tid2)
-            res2 = await service.agent_wait("codex", aid, tid2, timeout_sec=1)
+            mp.setattr(
+                runner_mod, "snapshot", lambda p: (_ for _ in ()).throw(RuntimeError("boom1"))
+            )
+            res2 = await service.agent_send("codex", aid, "check2", wait=True, timeout_sec=5)
             assert res2["status"] == "completed" and res2["answer"] == "kept"
             assert res2["workspace_changed"] is None and res2["workspace_note"]
 
         with monkeypatch.context() as mp:
-            mp.setattr(worker, "compare", lambda p, b: (_ for _ in ()).throw(RuntimeError("boom2")))
-            with store.write():
-                tid3 = store.reserve(aid, "check3", "send")
-            await worker.execute(store, aid, tid3)
-            res3 = await service.agent_wait("codex", aid, tid3, timeout_sec=1)
+            mp.setattr(
+                runner_mod, "compare", lambda p, b: (_ for _ in ()).throw(RuntimeError("boom2"))
+            )
+            res3 = await service.agent_send("codex", aid, "check3", wait=True, timeout_sec=5)
             assert res3["status"] == "completed" and res3["answer"] == "kept"
             assert res3["workspace_changed"] is None and res3["workspace_note"]
+        await runner.shutdown()
 
     # 3. Distinct failure categories: non-git, git unavailable, timeout, corrupted repo.
     plain = tmp_path / "not_git"
@@ -1109,21 +1190,21 @@ def test_concurrent_legacy_db_migration(tmp_path):
 
 
 async def test_send_requires_files_before_enqueue(paths, monkeypatch):
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
 
-    from agent_hub.biz import jobs, runtime
+    from agent_hub.biz import runtime
 
     (paths.project / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"myai_tools": {"command": "unused"}}})
     )
     probe = AsyncMock(return_value=["fs_read"])
     monkeypatch.setattr(runtime, "discover", probe)
-    start_spy = MagicMock(side_effect=AssertionError("should not enqueue turn"))
-    monkeypatch.setattr(jobs, "start", start_spy)
 
     with closing(Sessions(paths)) as store:
         store.configure(Settings(mcp_only=True))
         service = Service(store)
+        start_spy = AsyncMock(side_effect=AssertionError("should not enqueue turn"))
+        monkeypatch.setattr(service.runner, "dispatch_turn", start_spy)
         created = await service.agent_create("agy", name="McpOnly")
         aid = created["agent_id"]
 
@@ -1132,13 +1213,13 @@ async def test_send_requires_files_before_enqueue(paths, monkeypatch):
         with pytest.raises(HubError) as send_exc:
             await service.agent_send("agy", aid, "hello")
         assert send_exc.value.code == "MYAI_REQUIRED"
-        start_spy.assert_not_called()
+        start_spy.assert_not_awaited()
         assert not store.messages(aid, None, None, 10, False)["items"]
 
         with pytest.raises(HubError) as run_exc:
             await service.agent_run("agy", prompt="hello")
         assert run_exc.value.code == "MYAI_REQUIRED"
-        start_spy.assert_not_called()
+        start_spy.assert_not_awaited()
 
 
 async def test_last_turn_follows_active_session(paths):
@@ -1155,7 +1236,7 @@ async def test_last_turn_follows_active_session(paths):
         assert service.agent_get("codex", aid)["last_turn"]["turn_id"] == t1
 
         # Creating a new empty session switches active_session_id -> last_turn becomes None.
-        s2 = service.session_create("codex", aid, title="Second")["session_id"]
+        s2 = (await service.session_create("codex", aid, title="Second"))["session_id"]
         assert service.agent_get("codex", aid)["last_turn"] is None
 
         with store.write():
@@ -1164,9 +1245,9 @@ async def test_last_turn_follows_active_session(paths):
         assert service.agent_get("codex", aid)["last_turn"]["turn_id"] == t2
 
         # Switching back to session 1 shows session 1's last turn again.
-        service.session_switch("codex", aid, s1)
+        await service.session_switch("codex", aid, s1)
         assert service.agent_get("codex", aid)["last_turn"]["turn_id"] == t1
-        service.session_switch("codex", aid, s2)
+        await service.session_switch("codex", aid, s2)
         assert service.agent_get("codex", aid)["last_turn"]["turn_id"] == t2
 
 
@@ -1372,7 +1453,8 @@ async def test_workspace_blocking_file_read_honors_deadline(paths, monkeypatch):
     import threading
     import time
 
-    from agent_hub.biz import worker
+    from agent_hub.biz import runner as runner_mod
+    from agent_hub.biz.runner import Runner
     from agent_hub.logic import workspace
     from agent_hub.logic.backends.base import Result
 
@@ -1407,33 +1489,67 @@ async def test_workspace_blocking_file_read_honors_deadline(paths, monkeypatch):
         assert probe.snapshot is None
         assert probe.reason and "超时" in probe.reason
 
-        # 2. worker.execute honors overall deadline during before-snapshot and after-compare,
+        # 2. Runner honors overall deadline during before-snapshot and after-compare,
         # preserving the turn's completed result.
-        monkeypatch.setattr(worker, "WORKSPACE_TIMEOUT", 0.15)
+        monkeypatch.setattr(runner_mod, "WORKSPACE_TIMEOUT_SEC", 0.15)
         call_n = 0
+        turn_hook = {"fn": None}
 
-        class FakeDriver:
-            async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
+        class _FakeCli:
+            is_alive = True
+
+            async def __aenter__(self):
+                return self
+
+            async def close(self):
+                self.is_alive = False
+
+        class SlowBackend:
+            def launch_config(self, plan, session_id):
+                return ("fake-slow", plan.model, session_id)
+
+            def connect_resident(self, plan=None, *, on_exit=None):
+                return _FakeCli()
+
+            async def open_thread(self, cli, plan, previous, *, bind_session=None):
+                tid = previous or "thr-slow"
+                if bind_session is not None:
+                    bind_session(tid)
+                return tid
+
+            async def run_turn(
+                self,
+                cli,
+                tid,
+                plan,
+                prompt,
+                *,
+                compact=False,
+                seen_turn_ids=None,
+                bind_turn=None,
+                progress=None,
+                on_ops=None,
+            ):
                 nonlocal call_n
                 call_n += 1
-                bind(f"thr-slow-{call_n}", f"nat-{call_n}")
+                if bind_turn is not None:
+                    bind_turn(f"nat-{call_n}")
+                if turn_hook["fn"] is not None:
+                    return turn_hook["fn"]()
                 return Result("completed", f"kept-{call_n}", [], None)
 
-        monkeypatch.setattr(worker, "driver", lambda store, backend, aid: FakeDriver())
         with closing(Sessions(paths)) as store:
-            service = Service(store)
+            runner = Runner(backend_factory=lambda s, b, a: SlowBackend())
+            service = Service(store, runner=runner)
             rev_preset = store.save(Profile(name="reviewer"))
             rev = await service.agent_create("codex", name="Rev", preset_id=rev_preset["preset_id"])
             aid = rev["agent_id"]
 
             # Block on before-snapshot (slow.txt is already dirty).
             t1 = time.monotonic()
-            with store.write():
-                tid1 = store.reserve(aid, "p1", "send")
-            await worker.execute(store, aid, tid1)
+            res1 = await service.agent_send("codex", aid, "p1", wait=True, timeout_sec=5)
             elapsed1 = time.monotonic() - t1
-            assert elapsed1 < 1.0, f"worker before-snapshot took {elapsed1:.2f}s"
-            res1 = await service.agent_wait("codex", aid, tid1, timeout_sec=1)
+            assert elapsed1 < 1.0, f"runner before-snapshot took {elapsed1:.2f}s"
             assert res1["status"] == "completed" and res1["answer"] == "kept-1"
             assert res1["workspace_changed"] is None
             assert res1["workspace_note"] and "超时" in res1["workspace_note"]
@@ -1441,23 +1557,19 @@ async def test_workspace_blocking_file_read_honors_deadline(paths, monkeypatch):
             # Clean before-snapshot, then dirty slow.txt during turn so after-compare blocks.
             git("checkout", "--", "slow.txt")
 
-            class DirtyDriver:
-                async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
-                    bind("thr-slow-after", "nat-after")
-                    (project / "slow.txt").write_text("v3\n")
-                    return Result("completed", "kept-after", [], None)
+            def dirty_during_turn():
+                (project / "slow.txt").write_text("v3\n")
+                return Result("completed", "kept-after", [], None)
 
-            monkeypatch.setattr(worker, "driver", lambda store, backend, aid: DirtyDriver())
+            turn_hook["fn"] = dirty_during_turn
             t2 = time.monotonic()
-            with store.write():
-                tid2 = store.reserve(aid, "p2", "send")
-            await worker.execute(store, aid, tid2)
+            res2 = await service.agent_send("codex", aid, "p2", wait=True, timeout_sec=5)
             elapsed2 = time.monotonic() - t2
-            assert elapsed2 < 1.0, f"worker after-compare took {elapsed2:.2f}s"
-            res2 = await service.agent_wait("codex", aid, tid2, timeout_sec=1)
+            assert elapsed2 < 1.0, f"runner after-compare took {elapsed2:.2f}s"
             assert res2["status"] == "completed" and res2["answer"] == "kept-after"
             assert res2["workspace_changed"] is None
             assert res2["workspace_note"] and "超时" in res2["workspace_note"]
+            await runner.shutdown()
     finally:
         release.set()
 
@@ -1465,7 +1577,7 @@ async def test_workspace_blocking_file_read_honors_deadline(paths, monkeypatch):
 async def test_file_tools_states_and_normal_mode_discovery(paths, monkeypatch):
     from unittest.mock import AsyncMock
 
-    from agent_hub.biz import jobs, runtime
+    from agent_hub.biz import runtime
 
     (paths.project / ".mcp.json").write_text(
         json.dumps({"mcpServers": {"myai_tools": {"command": "unused"}}})
@@ -1473,14 +1585,21 @@ async def test_file_tools_states_and_normal_mode_discovery(paths, monkeypatch):
     probe = AsyncMock(return_value=["terminal_exec"])
     monkeypatch.setattr(runtime, "discover", probe)
 
-    def fake_start(s, aid, prompt, action, *, source=None):
-        with s.write():
-            return s.reserve(aid, prompt, action, source=source)
-
-    monkeypatch.setattr(jobs, "start", fake_start)
-
     with closing(Sessions(paths)) as store:
         service = Service(store)
+
+        async def fake_dispatch(key, s, aid, prompt, action, *, source=None, **_kw):
+            with s.write():
+                tid = s.reserve(aid, prompt, action, source=source)
+            return {
+                "agent_id": aid,
+                "turn_id": tid,
+                "session_id": s.agent(aid)["active_session_id"],
+                "status": "running",
+                "source": source,
+            }
+
+        monkeypatch.setattr(service.runner, "dispatch_turn", fake_dispatch)
 
         # 1. Normal mode: catalog has myai_tools, no native file tools, but service ONLY exposes
         # terminal_exec -> discovery runs on create/run, warns, and reports file_tools="none".
@@ -2014,9 +2133,7 @@ async def test_codex_tools_unbounded_and_rpc_item_started(paths):
 
 async def test_codex_native_interrupt_and_console_cancel(paths, monkeypatch):
     import asyncio
-    from contextlib import asynccontextmanager
 
-    from agent_hub.biz import worker
     from agent_hub.logic.backends.codex import Codex
 
     class FakeCodexRpc:
@@ -2027,8 +2144,15 @@ async def test_codex_native_interrupt_and_console_cancel(paths, monkeypatch):
             self.block = block_after_events
             self.requests: list[tuple[str, dict]] = []
             self.drained = asyncio.Event()
+            self.is_alive = True
 
-        async def request(self, method: str, params: dict, timeout: float = 30):
+        async def __aenter__(self):
+            return self
+
+        async def close(self):
+            self.is_alive = False
+
+        async def request(self, method: str, params: dict, timeout: float | None = 30):
             self.requests.append((method, params))
             if method in ("thread/start", "thread/resume"):
                 return {
@@ -2038,12 +2162,21 @@ async def test_codex_native_interrupt_and_console_cancel(paths, monkeypatch):
                 }
             if method == "turn/start":
                 return {"turn": {"id": "turn-1"}}
+            if method == "turn/interrupt":
+                self.q.put_nowait(
+                    {
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr-1",
+                            "turn": {"id": "turn-1", "status": "interrupted", "items": []},
+                        },
+                    }
+                )
             return {}
 
         async def event(self):
             if self.block and self.q.empty():
                 self.drained.set()
-                await asyncio.Event().wait()
             return await self.q.get()
 
     with closing(Sessions(paths)) as store:
@@ -2088,16 +2221,11 @@ async def test_codex_native_interrupt_and_console_cancel(paths, monkeypatch):
                 },
             ]
             cli1 = FakeCodexRpc(native_events)
-
-            @asynccontextmanager
-            async def fake_connect1(self, _cli=cli1):
-                yield _cli
-
-            monkeypatch.setattr(Codex, "connect", fake_connect1)
-            with store.write():
-                t1 = store.reserve(aid, f"p-{idx}", "send")
-            await worker.execute(store, aid, t1)
-            res1 = store.turn(aid, t1)
+            monkeypatch.setattr(
+                Codex, "connect_resident", lambda self, *, on_exit=None, _c=cli1: _c
+            )
+            await service.runner.evict_all_idle()
+            res1 = await service.agent_send("codex", aid, f"p-{idx}", wait=True, timeout_sec=5)
             assert res1["status"] == "cancelled"
             assert res1["answer"] == expected_ans
             assert res1["trace"] == [
@@ -2115,30 +2243,23 @@ async def test_codex_native_interrupt_and_console_cancel(paths, monkeypatch):
         # 2. Console-initiated cancel sends turn/interrupt and preserves streamed partial text.
         cancel_events = [*_codex_msg_events("f2", ["before"], phase="final_answer", complete=False)]
         cli2 = FakeCodexRpc(cancel_events, block_after_events=True)
-
-        @asynccontextmanager
-        async def fake_connect2(self):
-            yield cli2
-
-        monkeypatch.setattr(Codex, "connect", fake_connect2)
-        with store.write():
-            t2 = store.reserve(aid, "p2", "send")
-        task = asyncio.create_task(worker.execute(store, aid, t2))
+        monkeypatch.setattr(Codex, "connect_resident", lambda self, *, on_exit=None, _c=cli2: _c)
+        await service.runner.evict_all_idle()
+        dispatched = await service.agent_send("codex", aid, "p2", wait=False)
+        t2 = dispatched["turn_id"]
         await asyncio.wait_for(cli2.drained.wait(), timeout=2)
-        store.cancel(aid, t2)
-        await asyncio.wait_for(task, timeout=2)
-        res2 = store.turn(aid, t2)
+        await service.agent_cancel("codex", aid, t2)
+        res2 = await service.agent_wait("codex", aid, t2, timeout_sec=5)
         assert res2["status"] == "cancelled"
         assert res2["answer"] == "before"
         assert any(method == "turn/interrupt" for method, _ in cli2.requests)
+        await service.runner.shutdown()
 
 
 async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     import asyncio
     import sys
-    from contextlib import asynccontextmanager
 
-    from agent_hub.biz import worker
     from agent_hub.logic.backends.agy import Agy, project_events
     from agent_hub.logic.backends.rpc import Rpc
 
@@ -2163,9 +2284,9 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
                 "    msg = json.loads(line)",
                 "    method = msg.get('method')",
                 "    if method == 'initialize':",
-                "        emit({'jsonrpc':'2.0','id':msg['id'],'result':{'agentCapabilities':{'sessionCapabilities':{'fork':True}}}})",
-                "    elif method in ('session/new', 'session/fork'):",
-                "        sid = f'sid-{mode}'",
+                "        emit({'jsonrpc':'2.0','id':msg['id'],'result':{'agentCapabilities':{}}})",
+                "    elif method in ('session/new', 'session/resume'):",
+                "        sid = (msg.get('params') or {}).get('sessionId') or f'sid-{mode}'",
                 "        emit({'jsonrpc':'2.0','id':msg['id'],'result':{'sessionId':sid}})",
                 "    elif method == 'session/prompt':",
                 "        sid = msg['params']['sessionId']",
@@ -2215,27 +2336,27 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
         gate = paths.project / f"gate-{mode}"
         seen = asyncio.Event()
 
-        @asynccontextmanager
-        async def connect_mode(self, _plan, m=mode, g=gate):
-            async with Rpc(
-                [sys.executable, "-u", str(script), m, str(g)], str(paths.project), {}, acp=True
-            ) as cli:
-                yield cli
-
-        monkeypatch.setattr(Agy, "connect", connect_mode)
-
         def on_prog(ans, tr, g=gate, ev=seen):
             if ans == "abc":
                 g.write_text("go")
                 ev.set()
 
-        res = await agy.run(plan, None, "hi", lambda s, t: None, progress=on_prog)
+        async with Rpc(
+            [sys.executable, "-u", str(script), mode, str(gate)],
+            str(paths.project),
+            {},
+            acp=True,
+            resident=True,
+        ) as cli:
+            sid = await agy.open_session(cli, plan, None)
+            res = await agy.run_turn(cli, sid, "hi", progress=on_prog)
         assert res.status == "completed" and res.answer == "abc"
         assert seen.is_set()
 
     # 2. Fault BEFORE response & R3 RPC error response boundaries (never cross boundary or mutate error code).
     with closing(Sessions(paths)) as store:
-        aid = (await Service(store).agent_create("agy", name="B3Err"))["agent_id"]
+        service = Service(store)
+        aid = (await service.agent_create("agy", name="B3Err"))["agent_id"]
         for mode, expected_code in (
             ("before_together", "PROTOCOL_ERROR"),
             ("before_split", "PROTOCOL_ERROR"),
@@ -2248,14 +2369,18 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
         ):
             gate = paths.project / f"gate-{mode}"
 
-            @asynccontextmanager
-            async def connect_err(self, _plan, m=mode, g=gate):
-                async with Rpc(
-                    [sys.executable, "-u", str(script), m, str(g)], str(paths.project), {}, acp=True
-                ) as cli:
-                    yield cli
+            def connect_err(self, _plan, *, on_commands=None, on_exit=None, m=mode, g=gate):
+                return Rpc(
+                    [sys.executable, "-u", str(script), m, str(g)],
+                    str(paths.project),
+                    {},
+                    acp=True,
+                    resident=True,
+                    on_commands=on_commands,
+                    on_exit=on_exit,
+                )
 
-            monkeypatch.setattr(Agy, "connect", connect_err)
+            monkeypatch.setattr(Agy, "connect_resident", connect_err)
             orig_progress = store.progress
 
             def unlock_on_write(turn_id, *, answer, trace, g=gate, orig=orig_progress):
@@ -2266,22 +2391,20 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
             try:
                 with monkeypatch.context() as mp:
                     mp.setattr(store, "progress", unlock_on_write)
-                    with store.write():
-                        tid = store.reserve(aid, "hi", "send")
-                    await worker.execute(store, aid, tid)
+                    turn = await service.agent_send("agy", aid, "hi", wait=True, timeout_sec=5)
             finally:
                 gate.write_text("go")
-            turn = store.turn(aid, tid)
             assert turn["status"] == "error"
             assert turn["error"]["code"] == expected_code
             assert turn["answer"] == "abc"
+        await service.runner.shutdown()
 
     # 3. Concurrent tool streaming, verbatim content, unbounded trace, pre-boundary error propagation, and cancel.
     class FakeAgyRpc:
         drain_updates = Rpc.drain_updates
 
         def __init__(self, release: asyncio.Event, *, pre_boundary_err: HubError | None = None):
-            self.hello = {"agentCapabilities": {"sessionCapabilities": {"fork": True}}}
+            self.hello = {"agentCapabilities": {}}
             self.q: asyncio.Queue = asyncio.Queue()
             self._events = self.q
             self.release = release
@@ -2300,7 +2423,9 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
                 raise ev
             return ev
 
-        async def request(self, method: str, params: dict, timeout: float = 30, *, marker=None):
+        async def request(
+            self, method: str, params: dict, timeout: float | None = 30, *, marker=None
+        ):
             if method == "session/new":
                 return {"sessionId": "sid-1"}
             if method == "session/prompt":
@@ -2318,12 +2443,6 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
 
     rel = asyncio.Event()
     cli = FakeAgyRpc(rel)
-
-    @asynccontextmanager
-    async def connect_fake(self, _plan):
-        yield cli
-
-    monkeypatch.setattr(Agy, "connect", connect_fake)
     snaps, seen = [], asyncio.Event()
 
     def record(ans, tr):
@@ -2350,7 +2469,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     ]
     tail = {"sessionUpdate": "agent_message_chunk", "content": {"text": "world"}}
     usage = {"sessionUpdate": "usage_update", "inputTokens": 10, "outputTokens": 5}
-    task = asyncio.create_task(agy.run(plan, None, "hi", lambda s, t: None, progress=record))
+    task = asyncio.create_task(agy.run_turn(cli, "sid-1", "hi", progress=record))
     await cli.prompt_started.wait()
     cli.push("other", {"sessionUpdate": "agent_message_chunk", "content": {"text": "NO"}})
     for u in updates:
@@ -2372,20 +2491,16 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     err_rel = asyncio.Event()
     err_rel.set()
     err_cli = FakeAgyRpc(err_rel, pre_boundary_err=HubError("PROTOCOL_ERROR", "corrupt"))
-
-    @asynccontextmanager
-    async def connect_pre_err(self, _plan):
-        yield err_cli
-
-    monkeypatch.setattr(Agy, "connect", connect_pre_err)
     with pytest.raises(HubError) as exc_info:
-        await agy.run(plan, None, "hi", lambda s, t: None)
+        await agy.run_turn(err_cli, "sid-1", "hi")
     assert exc_info.value.code == "PROTOCOL_ERROR"
 
     # R3 drain path: when session/prompt raises CLI_RPC_ERROR before consumer reaches boundary,
     # exception cleanup drains up to boundary ONLY and never reads updates or bad records after it.
     class ImmediateErrAgyRpc(FakeAgyRpc):
-        async def request(self, method: str, params: dict, timeout: float = 30, *, marker=None):
+        async def request(
+            self, method: str, params: dict, timeout: float | None = 30, *, marker=None
+        ):
             if method == "session/new":
                 return {"sessionId": "sid-1"}
             if method == "session/prompt":
@@ -2404,17 +2519,9 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
             return {}
 
     imm_cli = ImmediateErrAgyRpc(asyncio.Event())
-
-    @asynccontextmanager
-    async def connect_imm_err(self, _plan):
-        yield imm_cli
-
-    monkeypatch.setattr(Agy, "connect", connect_imm_err)
     imm_snaps = []
     with pytest.raises(HubError) as imm_exc:
-        await agy.run(
-            plan, None, "hi", lambda s, t: None, progress=lambda a, t: imm_snaps.append(a)
-        )
+        await agy.run_turn(imm_cli, "sid-1", "hi", progress=lambda a, t: imm_snaps.append(a))
     assert imm_exc.value.code == "CLI_RPC_ERROR"
     assert imm_snaps == ["abc"]
 
@@ -2463,12 +2570,6 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     # Cancel sends session/cancel and keeps already streamed chunk.
     c_rel = asyncio.Event()
     c_cli = FakeAgyRpc(c_rel)
-
-    @asynccontextmanager
-    async def connect_cancel(self, _plan):
-        yield c_cli
-
-    monkeypatch.setattr(Agy, "connect", connect_cancel)
     c_snaps, got = [], asyncio.Event()
 
     def on_cancel(ans, tr):
@@ -2476,7 +2577,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
         if ans == "partial":
             got.set()
 
-    c_task = asyncio.create_task(agy.run(plan, None, "hi", lambda s, t: None, progress=on_cancel))
+    c_task = asyncio.create_task(agy.run_turn(c_cli, "sid-1", "hi", progress=on_cancel))
     await c_cli.prompt_started.wait()
     c_cli.push("sid-1", {"sessionUpdate": "agent_message_chunk", "content": {"text": "partial"}})
     await asyncio.wait_for(got.wait(), timeout=2)
@@ -2491,10 +2592,9 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
     import asyncio
     import sqlite3
 
-    from agent_hub.biz import worker
-    from agent_hub.logic.backends.base import Result
-
-    monkeypatch.setattr(worker, "PROGRESS_INTERVAL", 0.05)
+    from agent_hub.biz import runner as runner_mod
+    from agent_hub.biz.runner import Runner
+    from agent_hub.logic.backends.base import DeltaOp, Result, TraceSpliceOp
 
     with closing(Sessions(paths)) as store:
         aid = (await Service(store).agent_create("codex", name="Stream"))["agent_id"]
@@ -2522,7 +2622,7 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
         monkeypatch.setattr(store, "progress", watch_progress)
         t_lock_1 = [{"tool": "grep", "status": "running", "arguments": "a", "output": ""}]
         t_lock_2 = [{"tool": "grep", "status": "completed", "arguments": "a", "output": "ok"}]
-        reporter = worker._ProgressReporter(store, lock_tid, interval=0.04)
+        reporter = runner_mod._ProgressReporter(store, lock_tid, interval=0.04)
         reporter("A", t_lock_1)
         snap_a = store.turn(aid, lock_tid)
         assert snap_a["answer"] == "A" and snap_a["trace"] == t_lock_1
@@ -2569,7 +2669,7 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
 
         with monkeypatch.context() as mp:
             mp.setattr(store, "progress", fail_readonly)
-            ro_rep = worker._ProgressReporter(store, ro_tid, interval=0.02)
+            ro_rep = runner_mod._ProgressReporter(store, ro_tid, interval=0.02)
             ro_rep("X", [])
             ro_rep("XY", [])
             ro_rep.close(flush=True)
@@ -2585,7 +2685,7 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
             for i in range(128)
         ]
         dumps_calls = 0
-        real_dumps = worker.json.dumps
+        real_dumps = runner_mod.json.dumps
 
         def spy_dumps(obj, *a, **kw):
             nonlocal dumps_calls
@@ -2599,12 +2699,12 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
                 sql_log.append(stmt)
 
         with monkeypatch.context() as mp:
-            mp.setattr(worker.json, "dumps", spy_dumps)
+            mp.setattr(runner_mod.json, "dumps", spy_dumps)
             mp.setattr(store, "progress", real_progress)
             store.db.set_trace_callback(trace_sql)
             try:
                 now = [0.0]
-                perf_rep = worker._ProgressReporter(
+                perf_rep = runner_mod._ProgressReporter(
                     store, perf_tid, interval=0.3, clock=lambda: now[0]
                 )
                 perf_rep("tok-0", big_trace)
@@ -2672,7 +2772,7 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
         second_written = asyncio.Event()
         first_written = asyncio.Event()
         finish_gate = asyncio.Event()
-        captured_cb = {}
+        captured_cb: dict[str, object] = {}
 
         def spy_progress(turn_id, *, answer, trace):
             progress_writes.append((turn_id, answer))
@@ -2682,29 +2782,84 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
 
         monkeypatch.setattr(store, "progress", spy_progress)
 
-        class StreamingDriver:
-            async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
-                captured_cb["fn"] = progress
-                bind("thr-stream", "nat-stream")
-                t_run = [
-                    {"tool": "fs_read", "status": "running", "arguments": "a.py", "output": ""}
-                ]
-                t_done = [
-                    {"tool": "fs_read", "status": "completed", "arguments": "a.py", "output": "ok"}
-                ]
-                progress("A", t_run)
-                first_written.set()
-                progress("AB", t_run)
-                progress("ABC", t_run)
-                progress("ABCD", t_done)
-                progress("ABCD", t_done)
-                await finish_gate.wait()
-                return Result("completed", "ABCDE", t_done, {"total": 10})
+        class _MockCli:
+            def __init__(self):
+                self.is_alive = True
+                self.interrupted = asyncio.Event()
 
-        monkeypatch.setattr(worker, "driver", lambda s, b, a: StreamingDriver())
-        with store.write():
-            tid = store.reserve(aid, "hello", "send")
-        task = asyncio.create_task(worker.execute(store, aid, tid))
+            async def __aenter__(self):
+                return self
+
+            async def request(self, method, params, timeout=30):
+                if method == "turn/interrupt":
+                    self.interrupted.set()
+                return {}
+
+            async def close(self):
+                self.is_alive = False
+                self.interrupted.set()
+
+        mock_cli_ref: dict[str, _MockCli] = {}
+        mode_box: dict[str, object] = {"fn": None}
+
+        class _MockBackend:
+            def launch_config(self, plan, session_id):
+                return ("mock-stream", plan.model, session_id)
+
+            def connect_resident(self, plan=None, *, on_exit=None):
+                cli = _MockCli()
+                mock_cli_ref["cli"] = cli
+                return cli
+
+            async def open_thread(self, cli, plan, previous, *, bind_session=None):
+                tid = previous or "thr-stream"
+                if bind_session is not None:
+                    bind_session(tid)
+                return tid
+
+            async def run_turn(
+                self,
+                cli,
+                tid,
+                plan,
+                prompt,
+                *,
+                compact=False,
+                seen_turn_ids=None,
+                bind_turn=None,
+                progress=None,
+                on_ops=None,
+            ):
+                if bind_turn is not None:
+                    bind_turn("nat-stream")
+                return await mode_box["fn"](progress, on_ops)
+
+        runner = Runner(
+            backend_factory=lambda s, b, a: _MockBackend(),
+            progress_interval_sec=0.05,
+        )
+        service = Service(store, runner=runner)
+
+        async def do_stream(progress, on_ops):
+            captured_cb["fn"] = progress
+            t_run = [{"tool": "fs_read", "status": "running", "arguments": "a.py", "output": ""}]
+            t_done = [
+                {"tool": "fs_read", "status": "completed", "arguments": "a.py", "output": "ok"}
+            ]
+            on_ops([TraceSpliceOp(0, 0, t_run), DeltaOp("A")])
+            progress("A", t_run)
+            first_written.set()
+            progress("AB", t_run)
+            progress("ABC", t_run)
+            on_ops([TraceSpliceOp(0, 1, t_done), DeltaOp("BCD")])
+            progress("ABCD", t_done)
+            progress("ABCD", t_done)
+            await finish_gate.wait()
+            return Result("completed", "ABCDE", t_done, {"total": 10})
+
+        mode_box["fn"] = do_stream
+        dispatched = await service.agent_send("codex", aid, "hello", wait=False)
+        tid = dispatched["turn_id"]
         await asyncio.wait_for(first_written.wait(), timeout=2)
         mid1 = store.messages(aid, None, tid, 10, True)["items"][0]
         assert (
@@ -2725,8 +2880,7 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
         assert len(progress_writes) == 2
 
         finish_gate.set()
-        await task
-        done = store.turn(aid, tid)
+        done = await service.agent_wait("codex", aid, tid, timeout_sec=5)
         assert (
             done["status"] == "completed"
             and done["answer"] == "ABCDE"
@@ -2737,85 +2891,69 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
         captured_cb["fn"]("LATE_CB", [{"tool": "bad"}])
         real_progress(tid, answer="LATE_DIRECT", trace=[{"tool": "bad"}])
         real_progress(tid, answer="LATE_ANS_ONLY", trace=None)
-        assert store.turn(aid, tid) == done
+        assert store.turn(aid, tid)["answer"] == done["answer"]
+        assert store.turn(aid, tid)["status"] == "completed"
 
-        # 4. Cancel, timeout (TURN_TIMEOUT), HubError, RuntimeError, and recover() all preserve partial progress.
-        with store.write():
-            cancel_tid = store.reserve(aid, "cancel", "send")
+        # 4. Decision #29 (no turn timeout — wait expiry keeps turn running; active cancel preserves partial),
+        #    HubError, RuntimeError, and recover_daemon_restart() all preserve partial progress.
+        assert not hasattr(runner_mod, "TURN_TIMEOUT")
+        cancel_ready = asyncio.Event()
 
-        class CancelDriver:
-            async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
-                t = [{"tool": "shell", "status": "running", "arguments": "ls", "output": ""}]
-                progress("part-1", t)
-                progress("part-1+pending", t)
-                store.cancel(aid, cancel_tid)
-                await asyncio.Event().wait()
+        async def do_long_until_cancel(progress, on_ops):
+            t = [{"tool": "shell", "status": "running", "arguments": "ls", "output": ""}]
+            on_ops([TraceSpliceOp(0, 0, t), DeltaOp("part-1+pending")])
+            progress("part-1", t)
+            progress("part-1+pending", t)
+            cancel_ready.set()
+            await mock_cli_ref["cli"].interrupted.wait()
+            raise asyncio.CancelledError()
 
-        monkeypatch.setattr(worker, "driver", lambda s, b, a: CancelDriver())
-        await worker.execute(store, aid, cancel_tid)
-        cancelled = store.turn(aid, cancel_tid)
+        mode_box["fn"] = do_long_until_cancel
+        c_disp = await service.agent_send("codex", aid, "cancel", wait=False)
+        cancel_tid = c_disp["turn_id"]
+        await asyncio.wait_for(cancel_ready.wait(), timeout=2)
+        # Caller wait timeout returns running WITHOUT aborting the turn (#29).
+        still_running = await service.agent_wait("codex", aid, cancel_tid, timeout_sec=0.05)
+        assert still_running["status"] == "running"
+        # Active user cancel terminates the turn and preserves all streamed partial progress.
+        await service.agent_cancel("codex", aid, cancel_tid)
+        cancelled = await service.agent_wait("codex", aid, cancel_tid, timeout_sec=5)
         assert cancelled["status"] == "cancelled" and cancelled["answer"] == "part-1+pending"
         assert cancelled["trace"][0]["tool"] == "shell"
-
-        with monkeypatch.context() as mp:
-            mp.setattr(worker, "TURN_TIMEOUT", 0.08)
-            with store.write():
-                timeout_tid = store.reserve(aid, "slow", "send")
-
-            class TimeoutDriver:
-                async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
-                    t = [{"tool": "grep", "status": "completed", "arguments": "x", "output": "1"}]
-                    progress("before-timeout", t)
-                    progress("before-timeout-2", t)
-                    await asyncio.Event().wait()
-
-            mp.setattr(worker, "driver", lambda s, b, a: TimeoutDriver())
-            await worker.execute(store, aid, timeout_tid)
-        timed = store.turn(aid, timeout_tid)
-        assert timed["status"] == "error" and timed["error"]["code"] == "TURN_TIMEOUT"
-        assert timed["answer"] == "before-timeout-2" and timed["trace"][0]["tool"] == "grep"
 
         for exc_factory, expected_code in (
             (lambda: HubError("TURN_FAILED", "upstream boom"), "TURN_FAILED"),
             (lambda: RuntimeError("crash"), "WORKER_ERROR"),
         ):
-            with store.write():
-                fail_tid = store.reserve(aid, "fail", "send")
 
-            class FailDriver:
-                def __init__(self, mk):
-                    self.mk = mk
+            async def do_fail(progress, on_ops, mk=exc_factory):
+                t = [{"tool": "fs_read", "status": "completed", "arguments": "f", "output": "v"}]
+                on_ops([TraceSpliceOp(0, 0, t), DeltaOp("partial-before-fail")])
+                progress("partial-before-fail", t)
+                raise mk()
 
-                async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
-                    t = [
-                        {"tool": "fs_read", "status": "completed", "arguments": "f", "output": "v"}
-                    ]
-                    progress("partial-before-fail", t)
-                    raise self.mk()
-
-            monkeypatch.setattr(worker, "driver", lambda s, b, a, mk=exc_factory: FailDriver(mk))
-            await worker.execute(store, aid, fail_tid)
-            failed = store.turn(aid, fail_tid)
+            mode_box["fn"] = do_fail
+            failed = await service.agent_send("codex", aid, "fail", wait=True, timeout_sec=5)
             assert failed["status"] == "error" and failed["error"]["code"] == expected_code
             assert (
                 failed["answer"] == "partial-before-fail"
                 and failed["trace"][0]["tool"] == "fs_read"
             )
 
+        await runner.shutdown()
+
         with store.write():
             crash_tid = store.reserve(aid, "crash", "send")
-            store.db.execute("UPDATE turns SET pid=? WHERE turn_id=?", (999999, crash_tid))
         real_progress(
             crash_tid,
-            answer="before-worker-exit",
+            answer="before-restart",
             trace=[{"tool": "fs_list", "status": "completed", "arguments": ".", "output": "ok"}],
         )
-        store.recover()
+        assert store.recover_daemon_restart() == 1
         recovered = store.turn(aid, crash_tid)
-        assert recovered["status"] == "error" and recovered["error"]["code"] == "WORKER_EXITED"
+        assert recovered["status"] == "error" and recovered["error"]["code"] == "DAEMON_RESTARTED"
         assert (
-            recovered["answer"] == "before-worker-exit"
-            and recovered["trace"][0]["tool"] == "fs_list"
+            recovered["answer"] == "before-restart" and recovered["trace"][0]["tool"] == "fs_list"
         )
 
 
@@ -2872,7 +3010,7 @@ async def test_agent_timing_fields_across_sessions_and_sources(paths, monkeypatc
         assert service.agent_get("codex", aid)["last_finished_at"] == t2_done["finished_at"]
 
         # New empty session clears last_turn, NOT last_finished_at.
-        s2 = service.session_create("codex", aid, title="Second")["session_id"]
+        s2 = (await service.session_create("codex", aid, title="Second"))["session_id"]
         got = service.agent_get("codex", aid)
         assert got["last_turn"] is None and got["last_finished_at"] == t2_done["finished_at"]
 
@@ -2883,7 +3021,7 @@ async def test_agent_timing_fields_across_sessions_and_sources(paths, monkeypatc
         t3_done = store.turn(aid, t3)
         assert t3_done["finished_at"] > t2_done["finished_at"]
 
-        service.session_switch("codex", aid, s1)
+        await service.session_switch("codex", aid, s1)
         got = service.agent_get("codex", aid)
         assert (
             got["last_turn"]["turn_id"] == t2 and got["last_finished_at"] == t3_done["finished_at"]
@@ -2895,7 +3033,7 @@ async def test_agent_timing_fields_across_sessions_and_sources(paths, monkeypatc
         )
 
         # Rollback deleting t3 in s2 reflects remaining latest finished_at (t2).
-        service.session_switch("codex", aid, s2)
+        await service.session_switch("codex", aid, s2)
         row = store.checkpoint(aid, t3)
         store.restore(row, None)
         store.release(aid)

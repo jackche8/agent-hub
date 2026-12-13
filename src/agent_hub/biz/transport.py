@@ -1,23 +1,100 @@
 """Thin adapters. Local requests still require business-layer permission checks."""
 
 import asyncio
-import json
+import hmac
+import importlib.metadata
+import os
+import secrets
 import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent
 from starlette.applications import Starlette
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.requests import Request
+from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from ..logic.common import Engine, HubError, Object
+from ..logic.common import HubError, Object
 from ..logic.projects import choose_directory
 from .projects import Projects
-from .service import AgentOp, HubOp, McpOp, Service, SessionOp
+from .service import OPS, Service
+
+_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    (
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' https:; style-src 'self' 'unsafe-inline'; "
+        "frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+    ),
+    ("Referrer-Policy", "no-referrer"),
+)
+
+
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("agent-hub")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.1.0"
+
+
+def _write_token_file(path: Path, token: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(token)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _error_status(exc: Exception) -> int:
+    if isinstance(exc, HubError):
+        if exc.code == "AGENT_BUSY":
+            return 409
+        if exc.code in ("SERVICE_DRAINING", "CANCEL_TIMEOUT", "STORAGE_UNAVAILABLE"):
+            return 503
+        if exc.code in ("INVALID_TOKEN", "PROJECT_NOT_REGISTERED"):
+            return 403
+        return 400
+    return 503
+
+
+class _LocalOnlyMiddleware:
+    """Pure ASGI loopback/same-origin guard and security header injector (zero SSE buffering)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope, receive)
+        origin = request.headers.get("origin")
+        host = request.headers.get("host", "")
+        if request.url.hostname not in ("localhost", "127.0.0.1", "::1") or (
+            origin and origin != "http://" + host
+        ):
+            resp = JSONResponse({"error": {"message": "仅接受本机同源请求"}}, status_code=403)
+            await resp(scope, receive, send)
+            return
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("Cache-Control", "no-store")
+                for key, value in _SECURITY_HEADERS:
+                    headers[key] = value
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 def failure(exc):
@@ -32,56 +109,45 @@ def failure(exc):
     return {"status": "error", "error": {"code": "UNAVAILABLE", "message": message}}
 
 
-def mcp_server(service: Service):
-    server = FastMCP(
-        "agent-hub",
-        log_level="WARNING",
-        instructions=(
-            "Use agent(op='run',backend='agy' or 'codex',params={'prompt':..., 'preset_id':...}) to delegate. "
-            "Continue using send with agent_id. A running result can be polled with wait. "
-            "Use op=help for exact parameters. Every ID belongs to this project."
-        ),
-    )
-
-    async def call(domain, op, backend, params):
-        try:
-            payload = await service.call(domain, op, backend, params, source="mcp")
-        except Exception as exc:
-            payload = failure(exc)
-        return CallToolResult(
-            content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
-            structuredContent=payload,
-            isError=payload.get("status") == "error",
-        )
-
-    @server.tool()
-    async def agent(op: AgentOp, backend: Engine, params: Object | None = None) -> CallToolResult:
-        """Run a task or create, send, wait, cancel and inspect project agents. Use permissions to narrow tools."""
-        return await call("agent", op, backend, params)
-
-    @server.tool()
-    async def session(
-        op: SessionOp, backend: Engine, params: Object | None = None
-    ) -> CallToolResult:
-        """Switch or compact sessions. rollback takes agent_id and turn_id, returns the original draft."""
-        return await call("session", op, backend, params)
-
-    @server.tool()
-    async def mcp(op: McpOp, backend: Engine, params: Object | None = None) -> CallToolResult:
-        """Inspect project servers and tools or restrict an agent's permissions."""
-        return await call("mcp", op, backend, params)
-
-    @server.tool()
-    async def hub(op: HubOp, backend: Engine, params: Object | None = None) -> CallToolResult:
-        """List models, usage and settings. Manage presets or import global Claude agents."""
-        return await call("hub", op, backend, params)
-
-    return server
-
-
-def http_app(start: Service):
+def http_app(
+    start: Service,
+    *,
+    token: str | None = None,
+    write_token: bool = True,
+):
     projects = Projects(start)
+    auth_token = token if token is not None else secrets.token_hex(32)
+    token_path = projects.start.data / "service.token"
+    version = _package_version()
     pending_usage: dict[str, asyncio.Task] = {}
+
+    def health_payload() -> Object:
+        r = projects.runner
+        return {
+            "status": "ok",
+            "draining": r.draining,
+            "running_turns": r.running_turns,
+            "active_ops": r.active_ops,
+            "pending_finishes": r.pending_finishes,
+            "pooled_processes": r.pooled_processes,
+            "version": version,
+        }
+
+    def require_internal_token(request: Request) -> None:
+        provided = request.headers.get("X-Agent-Token", "")
+        if not provided or not hmac.compare_digest(provided, auth_token):
+            raise HubError("INVALID_TOKEN", "内部接口令牌无效或已轮换")
+
+    async def parse_json_body(request: Request) -> Object:
+        if request.headers.get("content-type", "").split(";")[0] != "application/json":
+            raise HubError("JSON", "需要 application/json")
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HubError("JSON", "请提供有效 JSON") from exc
+        if not isinstance(body, dict):
+            raise HubError("JSON", "请提供 JSON 对象")
+        return body
 
     async def quota(service, backend):
         # Changing projects reloads the console. Share only in-flight quota queries,
@@ -96,31 +162,99 @@ def http_app(start: Service):
             if task.done() and pending_usage.get(backend) is task:
                 pending_usage.pop(backend)
 
+    def cancel_pending_usage() -> None:
+        for task in list(pending_usage.values()):
+            task.cancel()
+
     @asynccontextmanager
     async def lifespan(app):
+        if write_token:
+            _write_token_file(token_path, auth_token)
+        projects.recover_all_on_startup()
+        projects.runner.start_reaper()
         try:
             yield
         finally:
+            projects.runner.begin_shutdown()
             pending = list(pending_usage.values())
-            for task in pending:
-                task.cancel()
+            cancel_pending_usage()
             await asyncio.gather(*pending, return_exceptions=True)
+            await projects.runner.shutdown()
             projects.close()
 
-    async def api(request):
+    async def health(_request: Request):
+        return JSONResponse(health_payload())
+
+    async def events_endpoint(request: Request):
+        project_key = request.query_params.get("project")
+        agent_id = request.query_params.get("agent_id")
+        return StreamingResponse(
+            projects.events.stream(project_key=project_key, agent_id=agent_id),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def internal_register(request: Request):
         try:
-            if request.headers.get("content-type", "").split(";")[0] != "application/json":
-                raise HubError("JSON", "需要 application/json")
-            try:
-                body = await request.json()
-            except ValueError as exc:
-                raise HubError("JSON", "请提供有效 JSON") from exc
-            if not isinstance(body, dict):
-                raise HubError("JSON", "请提供 JSON 对象")
+            require_internal_token(request)
+            body = await parse_json_body(request)
+            raw = body.get("project") if "project" in body else body.get("path")
+            if projects.runner.draining:
+                from ..logic.common import Paths as _Paths
+                from ..logic.projects import directory as _directory
+
+                path = _directory(raw)
+                key = _Paths(path, projects.start.data).key
+                if key not in projects.store.registered():
+                    raise HubError("SERVICE_DRAINING", "服务正在排空或停机，暂不接受新项目登记。")
+                return JSONResponse({"key": key, "name": path.name or str(path)})
+            return JSONResponse(await projects.add(raw))
+        except Exception as exc:
+            return JSONResponse(failure(exc), status_code=_error_status(exc))
+
+    async def internal_mcp(request: Request):
+        try:
+            require_internal_token(request)
+            body = await parse_json_body(request)
+            domain, op = request.path_params["domain"], request.path_params["op"]
+            if domain not in OPS or op not in OPS[domain]:
+                raise HubError("INVALID_OPERATION", f"没有 {domain}.{op} 操作，请用 help 查找")
+            service = projects.resolve_explicit(request.headers.get("X-Agent-Project"))
+            result = await service.call(
+                domain, op, body.get("backend"), body.get("params"), source="mcp"
+            )
+            return JSONResponse(result)
+        except Exception as exc:
+            return JSONResponse(failure(exc), status_code=_error_status(exc))
+
+    async def internal_admin_drain(request: Request):
+        try:
+            require_internal_token(request)
+            projects.runner.start_drain()
+            return JSONResponse(health_payload())
+        except Exception as exc:
+            return JSONResponse(failure(exc), status_code=_error_status(exc))
+
+    async def internal_admin_resume(request: Request):
+        try:
+            require_internal_token(request)
+            projects.runner.resume_drain()
+            return JSONResponse(health_payload())
+        except Exception as exc:
+            return JSONResponse(failure(exc), status_code=_error_status(exc))
+
+    async def api(request: Request):
+        try:
+            body = await parse_json_body(request)
             domain, op = request.path_params["domain"], request.path_params["op"]
             if domain == "operator" and op == "projects":
                 return JSONResponse(projects.list())
             if domain == "operator" and op == "project_add":
+                if projects.runner.draining:
+                    raise HubError("SERVICE_DRAINING", "服务正在排空或停机，暂不接受新变更。")
                 return JSONResponse(await projects.add(body.get("path")))
             if domain == "operator" and op == "project_candidates":
                 return JSONResponse(
@@ -148,31 +282,26 @@ def http_app(start: Service):
                 )
             return JSONResponse(result)
         except Exception as exc:
-            return JSONResponse(failure(exc), status_code=400 if isinstance(exc, HubError) else 503)
+            return JSONResponse(failure(exc), status_code=_error_status(exc))
 
-    routes = [Route("/api/{domain}/{op}", api, methods=["POST"])]
+    routes = [
+        Route("/api/health", health, methods=["GET"]),
+        Route("/api/events", events_endpoint, methods=["GET"]),
+        Route("/internal/mcp/register", internal_register, methods=["POST"]),
+        Route("/internal/mcp/{domain}/{op}", internal_mcp, methods=["POST"]),
+        Route("/internal/admin/drain", internal_admin_drain, methods=["POST"]),
+        Route("/internal/admin/resume", internal_admin_resume, methods=["POST"]),
+        Route("/api/{domain}/{op}", api, methods=["POST"]),
+    ]
     web = Path(__file__).parents[1] / "web"
     if web.is_dir():
         routes.append(Mount("/", app=StaticFiles(directory=web, html=True)))
     app = Starlette(routes=routes, lifespan=lifespan)
-
-    async def local_only(request, call_next):
-        origin = request.headers.get("origin")
-        host = request.headers.get("host", "")
-        if request.url.hostname not in ("localhost", "127.0.0.1", "::1") or (
-            origin and origin != "http://" + host
-        ):
-            return JSONResponse({"error": {"message": "仅接受本机同源请求"}}, status_code=403)
-        response = await call_next(request)
-        response.headers.update(
-            {
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "default-src 'self'; img-src 'self' https:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
-                "Referrer-Policy": "no-referrer",
-            }
-        )
-        return response
-
-    app.add_middleware(BaseHTTPMiddleware, dispatch=local_only)
+    app.state.projects = projects
+    app.state.runner = projects.runner
+    app.state.events = projects.events
+    app.state.service_token = auth_token
+    app.state.token_path = token_path
+    app.state.cancel_pending_usage = cancel_pending_usage
+    app.add_middleware(_LocalOnlyMiddleware)
     return app

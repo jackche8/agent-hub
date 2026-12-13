@@ -2,9 +2,14 @@
 
 import json
 import os
+import socket
 import subprocess
+import sys
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 import pytest
 
 from agent_hub.logic.common import Paths
@@ -123,11 +128,89 @@ main(confirm=approve)
 """
 
 
-def bridge(paths):
-    import sys
+_SERVE_PORTS: dict[Path, int] = {}
 
+
+def start_test_serve(paths: Paths, *, entry: str = TEST_ENTRY) -> tuple[subprocess.Popen, int]:
+    """Start an isolated agent-hub serve subprocess on an ephemeral port and wait for /api/health."""
+    import tempfile
+
+    env = {k: v for k, v in os.environ.items() if k != "AGENT_HUB_CHILD"}
+    token_path = paths.data / "service.token"
+    last_err = ""
+    for attempt in range(5):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        stderr_file = tempfile.TemporaryFile()
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                entry,
+                "serve",
+                "--project",
+                str(paths.project),
+                "--port",
+                str(port),
+                "--data-dir",
+                str(paths.data),
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+        )
+        deadline = time.monotonic() + 15.0
+        try:
+            retry_port = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    stderr_file.seek(0)
+                    last_err = stderr_file.read().decode("utf-8", errors="replace").strip()
+                    if "PORT_IN_USE" in last_err and attempt < 4:
+                        retry_port = True
+                        break
+                    pytest.fail(f"Console exited early with code {proc.returncode}: {last_err}")
+                try:
+                    resp = httpx.get(
+                        f"http://127.0.0.1:{port}/api/health", timeout=0.3, trust_env=False
+                    )
+                    if resp.status_code == 200 and token_path.is_file():
+                        stderr_file.close()
+                        return proc, port
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.03)
+            if retry_port:
+                stderr_file.close()
+                continue
+            stderr_file.seek(0)
+            last_err = stderr_file.read().decode("utf-8", errors="replace").strip()
+            pytest.fail(f"Console failed to start: {last_err}")
+        except BaseException:
+            stderr_file.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            raise
+    pytest.fail(f"Console failed to bind a free port: {last_err}")
+
+
+@asynccontextmanager
+async def bridge(paths, *, port: int | None = None):
+    """Connect stdio MCP thin shell (`agent-hub mcp --no-autostart`) to the shared test serve daemon."""
     from agent_hub.logic.mcp_catalog import connect
 
+    data_key = paths.data.resolve()
+    owned_proc: subprocess.Popen | None = None
+    active_port = port if port is not None else _SERVE_PORTS.get(data_key)
+    if active_port is None:
+        owned_proc, active_port = start_test_serve(paths)
+        _SERVE_PORTS[data_key] = active_port
     env = {
         k: os.environ[k]
         for k in (
@@ -145,21 +228,36 @@ def bridge(paths):
         )
         if k in os.environ
     }
-    return connect(
-        {
-            "command": sys.executable,
-            "args": [
-                "-c",
-                TEST_ENTRY,
-                "mcp",
-                "--project",
-                str(paths.project),
-                "--data-dir",
-                str(paths.data),
-            ],
-            "env": env,
-        }
-    )
+    try:
+        async with connect(
+            {
+                "command": sys.executable,
+                "args": [
+                    "-c",
+                    TEST_ENTRY,
+                    "mcp",
+                    "--project",
+                    str(paths.project),
+                    "--data-dir",
+                    str(paths.data),
+                    "--port",
+                    str(active_port),
+                    "--no-autostart",
+                ],
+                "env": env,
+            }
+        ) as client:
+            yield client
+    finally:
+        if owned_proc is not None:
+            _SERVE_PORTS.pop(data_key, None)
+            if owned_proc.poll() is None:
+                owned_proc.terminate()
+                try:
+                    owned_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    owned_proc.kill()
+                    owned_proc.wait(timeout=5)
 
 
 async def ask(client, domain, op, backend="agy", **params):
@@ -174,43 +272,14 @@ async def ask(client, domain, op, backend="agy", **params):
 
 @pytest.fixture
 def console(paths):
-    """Real loopback HTTP. The stdio server in tests is a second, independent process."""
-    import socket
-    import sys
-    import time
-
-    with socket.socket() as sock:
-        sock.bind(("localhost", 0))
-        port = sock.getsockname()[1]
-    env = {k: v for k, v in os.environ.items() if k != "AGENT_HUB_CHILD"}
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            TEST_ENTRY,
-            "serve",
-            "--project",
-            str(paths.project),
-            "--port",
-            str(port),
-            "--data-dir",
-            str(paths.data),
-        ],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    """Real loopback HTTP serve daemon shared with bridge(paths) for the same data_dir."""
+    proc, port = start_test_serve(paths)
+    data_key = paths.data.resolve()
+    _SERVE_PORTS[data_key] = port
     try:
-        for _ in range(100):
-            try:
-                with socket.create_connection(("localhost", port), timeout=0.2):
-                    break
-            except OSError:
-                time.sleep(0.1)
-        else:
-            pytest.fail("Console failed to start")
         yield f"http://localhost:{port}"
     finally:
+        _SERVE_PORTS.pop(data_key, None)
         proc.terminate()
         proc.wait(timeout=10)
 

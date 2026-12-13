@@ -1664,13 +1664,13 @@ def _legacy_codex_answer(events: list[dict]) -> str:
                 ),
                 _codex_ev(
                     "item/completed",
-                    item={"type": "webSearch", "id": "w1", "query": "py", "result": "ok"},
+                    item={"type": "webSearch", "id": "w1", "query": "py", "results": ["ok"]},
                 ),
                 *_codex_msg_events("f1", ["done"], phase="final_answer"),
             ],
             ["step 1", "step 1", "step 1", "done"],
             "done",
-            [("message", "step 1"), ("webSearch", "ok")],
+            [("message", "step 1"), ("webSearch", '["ok"]')],
         ),
         # 5. final_answer followed by unknown-phase message: final_answer wins and never disappears.
         (
@@ -1836,9 +1836,11 @@ async def test_codex_tools_unbounded_and_rpc_item_started(paths):
         _codex_ev(
             "item/completed",
             item={
-                "type": "webSearch",
+                "type": "mcpToolCall",
                 "id": "t2",
-                "query": "python",
+                "server": "myai_tools",
+                "tool": "fs_write",
+                "arguments": {},
                 "result": {"isError": True, "detail": "denied"},
             },
         ),
@@ -2274,7 +2276,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
             assert turn["error"]["code"] == expected_code
             assert turn["answer"] == "abc"
 
-    # 3. Concurrent tool streaming, truncation, unbounded trace, pre-boundary error propagation, and cancel.
+    # 3. Concurrent tool streaming, verbatim content, unbounded trace, pre-boundary error propagation, and cancel.
     class FakeAgyRpc:
         drain_updates = Rpc.drain_updates
 
@@ -3003,8 +3005,8 @@ def test_trace_stable_ids():
     long_id = "k" * 200
     t_codex.started({"type": "commandExecution", "id": long_id, "command": "ls"})
     assert t_codex.trace[1]["id"] == long_id
-    t_codex.item({"type": "webSearch", "query": "no-id", "result": "ok"})
-    t_codex.item({"type": "webSearch", "id": "", "query": "empty-id", "result": "ok"})
+    t_codex.item({"type": "webSearch", "query": "no-id", "results": [{"title": "ok"}]})
+    t_codex.item({"type": "webSearch", "id": "", "query": "empty-id", "results": [{"title": "ok"}]})
     assert "id" not in t_codex.trace[2] and "id" not in t_codex.trace[3]
 
     # 2. Codex process messages: reviewer sequence
@@ -3125,3 +3127,334 @@ async def test_no_trace_select(paths, monkeypatch):
                 assert "NOT-JSON" not in loaded_inputs
         finally:
             store.db.set_trace_callback(None)
+
+
+def test_codex_tool_schema_fields_and_falsy_values():
+    from agent_hub.logic.backends.base import describe
+    from agent_hub.logic.backends.codex import Turn
+
+    turn = Turn("thr-b1", "turn-b1")
+
+    # 1. mcpToolCall: falsy arguments ({}, [], False, 0, "") and falsy results must not turn empty.
+    for idx, val in enumerate(({}, [], False, 0, "")):
+        tid = f"mcp-falsy-{idx}"
+        turn.started(
+            {
+                "type": "mcpToolCall",
+                "id": tid,
+                "server": "srv",
+                "tool": "ping",
+                "status": "inProgress",
+                "arguments": val,
+            }
+        )
+        assert turn.trace[-1]["arguments"] == describe(val)
+        turn.item(
+            {
+                "type": "mcpToolCall",
+                "id": tid,
+                "server": "srv",
+                "tool": "ping",
+                "status": "completed",
+                "arguments": val,
+                "error": None,
+                "result": val,
+            }
+        )
+        assert turn.trace[-1]["arguments"] == describe(val)
+        assert turn.trace[-1]["output"] == describe(val)
+
+    # previous backfill only when field is missing/None, never when explicitly "" or {}.
+    turn.started(
+        {
+            "type": "mcpToolCall",
+            "id": "mcp-prev-miss",
+            "server": "srv",
+            "tool": "op",
+            "arguments": {"k": 1},
+        }
+    )
+    turn.item(
+        {
+            "type": "mcpToolCall",
+            "id": "mcp-prev-miss",
+            "server": "srv",
+            "tool": "op",
+            "status": "completed",
+            "result": {"content": [{"type": "text", "text": "ok"}]},
+        }
+    )
+    assert turn.trace[-1]["arguments"] == describe({"k": 1})
+
+    turn.started(
+        {
+            "type": "mcpToolCall",
+            "id": "mcp-prev-empty",
+            "server": "srv",
+            "tool": "op",
+            "arguments": {"k": 1},
+        }
+    )
+    turn.item(
+        {
+            "type": "mcpToolCall",
+            "id": "mcp-prev-empty",
+            "server": "srv",
+            "tool": "op",
+            "status": "completed",
+            "arguments": "",
+            "error": {"message": "denied"},
+            "result": {"content": []},
+        }
+    )
+    assert turn.trace[-1]["arguments"] == ""
+    assert turn.trace[-1]["output"] == describe({"message": "denied"})
+
+    # 2. dynamicToolCall: reads arguments and contentItems (including empty list []).
+    dyn_items = [{"type": "inputText", "text": "dynamic output"}]
+    turn.item(
+        {
+            "type": "dynamicToolCall",
+            "id": "dyn-1",
+            "tool": "lookup",
+            "status": "completed",
+            "arguments": {},
+            "contentItems": dyn_items,
+            "success": True,
+        }
+    )
+    assert turn.trace[-1]["arguments"] == "{}"
+    assert turn.trace[-1]["output"] == describe(dyn_items)
+
+    turn.item(
+        {
+            "type": "dynamicToolCall",
+            "id": "dyn-2",
+            "tool": "lookup",
+            "status": "completed",
+            "arguments": {"q": 1},
+            "contentItems": [],
+        }
+    )
+    assert turn.trace[-1]["output"] == "[]"
+
+    # 3. fileChange: reads changes into output (not empty / "没有额外输出").
+    changes = [{"path": "src/a.py", "kind": {"type": "update", "move_path": None}, "diff": "+x=1"}]
+    turn.item({"type": "fileChange", "id": "fc-1", "status": "completed", "changes": changes})
+    assert turn.trace[-1]["arguments"] == ""
+    assert turn.trace[-1]["output"] == describe(changes)
+
+    turn.item({"type": "fileChange", "id": "fc-empty", "status": "completed", "changes": []})
+    assert turn.trace[-1]["output"] == "[]"
+
+    # 4. webSearch: reads query (fallback action) and results (plural).
+    ws_results = [{"title": "Python", "url": "https://python.org"}]
+    turn.item(
+        {
+            "type": "webSearch",
+            "id": "ws-1",
+            "query": "python docs",
+            "results": ws_results,
+        }
+    )
+    assert turn.trace[-1]["arguments"] == "python docs"
+    assert turn.trace[-1]["output"] == describe(ws_results)
+
+    turn.item({"type": "webSearch", "id": "ws-empty", "query": "none", "results": []})
+    assert turn.trace[-1]["output"] == "[]"
+
+    # 5. collabAgentToolCall: reads prompt (fallback receiverThreadIds) and agentsStates.
+    states = {"thr-sub": {"status": "completed", "message": "all done"}}
+    turn.item(
+        {
+            "type": "collabAgentToolCall",
+            "id": "ca-1",
+            "tool": "spawnAgent",
+            "status": "completed",
+            "senderThreadId": "thr-b1",
+            "receiverThreadIds": ["thr-sub"],
+            "prompt": "inspect logs",
+            "agentsStates": states,
+        }
+    )
+    assert turn.trace[-1]["tool"] == "spawnAgent"
+    assert turn.trace[-1]["arguments"] == "inspect logs"
+    assert turn.trace[-1]["output"] == describe(states)
+
+    turn.item(
+        {
+            "type": "collabAgentToolCall",
+            "id": "ca-2",
+            "tool": "wait",
+            "status": "completed",
+            "senderThreadId": "thr-b1",
+            "receiverThreadIds": ["thr-sub"],
+            "prompt": None,
+            "agentsStates": {},
+        }
+    )
+    assert turn.trace[-1]["arguments"] == describe(["thr-sub"])
+    assert turn.trace[-1]["output"] == "{}"
+
+    # 6. commandExecution: reads command and aggregatedOutput (including explicit "").
+    turn.started(
+        {
+            "type": "commandExecution",
+            "id": "cmd-1",
+            "command": "echo hi",
+            "status": "inProgress",
+            "aggregatedOutput": None,
+        }
+    )
+    assert turn.trace[-1]["arguments"] == "echo hi" and turn.trace[-1]["output"] == ""
+    turn.item(
+        {
+            "type": "commandExecution",
+            "id": "cmd-1",
+            "command": "echo hi",
+            "status": "completed",
+            "aggregatedOutput": "",
+        }
+    )
+    assert turn.trace[-1]["arguments"] == "echo hi" and turn.trace[-1]["output"] == ""
+
+
+def test_agy_falsy_raw_output_and_input():
+    from agent_hub.logic.backends.agy import _Projection
+    from agent_hub.logic.backends.base import describe
+
+    proj = _Projection()
+    for idx, val in enumerate((False, 0, [], {}, "")):
+        tid = f"tc-falsy-{idx}"
+        proj.apply(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": tid,
+                "title": "check",
+                "rawInput": val,
+                "rawOutput": val,
+                "content": [{"type": "content", "content": {"type": "text", "text": "FALLBACK"}}],
+            }
+        )
+        entry = proj.trace()[-1]
+        assert entry["arguments"] == describe(val)
+        assert entry["output"] == describe(val)
+        assert entry["output"] != "FALLBACK"
+        # Same guarantee on follow-up tool_call_update carrying both falsy rawOutput and content.
+        proj.apply(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tid,
+                "status": "completed",
+                "rawOutput": val,
+                "content": {"type": "text", "text": "UPDATE_FALLBACK"},
+            }
+        )
+        entry = proj.trace()[-1]
+        assert entry["output"] == describe(val) and entry["output"] != "UPDATE_FALLBACK"
+
+    # When rawOutput is None/absent, content text is used.
+    proj.apply(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-content",
+            "title": "",
+            "toolName": "read_file",
+            "rawOutput": None,
+            "content": {"type": "text", "text": "from-content"},
+        }
+    )
+    entry = proj.trace()[-1]
+    assert entry["tool"] == "read_file"
+    assert entry["output"] == "from-content"
+
+    # Empty title or empty content on follow-up update must not wipe earlier tool name or output.
+    proj.apply(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-content",
+            "title": "",
+            "status": "completed",
+            "content": [],
+        }
+    )
+    entry = proj.trace()[-1]
+    assert entry["tool"] == "read_file"
+    assert entry["output"] == "from-content"
+    assert entry["status"] == "completed"
+
+
+async def test_agy_command_error_output_and_stderr_isolation(paths, monkeypatch):
+    import shlex
+    import stat
+    import sys
+
+    from agent_hub.logic.backends.agy import Agy
+
+    fake_bin = paths.project / "fake-bin"
+    fake_bin.mkdir()
+    driver = fake_bin / "fake_agy.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import os, sys",
+                "mode = sys.argv[1] if len(sys.argv) > 1 else ''",
+                "if mode == 'stderr_fail':",
+                "    sys.stdout.write('ignored stdout\\n')",
+                "    sys.stderr.write('  ' + os.environ['FAKE_ERR'] + '  \\n')",
+                "    sys.exit(2)",
+                "elif mode == 'stdout_fail':",
+                "    sys.stderr.write('   \\n')",
+                "    sys.stdout.write('  stdout-only error detail  \\n')",
+                "    sys.exit(3)",
+                "elif mode == 'empty_fail':",
+                "    sys.stderr.write('   ')",
+                "    sys.stdout.write('\\n')",
+                "    sys.exit(4)",
+                "elif mode == 'ok':",
+                "    sys.stderr.write('WARN diagnostic stderr line\\n')",
+                "    sys.stdout.write('clean stdout payload\\n')",
+                "    sys.exit(0)",
+            ]
+        )
+    )
+    agy_exe = fake_bin / "agy"
+    agy_exe.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(driver))} "$@"\n'
+    )
+    agy_exe.chmod(agy_exe.stat().st_mode | stat.S_IXUSR)
+
+    long_err = (
+        "Auth failed: Bearer tok_synthetic_12345678\n"
+        + ("detail-line-0123456789 " * 110)
+        + "END-MARKER"
+    )
+    assert len(long_err) > 2000
+
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("FAKE_ERR", long_err)
+    backend = Agy(paths, "agt-cmd")
+
+    # 1. Non-zero exit with 2000+ char stderr: message keeps prefix and full verbatim stderr.
+    with pytest.raises(HubError) as exc1:
+        await backend.command("stderr_fail")
+    assert exc1.value.code == "AGY_CLI"
+    assert str(exc1.value) == f"agy stderr_fail 失败（2）：{long_err}"
+    assert "ignored stdout" not in str(exc1.value)
+
+    # 2. Non-zero exit with empty stderr and non-empty stdout: falls back to stdout.
+    with pytest.raises(HubError) as exc2:
+        await backend.command("stdout_fail")
+    assert exc2.value.code == "AGY_CLI"
+    assert str(exc2.value) == "agy stdout_fail 失败（3）：stdout-only error detail"
+
+    # 3. Non-zero exit with both stderr and stdout empty: preserves generic fallback message.
+    with pytest.raises(HubError) as exc3:
+        await backend.command("empty_fail")
+    assert exc3.value.code == "AGY_CLI"
+    assert str(exc3.value) == "agy empty_fail 失败（4），请确认 CLI 登录状态"
+
+    # 4. Zero exit: returns stdout only; stderr diagnostic output is not mixed in.
+    out = await backend.command("ok")
+    assert out == "clean stdout payload\n"
+    assert "WARN" not in out

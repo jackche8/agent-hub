@@ -13,26 +13,42 @@ from ..tool_policy import Plan
 from .base import Backend, Result, describe, trace_id
 from .rpc import Rpc
 
-_TOOL_KINDS = frozenset(
-    {
-        "commandExecution",
-        "fileChange",
-        "mcpToolCall",
-        "webSearch",
-        "collabAgentToolCall",
-        "dynamicToolCall",
-    }
-)
+_TOOL_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "commandExecution": (("command",), ("aggregatedOutput",)),
+    "fileChange": ((), ("changes",)),
+    "mcpToolCall": (("arguments",), ("error", "result")),
+    "webSearch": (("query", "action"), ("results",)),
+    "collabAgentToolCall": (("prompt", "receiverThreadIds"), ("agentsStates",)),
+    "dynamicToolCall": (("arguments",), ("contentItems",)),
+}
+_TOOL_KINDS = frozenset(_TOOL_FIELDS)
+_MISSING = object()
+
+
+def _pick(item: Object, keys: tuple[str, ...]) -> object:
+    for key in keys:
+        if key in item and item[key] is not None:
+            return item[key]
+    return _MISSING
 
 
 def _tool_entry(item: Object, *, started: bool, previous: Object | None = None) -> Object:
     kind = item["type"]
-    result = item.get("error") or item.get("result") or item.get("aggregatedOutput")
-    failed = isinstance(result, dict) and result.get("isError")
+    in_keys, out_keys = _TOOL_FIELDS[kind]
+    raw_in = _pick(item, in_keys)
+    raw_out = _pick(item, out_keys)
+    failed = isinstance(raw_out, dict) and raw_out.get("isError")
     status = "running" if started else ("error" if failed else item.get("status") or "completed")
-    arguments = describe(item.get("arguments") or item.get("query") or item.get("command"))
-    if not arguments and previous:
-        arguments = previous.get("arguments", "")
+    arguments = (
+        (previous.get("arguments", "") if previous else "")
+        if raw_in is _MISSING
+        else describe(raw_in)
+    )
+    output = (
+        (previous.get("output", "") if previous else "")
+        if raw_out is _MISSING
+        else describe(raw_out)
+    )
     entry_id = trace_id(item.get("id")) or (previous.get("id") if previous else None)
     entry: Object = {
         "kind": kind,
@@ -40,7 +56,7 @@ def _tool_entry(item: Object, *, started: bool, previous: Object | None = None) 
         "server": item.get("server", previous.get("server", "") if previous else ""),
         "status": status,
         "arguments": arguments,
-        "output": describe(result),
+        "output": output,
     }
     if entry_id:
         entry["id"] = entry_id

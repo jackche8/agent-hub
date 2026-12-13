@@ -86,8 +86,10 @@ class _Projection:
                 item["status"] = "running" if status in ("pending", "in_progress") else status
             if u.get("rawInput") is not None:
                 item["arguments"] = describe(u["rawInput"])
-            if u.get("rawOutput") is not None or u.get("content"):
-                item["output"] = describe(u.get("rawOutput") or text_chunk(u))
+            if u.get("rawOutput") is not None:
+                item["output"] = describe(u["rawOutput"])
+            elif u.get("content"):
+                item["output"] = describe(text_chunk(u))
             self._trace_dirty = True
             return True
         return False
@@ -164,15 +166,20 @@ class Agy(Backend):
             cwd=self.home,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), 35)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), 35)
         finally:
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
         if proc.returncode:
+            detail = (
+                stderr.decode(errors="replace").strip() or stdout.decode(errors="replace").strip()
+            )
+            if detail:
+                raise HubError("AGY_CLI", f"agy {args[0]} 失败（{proc.returncode}）：{detail}")
             raise HubError(
                 "AGY_CLI", f"agy {args[0]} 失败（{proc.returncode}），请确认 CLI 登录状态"
             )

@@ -1,4 +1,4 @@
-"""Bidirectional JSON lines for a single local Codex app-server process."""
+"""Bidirectional JSON lines for a single local CLI process (Codex app-server or AGY ACP)."""
 
 from __future__ import annotations
 
@@ -6,22 +6,61 @@ import asyncio
 import json
 import os
 import signal
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from typing import Self
 
 from ..common import HubError, Object
 
+_TURN_METHODS = frozenset(
+    {
+        "session/update",
+        "turn/started",
+        "turn/completed",
+        "item/started",
+        "item/agentMessage/delta",
+        "item/completed",
+        "thread/tokenUsage/updated",
+        "error",
+    }
+)
+
 
 class Rpc:
     def __init__(
-        self, argv: list[str], cwd: str, env: dict[str, str], *, acp: bool = False
+        self,
+        argv: list[str],
+        cwd: str,
+        env: dict[str, str],
+        *,
+        acp: bool = False,
+        resident: bool = False,
+        on_commands: Callable[[str, list[Object]], None] | None = None,
+        on_exit: Callable[[HubError], None] | None = None,
     ) -> None:
         self.argv, self.cwd, self.env, self.acp = argv, cwd, env, acp
+        self.resident = resident
+        self.on_commands = on_commands
+        self.on_exit = on_exit
         self._seq = 0
         self._pending: dict[int, asyncio.Future[Object]] = {}
-        self._markers: dict[int, object] = {}
+        self._markers: dict[int, tuple[object, asyncio.Queue[object]]] = {}
         self._events: asyncio.Queue[object] = asyncio.Queue()
+        self._active_sink: asyncio.Queue[object] | None = None
+        self._commands_by_session: dict[str, list[Object]] = {}
+        self._commands_events: dict[str, asyncio.Event] = {}
+        self._exit_event = asyncio.Event()
         self._fatal: HubError | None = None
+
+    @property
+    def is_alive(self) -> bool:
+        return (
+            self._fatal is None
+            and hasattr(self, "proc")
+            and self.proc.returncode is None
+            and self.proc.stdin is not None
+            and not self.proc.stdin.is_closing()
+        )
 
     async def __aenter__(self) -> Self:
         try:
@@ -71,6 +110,82 @@ class Rpc:
         with suppress(asyncio.CancelledError):
             await self._reader
 
+    def attach_sink(self) -> asyncio.Queue[object]:
+        """Register an exclusive per-turn event sink before sending a turn request."""
+        if self._active_sink is not None:
+            raise RuntimeError("An active turn sink is already attached to this Rpc.")
+        sink: asyncio.Queue[object] = asyncio.Queue()
+        self._active_sink = sink
+        if self._fatal is not None:
+            sink.put_nowait(self._fatal)
+        return sink
+
+    def detach_sink(self, sink: asyncio.Queue[object]) -> None:
+        if self._active_sink is sink:
+            self._active_sink = None
+
+    @contextmanager
+    def turn_sink(self) -> Iterator[asyncio.Queue[object]]:
+        sink = self.attach_sink()
+        try:
+            yield sink
+        finally:
+            self.detach_sink(sink)
+
+    def reset_commands(self, session_id: str | None = None) -> None:
+        """Clear cached slash commands and readiness for a session before opening/resuming it."""
+        if session_id is None:
+            self._commands_by_session.clear()
+            for ev in self._commands_events.values():
+                ev.clear()
+            return
+        self._commands_by_session.pop(session_id, None)
+        if ev := self._commands_events.get(session_id):
+            ev.clear()
+
+    def commands_for(self, session_id: str) -> list[Object] | None:
+        cmds = self._commands_by_session.get(session_id)
+        return [dict(c) for c in cmds] if cmds is not None else None
+
+    def commands_ready(self, session_id: str) -> asyncio.Event:
+        return self._commands_events.setdefault(session_id, asyncio.Event())
+
+    async def wait_commands(
+        self,
+        session_id: str,
+        *,
+        timeout: float = 5.0,
+        cancel_event: asyncio.Event | None = None,
+    ) -> list[Object] | None:
+        """Wait for available_commands_update for session_id with finite control timeout."""
+        if (cmds := self.commands_for(session_id)) is not None:
+            return cmds
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError()
+        if self._fatal is not None:
+            raise self._fatal
+        ready_task = asyncio.create_task(self.commands_ready(session_id).wait())
+        exit_task = asyncio.create_task(self._exit_event.wait())
+        tasks: set[asyncio.Task[bool]] = {ready_task, exit_task}
+        cancel_task: asyncio.Task[bool] | None = None
+        if cancel_event is not None:
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            tasks.add(cancel_task)
+        try:
+            await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if (cmds := self.commands_for(session_id)) is not None:
+            return cmds
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError()
+        if self._fatal is not None:
+            raise self._fatal
+        return None
+
     async def _send(self, payload: Object) -> None:
         if self.acp:
             payload["jsonrpc"] = "2.0"
@@ -87,9 +202,10 @@ class Rpc:
         self,
         method: str,
         params: Object,
-        timeout: float = 30,
+        timeout: float | None = 30,
         *,
         marker: object | None = None,
+        sink: asyncio.Queue[object] | None = None,
     ) -> Object:
         if self._fatal:
             raise self._fatal
@@ -98,7 +214,8 @@ class Rpc:
         fut: asyncio.Future[Object] = asyncio.get_running_loop().create_future()
         self._pending[key] = fut
         if marker is not None:
-            self._markers[key] = marker
+            target = sink if sink is not None else (self._active_sink or self._events)
+            self._markers[key] = (marker, target)
         try:
             async with asyncio.timeout(timeout):
                 await self._send({"id": key, "method": method, "params": params})
@@ -112,21 +229,62 @@ class Rpc:
     async def notify(self, method: str, params: Object):
         await self._send({"method": method, "params": params})
 
-    def drain_updates(self, *, stop_at: object | None = None):
-        while not self._events.empty():
-            event = self._events.get_nowait()
+    @staticmethod
+    async def read_sink(sink: asyncio.Queue[object]) -> object:
+        event = await sink.get()
+        if isinstance(event, HubError):
+            raise event
+        return event
+
+    @staticmethod
+    def drain_sink(
+        sink: asyncio.Queue[object],
+        *,
+        stop_at: object | None = None,
+        on_stop: Callable[[], None] | None = None,
+    ):
+        while not sink.empty():
+            event = sink.get_nowait()
             if stop_at is not None and event is stop_at:
+                if on_stop is not None:
+                    on_stop()
                 return
             if isinstance(event, HubError):
                 raise event
             if isinstance(event, dict) and "params" in event:
                 yield event["params"]
 
+    def drain_updates(
+        self, *, stop_at: object | None = None, on_stop: Callable[[], None] | None = None
+    ):
+        queue = getattr(self, "_active_sink", None) or self._events
+        yield from Rpc.drain_sink(queue, stop_at=stop_at, on_stop=on_stop)
+
     async def event(self) -> object:
-        event = await self._events.get()
-        if isinstance(event, HubError):
-            raise event
-        return event
+        queue = self._active_sink if self._active_sink is not None else self._events
+        return await self.read_sink(queue)
+
+    def _handle_commands(self, msg: Object) -> bool:
+        if msg.get("method") != "session/update":
+            return False
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return False
+        update = params.get("update")
+        if (
+            not isinstance(update, dict)
+            or update.get("sessionUpdate") != "available_commands_update"
+        ):
+            return False
+        sid = params.get("sessionId")
+        raw = update.get("availableCommands")
+        if isinstance(sid, str) and sid and isinstance(raw, list):
+            cmds = [dict(c) for c in raw if isinstance(c, dict)]
+            self._commands_by_session[sid] = cmds
+            self._commands_events.setdefault(sid, asyncio.Event()).set()
+            if self.on_commands is not None:
+                self.on_commands(sid, [dict(c) for c in cmds])
+        return True
 
     async def _read(self) -> None:
         stream = self.proc.stdout
@@ -140,24 +298,21 @@ class Rpc:
                 if "method" in msg:
                     if "id" in msg:
                         await self._respond(msg)
-                    elif msg["method"] in {
-                        "session/update",
-                        "turn/started",
-                        "turn/completed",
-                        "item/started",
-                        "item/agentMessage/delta",
-                        "item/completed",
-                        "thread/tokenUsage/updated",
-                        "error",
-                    }:
-                        self._events.put_nowait(msg)
+                    elif self._handle_commands(msg):
+                        continue
+                    elif msg["method"] in _TURN_METHODS:
+                        if self._active_sink is not None:
+                            self._active_sink.put_nowait(msg)
+                        elif not self.resident:
+                            self._events.put_nowait(msg)
                     continue
                 msg_id = msg.get("id", -1)
                 waiter = self._pending.get(msg_id)
                 if waiter is None or waiter.done():
                     continue
-                if (marker := self._markers.pop(msg_id, None)) is not None:
-                    self._events.put_nowait(marker)
+                if (bound := self._markers.pop(msg_id, None)) is not None:
+                    marker, target = bound
+                    target.put_nowait(marker)
                 if err := msg.get("error"):
                     detail = err.get("message") if isinstance(err, dict) else str(err)
                     waiter.set_exception(HubError("CLI_RPC_ERROR", str(detail)))
@@ -168,10 +323,16 @@ class Rpc:
             failure = HubError("PROTOCOL_ERROR", "Invalid or oversized CLI JSON-RPC message.")
         finally:
             self._fatal = failure
+            self._exit_event.set()
             for waiter in self._pending.values():
                 if not waiter.done():
                     waiter.set_exception(failure)
-            self._events.put_nowait(failure)
+            if self._active_sink is not None:
+                self._active_sink.put_nowait(failure)
+            if not self.resident:
+                self._events.put_nowait(failure)
+            if self.on_exit is not None:
+                self.on_exit(failure)
 
     async def _respond(self, request: Object) -> None:
         # Unattended runs never grant additional permissions or answer user questions.

@@ -3699,3 +3699,869 @@ async def test_agy_command_error_output_and_stderr_isolation(paths, monkeypatch)
         if pid_file.exists():
             with suppress(ValueError, ProcessLookupError, PermissionError):
                 os.killpg(int(pid_file.read_text().strip()), signal.SIGKILL)
+
+
+def _fold_projection_ops(ops):
+    """Apply incremental ProjectionOp items to reproduce (answer, trace) snapshots."""
+    from agent_hub.logic.backends.base import AnswerOp, DeltaOp, TraceSpliceOp
+
+    answer = ""
+    trace = []
+    frames = []
+    for op in ops:
+        if isinstance(op, DeltaOp):
+            answer += op.delta
+        elif isinstance(op, AnswerOp):
+            answer = op.answer
+        elif isinstance(op, TraceSpliceOp):
+            trace[op.index : op.index + op.delete_count] = [dict(e) for e in op.entries]
+            if op.answer is not None:
+                answer = op.answer
+        frames.append((answer, [dict(e) for e in trace]))
+    return answer, trace, frames
+
+
+def test_agy_projection_at_codepoints_and_incremental_ops():
+    from agent_hub.logic.backends.agy import _Projection
+    from agent_hub.logic.backends.base import DeltaOp, TraceSpliceOp
+
+    # 1. Mixed text + emoji surrogate pairs + combining marks + tools + tool updates.
+    proj = _Projection()
+    updates = [
+        {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "正文一🚀"}},
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t-a",
+            "title": "fs_read",
+            "rawInput": {"path": "a.py"},
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t-a",
+            "status": "completed",
+            "rawOutput": "ok-a",
+        },
+        {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "e\u0301🔥"}},
+        # Late update to tool A AFTER more text arrived must STILL preserve original at == 4.
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t-a",
+            "status": "completed",
+            "rawOutput": "ok-a-late",
+        },
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t-b",
+            "title": "grep",
+            "rawInput": {"q": "x"},
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t-b",
+            "status": "completed",
+            "rawOutput": "ok-b",
+        },
+        {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "正文三"}},
+    ]
+    all_ops = []
+    for u in updates:
+        all_ops.extend(proj.apply_ops(u))
+
+    assert isinstance(all_ops[0], DeltaOp) and all_ops[0].delta == "正文一🚀"
+    assert isinstance(all_ops[1], TraceSpliceOp)
+    assert (all_ops[1].index, all_ops[1].delete_count, all_ops[1].answer) == (0, 0, None)
+    # "正文一🚀" has 4 Unicode code points (UTF-16 length would be 5).
+    assert all_ops[1].entries[0]["at"] == 4
+    # Updating tool A must NEVER overwrite `at`.
+    assert isinstance(all_ops[2], TraceSpliceOp)
+    assert (all_ops[2].index, all_ops[2].delete_count, all_ops[2].answer) == (0, 1, None)
+    assert all_ops[2].entries[0]["at"] == 4
+    assert all_ops[2].entries[0]["status"] == "completed"
+    # "e\u0301🔥" adds 3 code points -> late update to A keeps at == 4; tool B `at` == 7.
+    assert isinstance(all_ops[3], DeltaOp) and all_ops[3].delta == "e\u0301🔥"
+    assert isinstance(all_ops[4], TraceSpliceOp)
+    assert (all_ops[4].index, all_ops[4].delete_count, all_ops[4].answer) == (0, 1, None)
+    assert all_ops[4].entries[0]["at"] == 4
+    assert all_ops[4].entries[0]["output"] == "ok-a-late"
+    assert isinstance(all_ops[5], TraceSpliceOp)
+    assert (all_ops[5].index, all_ops[5].delete_count, all_ops[5].answer) == (1, 0, None)
+    assert all_ops[5].entries[0]["at"] == 7
+
+    folded_answer, folded_trace, _ = _fold_projection_ops(all_ops)
+    assert folded_answer == proj.answer() == "正文一🚀e\u0301🔥正文三"
+    assert folded_trace == proj.trace()
+    assert [t["at"] for t in folded_trace] == [4, 7]
+    # Code-point slicing reproduces exact chronological segments without corrupting surrogate pairs.
+    ans = folded_answer
+    t_a, t_b = folded_trace
+    assert (ans[: t_a["at"]], ans[t_a["at"] : t_b["at"]], ans[t_b["at"] :]) == (
+        "正文一🚀",
+        "e\u0301🔥",
+        "正文三",
+    )
+
+    # 2. Text before tool with NO tail text (completed or cancelled): answer stays intact, `at` at end.
+    proj2 = _Projection()
+    proj2.apply_ops(
+        {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "先给结论🚀"}}
+    )
+    proj2.apply_ops({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "write"})
+    res = proj2.result("cancelled")
+    assert res.status == "cancelled"
+    assert res.answer == "先给结论🚀"
+    assert res.trace[0]["at"] == 5
+
+
+def test_agy_launch_config_detects_filter_changes_and_cleans_stale(paths):
+    from agent_hub.logic.tool_policy import Plan
+
+    backend = Agy(paths, "agt-cfg")
+    plan1 = Plan(
+        backend="agy",
+        mode="append",
+        prompt="be concise",
+        model="gemini-4-neon-xhigh",
+        effort=None,
+        native=["read_file"],
+        servers={
+            "myai_tools": {
+                "command": "echo",
+                "args": ["mcp"],
+                "enabled_tools": ["fs_read", "fs_write"],
+            }
+        },
+        mcp_only=True,
+        custom=True,
+    )
+    # Narrow ONLY enabled_tools on the same MCP server name: mcp_config.json stays identical,
+    # while config/filters/myai_tools.json changes.
+    plan2 = Plan(
+        backend="agy",
+        mode="append",
+        prompt="be concise",
+        model="gemini-4-neon-xhigh",
+        effort=None,
+        native=["read_file"],
+        servers={
+            "myai_tools": {
+                "command": "echo",
+                "args": ["mcp"],
+                "enabled_tools": ["fs_read"],
+            }
+        },
+        mcp_only=True,
+        custom=True,
+    )
+    plan3 = Plan(
+        backend="agy",
+        mode="append",
+        prompt="be concise",
+        model="gemini-4-neon-xhigh",
+        effort=None,
+        native=["read_file"],
+        servers={
+            "myai_tools": {
+                "command": "echo",
+                "args": ["mcp"],
+                "disabled_tools": ["fs_delete"],
+            }
+        },
+        mcp_only=False,
+        custom=False,
+    )
+
+    # launch_config is side-effect-free (does not create home directory).
+    assert not (paths.directory / "agy" / "agt-cfg").exists()
+    argv1, files1 = backend.prepare_payload(plan1)
+    argv2, files2 = backend.prepare_payload(plan2)
+    assert argv1 == argv2
+    assert files1["config/mcp_config.json"] == files2["config/mcp_config.json"]
+    assert files1["config/filters/myai_tools.json"] != files2["config/filters/myai_tools.json"]
+    assert backend.launch_config(plan1, "sid-1") != backend.launch_config(plan2, "sid-1")
+    assert backend.launch_config(plan1, "sid-1") != backend.launch_config(plan1, "sid-2")
+    assert not (paths.directory / "agy" / "agt-cfg").exists()
+
+    # prepare writes filter/guard/agent files and cleans stale ones on subsequent prepare.
+    profile = backend.prepare(plan1)
+    stale_filter = profile / "config" / "filters" / "removed_srv.json"
+    stale_filter.write_text("{}")
+    assert (profile / "config" / "agents" / "hub-guard.json").is_file()
+    assert (profile / "config" / "agents" / "agt-cfg.md").is_file()
+
+    backend.prepare(plan3)
+    assert not stale_filter.exists()
+    assert not (profile / "config" / "agents" / "hub-guard.json").exists()
+    assert not (profile / "config" / "agents" / "agt-cfg.md").exists()
+    assert (profile / "GEMINI.md").is_file()
+    assert json.loads((profile / "config" / "filters" / "myai_tools.json").read_text()) == {
+        "command": "echo",
+        "args": ["mcp"],
+        "disabled_tools": ["fs_delete"],
+    }
+
+
+async def test_rpc_resident_sink_isolation_marker_and_timeout_none(paths, monkeypatch):
+    import asyncio
+    import sys
+
+    from agent_hub.logic.backends.rpc import Rpc
+
+    driver = paths.project / "fake_resident_acp.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "def emit(obj):",
+                "    sys.stdout.write(json.dumps(obj) + '\\n')",
+                "    sys.stdout.flush()",
+                "held_id = None",
+                "for raw in sys.stdin:",
+                "    msg = json.loads(raw)",
+                "    method = msg.get('method')",
+                "    mid = msg.get('id')",
+                "    params = msg.get('params') or {}",
+                "    if method == 'initialize':",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'agentCapabilities': {}}})",
+                "        # Idle notification while no turn sink is active must be discarded.",
+                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'IDLE_LEAK'}}}})",
+                "    elif method == 'session/new':",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's1'}})",
+                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'available_commands_update', 'availableCommands': [{'name': 'compact', 'description': 'Compact'}]}}})",
+                "    elif method == 'slow_control':",
+                "        # Hold response until client times out and sends release.",
+                "        held_id = mid",
+                "    elif method == 'debug/ping':",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'pong': True}})",
+                "    elif method == 'debug/release':",
+                "        if held_id is not None:",
+                "            emit({'jsonrpc': '2.0', 'id': held_id, 'result': {'late': True}})",
+                "            held_id = None",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'released': True}})",
+                "    elif method == 'session/prompt':",
+                "        text = params['prompt'][0]['text']",
+                "        if text == 'turn1':",
+                "            emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'T1'}}}})",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}})",
+                "            # Late post-boundary update while idle must not contaminate Turn 1 or Turn 2.",
+                "            emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'LATE_AFTER_T1'}}}})",
+                "        elif text == 'turn2_wait_release':",
+                "            held_id = mid",
+                "        elif text == 'turn3_err_then_garbage':",
+                "            emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'PARTIAL'}}}})",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32000, 'message': 'RPC boom'}})",
+                "            sys.stdout.write('{not-valid-json\\n')",
+                "            sys.stdout.flush()",
+                "    elif method == 'debug/finish_turn2':",
+                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'T2'}}}})",
+                "        emit({'jsonrpc': '2.0', 'id': held_id, 'result': {'stopReason': 'end_turn'}})",
+                "        held_id = None",
+            ]
+        )
+    )
+
+    timeout_delays: list[float | None] = []
+    real_timeout = asyncio.timeout
+
+    def spy_timeout(delay):
+        timeout_delays.append(delay)
+        return real_timeout(delay)
+
+    monkeypatch.setattr(asyncio, "timeout", spy_timeout)
+
+    seen_cmds = []
+    backend = Agy(paths, "agt-rpc")
+    async with Rpc(
+        [sys.executable, str(driver)],
+        str(paths.project),
+        backend.env(),
+        acp=True,
+        resident=True,
+        on_commands=lambda sid, cmds: seen_cmds.append((sid, cmds)),
+    ) as cli:
+        pid1 = cli.proc.pid
+        assert cli.is_alive
+        # initialize used finite 30s control timeout.
+        assert timeout_delays[-1] == 30
+        sid = (await cli.request("session/new", {"cwd": str(paths.project), "mcpServers": []}))[
+            "sessionId"
+        ]
+        cmds = await cli.wait_commands(sid, timeout=2.0)
+        assert cmds == [{"name": "compact", "description": "Compact"}]
+        assert seen_cmds == [("s1", [{"name": "compact", "description": "Compact"}])]
+
+        # Control request honors finite timeout and raises RPC_TIMEOUT; late reply after timeout is ignored.
+        with pytest.raises(HubError) as timeout_exc:
+            await cli.request("slow_control", {}, timeout=0.03)
+        assert timeout_exc.value.code == "RPC_TIMEOUT"
+        assert (await cli.request("debug/release", {}))["released"] is True
+
+        # Turn 1 must not see IDLE_LEAK, available_commands_update, or LATE_AFTER_T1.
+        timeout_delays.clear()
+        b1 = {}
+        r1 = await backend.run_turn(cli, sid, "turn1", boundary_state=b1)
+        assert r1.answer == "T1"
+        assert b1 == {"confirmed": True}
+        # #29: session/prompt MUST pass timeout=None all the way to asyncio.timeout(None).
+        assert timeout_delays == [None]
+        # Synchronize stdout line order so LATE_AFTER_T1 is deterministically read while idle.
+        assert (await cli.request("debug/ping", {}))["pong"] is True
+        # Resident mode discards idle notifications instead of accumulating them in _events.
+        assert cli._events.empty()
+
+        # Double attach_sink is rejected.
+        with cli.turn_sink():
+            with pytest.raises(RuntimeError):
+                cli.attach_sink()
+
+        # Turn 2 runs on the same resident PID with timeout=None while held open beyond a short control window.
+        timeout_delays.clear()
+        b2 = {}
+        turn2_task = asyncio.create_task(
+            backend.run_turn(cli, sid, "turn2_wait_release", boundary_state=b2)
+        )
+        # Wait until Turn 2 has entered asyncio.timeout(None) and sent session/prompt.
+        for _ in range(50):
+            if timeout_delays:
+                break
+            await asyncio.sleep(0.005)
+        assert timeout_delays == [None]
+        assert not turn2_task.done()
+        await cli.notify("debug/finish_turn2", {})
+        r2 = await turn2_task
+        assert cli.proc.pid == pid1
+        assert r2.answer == "T2"
+        assert b2 == {"confirmed": True}
+
+        # Turn 3: RPC error followed by post-boundary malformed line keeps CLI_RPC_ERROR and preserves PARTIAL.
+        snaps = []
+        b3 = {}
+        with pytest.raises(HubError) as err_exc:
+            await backend.run_turn(
+                cli,
+                sid,
+                "turn3_err_then_garbage",
+                progress=lambda a, t: snaps.append(a),
+                boundary_state=b3,
+            )
+        assert err_exc.value.code == "CLI_RPC_ERROR"
+        assert "RPC boom" in str(err_exc.value)
+        assert snaps == ["PARTIAL"]
+        assert b3 == {"confirmed": True}
+
+
+async def test_agy_compact_gate_commands_ready_and_no_false_success(paths):
+    import asyncio
+    import sys
+
+    from agent_hub.logic.backends.base import DeltaOp
+    from agent_hub.logic.backends.rpc import Rpc
+    from agent_hub.logic.tool_policy import Plan
+
+    driver = paths.project / "fake_agy_compact.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "sent_prompts = []",
+                "def emit(obj):",
+                "    sys.stdout.write(json.dumps(obj) + '\\n')",
+                "    sys.stdout.flush()",
+                "for raw in sys.stdin:",
+                "    msg = json.loads(raw)",
+                "    method = msg.get('method')",
+                "    mid = msg.get('id')",
+                "    params = msg.get('params') or {}",
+                "    if method == 'initialize':",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'agentCapabilities': {}}})",
+                "    elif method == 'session/new':",
+                "        # Commands arrive later via debug/emit_commands (event-driven, zero sleep).",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's-with-compact'}})",
+                "    elif method == 'debug/emit_commands':",
+                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': params['sessionId'], 'update': {'sessionUpdate': 'available_commands_update', 'availableCommands': params['commands']}}})",
+                "    elif method == 'session/resume':",
+                "        sid = params['sessionId']",
+                "        if sid == 's-broken':",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32001, 'message': 'no such session'}})",
+                "        elif sid == 's-no-cmds':",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid}})",
+                "        elif sid == 's-custom-no-compact':",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid}})",
+                "            emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'available_commands_update', 'availableCommands': [{'name': 'plan'}, {'name': 'learn'}]}}})",
+                "        else:",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid}})",
+                "            emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'available_commands_update', 'availableCommands': [{'name': 'compact'}]}}})",
+                "    elif method == 'session/prompt':",
+                "        sid = params['sessionId']",
+                "        text = params['prompt'][0]['text']",
+                "        sent_prompts.append((sid, text))",
+                "        if sid == 's-cancel-compact':",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'cancelled'}})",
+                "        elif sid == 's-fail-compact':",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32002, 'message': 'compact boom'}})",
+                "        elif sid == 's-custom-no-compact':",
+                "            emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'ECHO:' + text}}}})",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}})",
+                "        else:",
+                "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}})",
+                "    elif method == 'debug/sent':",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'prompts': sent_prompts}})",
+            ]
+        )
+    )
+
+    plan = Plan(
+        backend="agy",
+        mode="append",
+        prompt="",
+        model=None,
+        effort=None,
+        native=[],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+    backend = Agy(paths, "agt-compact")
+    async with Rpc(
+        [sys.executable, str(driver)],
+        str(paths.project),
+        backend.env(),
+        acp=True,
+        resident=True,
+    ) as cli:
+        # 1. open_session(previous=missing) maps CLI_RPC_ERROR to SESSION_RESUME_FAILED.
+        with pytest.raises(HubError) as resume_exc:
+            await backend.open_session(cli, plan, "s-broken")
+        assert resume_exc.value.code == "SESSION_RESUME_FAILED"
+
+        # 2. Delayed available_commands_update with compact: wait_commands waits event-driven
+        #    and completes BEFORE before_send runs.
+        sid = await backend.open_session(cli, plan, None)
+        assert cli.commands_for(sid) is None
+        order = []
+        ops_seen = []
+
+        def check_before_send():
+            assert cli.commands_for(sid) is not None
+            order.append("before_send")
+
+        compact_task = asyncio.create_task(
+            backend.run_turn(
+                cli,
+                sid,
+                "",
+                compact=True,
+                commands_timeout=2.0,
+                before_send=check_before_send,
+                on_ops=ops_seen.extend,
+            )
+        )
+        # Let compact_task block inside wait_commands before commands arrive.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not compact_task.done()
+        assert order == []
+        await cli.notify(
+            "debug/emit_commands",
+            {"sessionId": sid, "commands": [{"name": "compact"}, {"name": "plan"}]},
+        )
+        res = await compact_task
+        assert order == ["before_send"]
+        assert res.status == "completed"
+        assert res.answer == "已运行 AGY 原生会话压缩"
+        assert ops_seen == [DeltaOp("已运行 AGY 原生会话压缩")]
+
+        # 3. commands_ready timeout: raises COMPACT_UNAVAILABLE, NEVER calls before_send or sends prompt.
+        sid_none = await backend.open_session(cli, plan, "s-no-cmds")
+        before_called = False
+
+        def mark_before():
+            nonlocal before_called
+            before_called = True
+
+        with pytest.raises(HubError) as no_cmd_exc:
+            await backend.run_turn(
+                cli, sid_none, "", compact=True, commands_timeout=0.05, before_send=mark_before
+            )
+        assert no_cmd_exc.value.code == "COMPACT_UNAVAILABLE"
+        assert not before_called
+
+        # 4. available_commands_update without compact: raises COMPACT_UNAVAILABLE, NEVER sends prompt.
+        sid_custom = await backend.open_session(cli, plan, "s-custom-no-compact")
+        with pytest.raises(HubError) as custom_exc:
+            await backend.run_turn(
+                cli, sid_custom, "", compact=True, commands_timeout=2.0, before_send=mark_before
+            )
+        assert custom_exc.value.code == "COMPACT_UNAVAILABLE"
+        assert not before_called
+
+        # 5. Manual `/compact` (compact=False) bypasses structured gate and passes verbatim (#27).
+        manual = await backend.run_turn(cli, sid_custom, "/compact", compact=False)
+        assert manual.answer == "ECHO:/compact"
+
+        # 6. Cancelled or failed structured compact MUST NOT fill success note.
+        sid_cancel = await backend.open_session(cli, plan, "s-cancel-compact")
+        res_cancel = await backend.run_turn(cli, sid_cancel, "", compact=True, commands_timeout=2.0)
+        assert res_cancel.status == "cancelled"
+        assert res_cancel.answer == ""
+
+        sid_fail = await backend.open_session(cli, plan, "s-fail-compact")
+        with pytest.raises(HubError) as fail_exc:
+            await backend.run_turn(cli, sid_fail, "", compact=True, commands_timeout=2.0)
+        assert fail_exc.value.code == "CLI_RPC_ERROR"
+
+        # 7. Cancel event fired mid-wait while blocked in wait_commands cancels cleanly without sending prompt.
+        sid_wait_cancel = await backend.open_session(cli, plan, "s-no-cmds")
+        cancel_ev = asyncio.Event()
+        wait_task = asyncio.create_task(
+            backend.run_turn(
+                cli,
+                sid_wait_cancel,
+                "",
+                compact=True,
+                commands_timeout=5.0,
+                cancel_event=cancel_ev,
+            )
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not wait_task.done()
+        cancel_ev.set()
+        with pytest.raises(asyncio.CancelledError):
+            await wait_task
+
+        # 8. Re-opening an already-cached session via open_session resets commands_ready so stale cache cannot pass.
+        ready_ev = cli.commands_ready(sid)
+        assert ready_ev.is_set()
+        # Fake server returns sessionId without sending new commands for s-with-compact on resume?
+        # Explicitly verify reset_commands clears both cache and ready event in place.
+        cli.reset_commands(sid)
+        assert not ready_ev.is_set()
+        assert cli.commands_for(sid) is None
+
+        sent = (await cli.request("debug/sent", {}))["prompts"]
+        # Verify s-no-cmds never received any prompt and s-custom-no-compact only got the manual call.
+        assert [p for p in sent if p[0] == "s-no-cmds"] == []
+        assert [p for p in sent if p[0] == "s-custom-no-compact"] == [
+            ["s-custom-no-compact", "/compact"]
+        ]
+
+
+async def test_codex_turn_strict_ownership_compact_claim_and_atomic_splice():
+    from agent_hub.logic.backends.base import DeltaOp, TraceSpliceOp
+    from agent_hub.logic.backends.codex import Turn
+
+    # 1. Compact claiming: ignores bare turn/completed, wrong threadId, empty id, and seen_turn_ids.
+    seen = {"t-old"}
+    claimed_ids = []
+    compact_turn = Turn("thr-1", seen_turn_ids=seen, on_turn_claimed=claimed_ids.append)
+    events = [
+        # Bare turn/completed before any claim must be ignored.
+        {
+            "method": "turn/completed",
+            "params": {"threadId": "thr-1", "turn": {"id": "t-old", "status": "completed"}},
+        },
+        # Wrong threadId must be ignored.
+        {"method": "turn/started", "params": {"threadId": "thr-other", "turn": {"id": "t-new"}}},
+        # Empty turn.id must be ignored.
+        {"method": "turn/started", "params": {"threadId": "thr-1", "turn": {"id": ""}}},
+        # Already-seen turn.id must be ignored.
+        {"method": "turn/started", "params": {"threadId": "thr-1", "turn": {"id": "t-old"}}},
+        # Fresh unseen turn.id matching threadId is claimed.
+        {"method": "turn/started", "params": {"threadId": "thr-1", "turn": {"id": "t-new"}}},
+        # Events from wrong thread or wrong turnId after claim are ignored.
+        {
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "thr-other",
+                "turnId": "t-new",
+                "itemId": "x1",
+                "delta": "WRONG_THR",
+            },
+        },
+        {
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "thr-1",
+                "turnId": "t-old",
+                "itemId": "x2",
+                "delta": "WRONG_TURN",
+            },
+        },
+        {
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": "thr-1",
+                "turnId": "t-new",
+                "itemId": "c1",
+                "delta": "compacted",
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {"threadId": "thr-1", "turn": {"id": "t-new", "status": "completed"}},
+        },
+    ]
+
+    class _FiniteQueueCli(_FakeQueueCli):
+        async def event(self):
+            if self.q.empty():
+                raise HubError("TEST_EOF", "Unexpectedly exhausted test event queue")
+            return await self.q.get()
+
+    status = await compact_turn.consume(_FiniteQueueCli(events))
+    assert status == "completed"
+    assert compact_turn.turn_id == "t-new"
+    assert claimed_ids == ["t-new"]
+    assert seen == {"t-old", "t-new"}
+    assert compact_turn.answer() == "compacted"
+
+    # 2. R4-2 atomic splice + answer on candidate switches: 甲 -> 乙 -> 乙 becomes commentary (甲 restores) -> 终.
+    r4_events = [
+        {
+            "method": "item/started",
+            "params": {
+                "threadId": "thr-1",
+                "turnId": "t1",
+                "item": {"type": "agentMessage", "id": "m1"},
+            },
+        },
+        {
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": "thr-1", "turnId": "t1", "itemId": "m1", "delta": "甲"},
+        },
+        {
+            "method": "item/started",
+            "params": {
+                "threadId": "thr-1",
+                "turnId": "t1",
+                "item": {"type": "agentMessage", "id": "m2"},
+            },
+        },
+        {
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": "thr-1", "turnId": "t1", "itemId": "m2", "delta": "乙"},
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thr-1",
+                "turnId": "t1",
+                "item": {"type": "agentMessage", "id": "m2", "text": "乙", "phase": "commentary"},
+            },
+        },
+        {
+            "method": "item/started",
+            "params": {
+                "threadId": "thr-1",
+                "turnId": "t1",
+                "item": {"type": "agentMessage", "id": "m3", "phase": "final_answer"},
+            },
+        },
+        {
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": "thr-1", "turnId": "t1", "itemId": "m3", "delta": "终"},
+        },
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": "thr-1",
+                "turnId": "t1",
+                "item": {"type": "agentMessage", "id": "m3", "text": "终", "phase": "final_answer"},
+            },
+        },
+        {
+            "method": "turn/completed",
+            "params": {"threadId": "thr-1", "turn": {"id": "t1", "status": "completed"}},
+        },
+    ]
+    t2 = Turn("thr-1", "t1")
+    op_batches = []
+    status2 = await t2.consume(
+        _FakeQueueCli(r4_events), on_ops=lambda batch: op_batches.append(batch)
+    )
+    assert status2 == "completed"
+    # Exactly 4 atomic step emissions (no separate split splice + answer frames).
+    assert len(op_batches) == 4
+    assert all(len(batch) == 1 for batch in op_batches)
+    ops = [batch[0] for batch in op_batches]
+    assert ops[0] == DeltaOp("甲")
+    assert isinstance(ops[1], TraceSpliceOp) and ops[1].answer == "乙"
+    assert (ops[1].index, ops[1].delete_count) == (0, 0)
+    assert ops[1].entries[0]["id"] == "m1" and ops[1].entries[0]["output"] == "甲"
+    assert isinstance(ops[2], TraceSpliceOp) and ops[2].answer == "甲"
+    assert (ops[2].index, ops[2].delete_count) == (0, 1)
+    assert ops[2].entries[0]["id"] == "m2" and ops[2].entries[0]["output"] == "乙"
+    assert isinstance(ops[3], TraceSpliceOp) and ops[3].answer == "终"
+    assert (ops[3].index, ops[3].delete_count) == (0, 0)
+    assert ops[3].entries[0]["id"] == "m1" and ops[3].entries[0]["output"] == "甲"
+
+    folded_ans, folded_trace, frames = _fold_projection_ops(ops)
+    assert folded_ans == t2.answer() == "终"
+    assert folded_trace == t2.trace
+    # Verify NO intermediate frame ever shows duplicate [甲, 甲].
+    for frame_ans, frame_trace in frames:
+        assert not (frame_ans == "甲" and any(e.get("output") == "甲" for e in frame_trace))
+
+    # 3. Failed turn with turn/completed.items backfill flushes final ops BEFORE raising TURN_FAILED.
+    fail_ops = []
+    t_fail = Turn("thr-1", "t-fail")
+    with pytest.raises(HubError) as fail_exc:
+        await t_fail.consume(
+            _FakeQueueCli(
+                [
+                    {
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr-1",
+                            "turn": {
+                                "id": "t-fail",
+                                "status": "failed",
+                                "error": {"message": "upstream err"},
+                                "items": [
+                                    {
+                                        "type": "agentMessage",
+                                        "id": "f1",
+                                        "text": "partial-before-fail",
+                                    }
+                                ],
+                            },
+                        },
+                    }
+                ]
+            ),
+            on_ops=fail_ops.extend,
+        )
+    assert fail_exc.value.code == "TURN_FAILED"
+    assert fail_ops == [DeltaOp("partial-before-fail")]
+    assert t_fail.answer() == "partial-before-fail"
+
+
+async def test_codex_resident_two_turns_separate_bind_and_launch_config(paths, monkeypatch):
+    import sys
+
+    from agent_hub.logic.backends.rpc import Rpc
+    from agent_hub.logic.tool_policy import Plan
+
+    codex_home = paths.project / "fake-codex-home"
+    codex_home.mkdir()
+    auth_file = codex_home / "auth.json"
+    auth_file.write_text('{"token":"v1"}')
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    driver = paths.project / "fake_resident_codex.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "turn_n = 0",
+                "def emit(obj):",
+                "    sys.stdout.write(json.dumps(obj) + '\\n')",
+                "    sys.stdout.flush()",
+                "for raw in sys.stdin:",
+                "    msg = json.loads(raw)",
+                "    method = msg.get('method')",
+                "    mid = msg.get('id')",
+                "    params = msg.get('params') or {}",
+                "    if method == 'initialize':",
+                "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif method == 'initialized':",
+                "        pass",
+                "    elif method == 'thread/start':",
+                "        emit({'id': mid, 'result': {'thread': {'id': 'thr-res-1'}, 'sandbox': {'type': 'readOnly'}, 'cwd': params['cwd']}})",
+                "    elif method == 'thread/resume':",
+                "        emit({'id': mid, 'error': {'code': -32000, 'message': 'thread gone'}})",
+                "    elif method == 'turn/start':",
+                "        turn_n += 1",
+                "        tid = f'nt-{turn_n}'",
+                "        text = params['input'][0]['text']",
+                "        # Emit response and notifications on the same resident process.",
+                "        emit({'id': mid, 'result': {'turn': {'id': tid}}})",
+                "        emit({'method': 'turn/started', 'params': {'threadId': 'thr-res-1', 'turn': {'id': tid}}})",
+                "        emit({'method': 'item/agentMessage/delta', 'params': {'threadId': 'thr-res-1', 'turnId': tid, 'itemId': f'm-{turn_n}', 'delta': f'R:{text}'}})",
+                "        emit({'method': 'turn/completed', 'params': {'threadId': 'thr-res-1', 'turn': {'id': tid, 'status': 'completed'}}})",
+                "    elif method == 'thread/compact/start':",
+                "        emit({'id': mid, 'result': {}})",
+                "        # Inject stale/foreign turn/started before the real compact turn.",
+                "        emit({'method': 'turn/started', 'params': {'threadId': 'thr-res-1', 'turn': {'id': 'nt-2'}}})",
+                "        emit({'method': 'turn/started', 'params': {'threadId': 'thr-other', 'turn': {'id': 'nt-99'}}})",
+                "        emit({'method': 'turn/started', 'params': {'threadId': 'thr-res-1', 'turn': {'id': 'nt-3'}}})",
+                "        emit({'method': 'turn/completed', 'params': {'threadId': 'thr-res-1', 'turn': {'id': 'nt-3', 'status': 'completed'}}})",
+            ]
+        )
+    )
+
+    plan1 = Plan(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5",
+        effort="medium",
+        native=["web_search"],
+        servers={"s1": {"command": "echo", "enabled_tools": ["a", "b"]}},
+        mcp_only=False,
+        custom=False,
+    )
+    plan2 = Plan(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5",
+        effort="medium",
+        native=["web_search"],
+        servers={"s1": {"command": "echo", "enabled_tools": ["a"]}},
+        mcp_only=False,
+        custom=False,
+    )
+
+    backend = Codex(paths, "agt-codex")
+    cfg1 = backend.launch_config(plan1, None)
+    cfg2 = backend.launch_config(plan2, None)
+    assert cfg1 != cfg2
+    assert cfg1 != backend.launch_config(plan1, "thr-res-1")
+    # Changing auth.json mtime/inode changes launch_config.
+    auth_file.unlink()
+    auth_file.write_text('{"token":"v2"}')
+    assert backend.launch_config(plan1, None) != cfg1
+
+    profile, _ = backend.prepare_home()
+    async with Rpc(
+        [sys.executable, str(driver)],
+        str(paths.project),
+        backend._env_for(profile),
+        resident=True,
+    ) as cli:
+        pid = cli.proc.pid
+        bound_sessions = []
+        bound_turns = []
+        seen_turns: set[str] = set()
+
+        # Resume CLI_RPC_ERROR maps to SESSION_RESUME_FAILED.
+        with pytest.raises(HubError) as res_exc:
+            await backend.open_thread(cli, plan1, "thr-missing")
+        assert res_exc.value.code == "SESSION_RESUME_FAILED"
+
+        tid = await backend.open_thread(cli, plan1, None, bind_session=bound_sessions.append)
+        assert tid == "thr-res-1"
+        assert bound_sessions == ["thr-res-1"]
+
+        r1 = await backend.run_turn(
+            cli, tid, plan1, "hello", seen_turn_ids=seen_turns, bind_turn=bound_turns.append
+        )
+        r2 = await backend.run_turn(
+            cli, tid, plan1, "again", seen_turn_ids=seen_turns, bind_turn=bound_turns.append
+        )
+        r3 = await backend.run_turn(
+            cli,
+            tid,
+            plan1,
+            "",
+            compact=True,
+            seen_turn_ids=seen_turns,
+            bind_turn=bound_turns.append,
+        )
+        assert cli.proc.pid == pid
+        assert (r1.answer, r2.answer, r3.status) == ("R:hello", "R:again", "completed")
+        # Session bound once; EVERY turn (including Turn 2 and compact Turn 3) binds its own native_turn.
+        assert bound_sessions == ["thr-res-1"]
+        assert bound_turns == ["nt-1", "nt-2", "nt-3"]
+        assert seen_turns == {"nt-1", "nt-2", "nt-3"}

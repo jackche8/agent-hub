@@ -20,6 +20,27 @@ def trace_id(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+@dataclass(frozen=True)
+class DeltaOp:
+    delta: str
+
+
+@dataclass(frozen=True)
+class AnswerOp:
+    answer: str
+
+
+@dataclass(frozen=True)
+class TraceSpliceOp:
+    index: int
+    delete_count: int
+    entries: list[Object]
+    answer: str | None = None
+
+
+type ProjectionOp = DeltaOp | AnswerOp | TraceSpliceOp
+
+
 @dataclass
 class Result:
     status: str

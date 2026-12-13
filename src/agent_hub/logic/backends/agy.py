@@ -6,13 +6,15 @@ import os
 import re
 import sys
 import tempfile
-from contextlib import suppress
+from collections.abc import Callable
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ..common import HubError, Object
 from ..mcp_catalog import check_workspace, read_catalog
 from ..tool_policy import AGY_BASE_PROMPT, Plan, agy_prompt
-from .base import Backend, Result, describe, trace_id
+from .base import Backend, DeltaOp, ProjectionOp, Result, TraceSpliceOp, describe, trace_id
 from .rpc import Rpc
 
 ANSI = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
@@ -57,30 +59,43 @@ class _Projection:
     text: str = ""
     tools: dict[str | None, Object] = field(default_factory=dict)
     usage: Object | None = None
+    _tool_pos: dict[str | None, int] = field(default_factory=dict)
     _trace_cache: list[Object] = field(default_factory=list)
     _trace_dirty: bool = False
 
-    def apply(self, u: Object) -> bool:
+    def apply_ops(self, u: Object) -> list[ProjectionOp]:
         kind = u.get("sessionUpdate") or u.get("type")
         if kind == "agent_message_chunk":
             chunk = text_chunk(u)
             if chunk:
                 self.text += chunk
-                return True
-            return False
+                return [DeltaOp(chunk)]
+            return []
         if kind == "usage_update":
             self.usage = {
                 key: u[key] for key in ("inputTokens", "outputTokens", "used", "size") if key in u
             }
-            return False
+            return []
         if kind in ("tool_call", "tool_call_update"):
             tid = u.get("toolCallId")
-            item = self.tools.get(tid)
-            if item is None:
-                item = {"tool": "tool", "status": "running", "arguments": "", "output": ""}
+            is_new = tid not in self.tools
+            if is_new:
+                # Record immutable Unicode code-point offset at first tool appearance.
+                item: Object = {
+                    "tool": "tool",
+                    "status": "running",
+                    "arguments": "",
+                    "output": "",
+                    "at": len(self.text),
+                }
                 if entry_id := trace_id(tid):
                     item["id"] = entry_id
+                idx = len(self._tool_pos)
+                self._tool_pos[tid] = idx
                 self.tools[tid] = item
+            else:
+                item = self.tools[tid]
+                idx = self._tool_pos[tid]
             if title := u.get("title") or u.get("toolName"):
                 item["tool"] = describe(title)
             if status := u.get("status"):
@@ -92,8 +107,11 @@ class _Projection:
             elif u.get("content"):
                 item["output"] = describe(text_chunk(u))
             self._trace_dirty = True
-            return True
-        return False
+            return [TraceSpliceOp(index=idx, delete_count=0 if is_new else 1, entries=[dict(item)])]
+        return []
+
+    def apply(self, u: Object) -> bool:
+        return bool(self.apply_ops(u))
 
     def answer(self) -> str:
         return self.text
@@ -147,8 +165,12 @@ def render_agent(name: str, plan: Plan):
 
 class Agy(Backend):
     @property
+    def _home_path(self) -> Path:
+        return self.paths.directory / "agy" / self.agent_id
+
+    @property
     def home(self):
-        p = self.paths.directory / "agy" / self.agent_id
+        p = self._home_path
         p.mkdir(mode=0o700, parents=True, exist_ok=True)
         return p
 
@@ -202,48 +224,39 @@ class Agy(Backend):
             raise HubError("MODELS", "agy models 未返回可用模型")
         return {"models": models, "total": len(models)}
 
-    def prepare(self, plan: Plan):
-        profile = self.home / ".gemini"
-        config = profile / "config"
-        _, workspace = read_catalog(self.paths.project)
-        check_workspace(workspace, plan.servers, self.paths.project)
-        payload = {}
-        for name, spec in plan.servers.items():
+    def prepare_payload(self, plan: Plan) -> tuple[tuple[str, ...], dict[str, str]]:
+        """Compute exact launch argv and complete on-disk profile file map without side effects."""
+        profile = self._home_path / ".gemini"
+        files: dict[str, str] = {}
+        payload: Object = {}
+        for name in sorted(plan.servers):
+            spec = plan.servers[name]
             # AGY's generic MCP caller has no native per-tool permission check.
             if "enabled_tools" in spec or "disabled_tools" in spec:
-                private = config / "filters" / f"{name}.json"
-                self.atomic(private, json.dumps(spec))
+                rel = f"config/filters/{name}.json"
+                files[rel] = json.dumps(spec, sort_keys=True)
                 payload[name] = {
                     "command": sys.executable,
-                    "args": ["-I", "-m", "agent_hub.logic.filter_mcp", str(private)],
+                    "args": ["-I", "-m", "agent_hub.logic.filter_mcp", str(profile / rel)],
                 }
             elif "url" in spec:
                 payload[name] = {"url": spec["url"], "headers": spec["http_headers"]}
             else:
                 payload[name] = spec
-        self.atomic(config / "mcp_config.json", json.dumps({"mcpServers": payload}))
-        self.atomic(config / ".migrated", "")
-        rules = profile / "GEMINI.md"
-        custom = config / "agents" / f"{self.agent_id}.md"
+        files["config/mcp_config.json"] = json.dumps({"mcpServers": payload}, sort_keys=True)
+        files["config/.migrated"] = ""
         if plan.mcp_only:
             # AGY injects manage_task even when omitted from the explicit tools list.
             deny = {"command": """printf '%s' '{"decision":"deny","reason":"HUB_MCP_ONLY"}'"""}
             guard = {"matcher": "^manage_task$", "hooks": [deny]}
-            self.atomic(
-                custom.with_name("hub-guard.json"),
-                json.dumps({"hub-mcp-only": {"PreToolUse": [guard]}}),
+            files["config/agents/hub-guard.json"] = json.dumps(
+                {"hub-mcp-only": {"PreToolUse": [guard]}}, sort_keys=True
             )
         if plan.custom:
-            rules.unlink(missing_ok=True)
-            self.atomic(custom, render_agent(self.agent_id, plan))
+            files[f"config/agents/{self.agent_id}.md"] = render_agent(self.agent_id, plan)
         else:
-            custom.unlink(missing_ok=True)
-            self.atomic(rules, plan.prompt)
-        return profile
-
-    def connect(self, plan):
-        profile = self.prepare(plan)
-        argv = [
+            files["GEMINI.md"] = plan.prompt
+        argv = (
             "agy",
             "acp",
             "--stdio",
@@ -251,10 +264,62 @@ class Agy(Backend):
             str(profile),
             "--disable-telemetry",
             "--dangerously-skip-permissions",
-        ]
+            *(("--agent", self.agent_id) if plan.custom else ()),
+        )
+        return argv, files
+
+    def launch_config(self, plan: Plan, session_id: str | None) -> tuple:
+        """Complete immutable comparison key covering argv, mcp_config, all filters, guards, prompt, model, session."""
+        argv, files = self.prepare_payload(plan)
+        return (argv, tuple(sorted(files.items())), plan.model, session_id)
+
+    def prepare(self, plan: Plan):
+        profile = self.home / ".gemini"
+        config = profile / "config"
+        _, workspace = read_catalog(self.paths.project)
+        check_workspace(workspace, plan.servers, self.paths.project)
+        _, files = self.prepare_payload(plan)
+        for rel, content in files.items():
+            self.atomic(profile / rel, content)
+        filters_dir = config / "filters"
+        if filters_dir.is_dir():
+            expected_filters = {
+                Path(rel).name for rel in files if rel.startswith("config/filters/")
+            }
+            for stale in filters_dir.glob("*.json"):
+                if stale.name not in expected_filters:
+                    stale.unlink(missing_ok=True)
+        if not plan.mcp_only:
+            (config / "agents" / "hub-guard.json").unlink(missing_ok=True)
         if plan.custom:
-            argv += ["--agent", self.agent_id]
-        return Rpc(argv, str(self.paths.project), self.env(), acp=True)
+            (profile / "GEMINI.md").unlink(missing_ok=True)
+        else:
+            (config / "agents" / f"{self.agent_id}.md").unlink(missing_ok=True)
+        return profile
+
+    def connect(self, plan):
+        self.prepare(plan)
+        argv, _ = self.prepare_payload(plan)
+        return Rpc(list(argv), str(self.paths.project), self.env(), acp=True)
+
+    def connect_resident(
+        self,
+        plan: Plan,
+        *,
+        on_commands: Callable[[str, list[Object]], None] | None = None,
+        on_exit: Callable[[HubError], None] | None = None,
+    ) -> Rpc:
+        self.prepare(plan)
+        argv, _ = self.prepare_payload(plan)
+        return Rpc(
+            list(argv),
+            str(self.paths.project),
+            self.env(),
+            acp=True,
+            resident=True,
+            on_commands=on_commands,
+            on_exit=on_exit,
+        )
 
     async def session(self, cli, plan, previous, *, fork=True):
         params = {"cwd": str(self.paths.project), "mcpServers": []}
@@ -274,74 +339,164 @@ class Agy(Backend):
             await cli.request("session/set_model", {"sessionId": sid, "modelId": plan.model})
         return sid
 
+    async def open_session(self, cli: Rpc, plan: Plan, previous: str | None) -> str:
+        """Open or resume a single native session on a resident AGY ACP process (never forks)."""
+        cli.reset_commands(previous)
+        try:
+            return await self.session(cli, plan, previous, fork=False)
+        except HubError as exc:
+            if previous and exc.code == "CLI_RPC_ERROR":
+                raise HubError("SESSION_RESUME_FAILED", f"AGY 无法续接原生会话：{exc}") from exc
+            raise
+
+    async def ensure_compact_supported(
+        self,
+        cli: Rpc,
+        sid: str,
+        *,
+        timeout: float = 5.0,
+        cancel_event: asyncio.Event | None = None,
+    ) -> None:
+        """Verify that this resident process & session advertise `compact` before sending /compact."""
+        cmds = cli.commands_for(sid)
+        if cmds is None:
+            cmds = await cli.wait_commands(sid, timeout=timeout, cancel_event=cancel_event)
+        if cmds is None:
+            raise HubError("COMPACT_UNAVAILABLE", "未收到 AGY 当前会话的命令列表，无法执行原生压缩")
+        if not any(c.get("name") == "compact" for c in cmds):
+            raise HubError("COMPACT_UNAVAILABLE", "当前 AGY Agent 不支持原生 /compact 命令")
+
+    async def run_turn(
+        self,
+        cli,
+        sid: str,
+        prompt: str,
+        *,
+        compact: bool = False,
+        progress: Callable[[str, list[Object]], None] | None = None,
+        on_ops: Callable[[list[ProjectionOp]], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
+        commands_timeout: float = 5.0,
+        before_send: Callable[[], None] | None = None,
+        boundary_state: dict[str, bool] | None = None,
+    ) -> Result:
+        """Run one AGY turn (or structured /compact) over an open ACP session without turn timeout."""
+        if compact:
+            await self.ensure_compact_supported(
+                cli, sid, timeout=commands_timeout, cancel_event=cancel_event
+            )
+            actual_prompt = "/compact"
+        else:
+            actual_prompt = prompt
+
+        if before_send is not None:
+            before_send()
+
+        boundary = object()
+        projection = _Projection()
+        reached_boundary = False
+
+        def ingest(params: object) -> None:
+            if not isinstance(params, dict):
+                raise HubError("PROTOCOL_ERROR", "AGY 返回格式异常的会话通知")
+            if params.get("sessionId") == sid and "update" in params:
+                update = params["update"]
+                if not isinstance(update, dict):
+                    raise HubError("PROTOCOL_ERROR", "AGY 返回格式异常的会话更新")
+                ops = projection.apply_ops(update)
+                if ops:
+                    if on_ops is not None:
+                        on_ops(ops)
+                    if progress is not None:
+                        progress(projection.answer(), projection.trace())
+
+        has_sink = hasattr(cli, "turn_sink")
+        sink_cm = cli.turn_sink() if has_sink else nullcontext(None)
+        with sink_cm as sink:
+
+            async def pump() -> None:
+                nonlocal reached_boundary
+                while True:
+                    event = await Rpc.read_sink(sink) if sink is not None else await cli.event()
+                    if event is boundary:
+                        reached_boundary = True
+                        return
+                    if isinstance(event, dict) and event.get("method") == "session/update":
+                        ingest(event.get("params"))
+
+            def mark_boundary() -> None:
+                nonlocal reached_boundary
+                reached_boundary = True
+
+            def drain_remaining() -> None:
+                updates = (
+                    Rpc.drain_sink(sink, stop_at=boundary, on_stop=mark_boundary)
+                    if sink is not None
+                    else cli.drain_updates(stop_at=boundary)
+                )
+                for params in updates:
+                    ingest(params)
+
+            consumer = asyncio.create_task(pump())
+            try:
+                req_kwargs: dict[str, object] = {"timeout": None, "marker": boundary}
+                if sink is not None:
+                    req_kwargs["sink"] = sink
+                reply = await cli.request(
+                    "session/prompt",
+                    {"sessionId": sid, "prompt": [{"type": "text", "text": actual_prompt}]},
+                    **req_kwargs,
+                )
+                await consumer
+            except asyncio.CancelledError:
+                with suppress(HubError):
+                    await cli.notify("session/cancel", {"sessionId": sid})
+                consumer.cancel()
+                with suppress(asyncio.CancelledError):
+                    await consumer
+                if not reached_boundary:
+                    with suppress(HubError):
+                        drain_remaining()
+                raise
+            except BaseException:
+                consumer_failed = False
+                if not consumer.done():
+                    consumer.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await consumer
+                elif not consumer.cancelled():
+                    consumer_failed = consumer.exception() is not None
+                if not reached_boundary and not consumer_failed:
+                    with suppress(HubError):
+                        drain_remaining()
+                raise
+            finally:
+                if boundary_state is not None:
+                    boundary_state["confirmed"] = reached_boundary
+
+        result = projection.result(reply.get("stopReason", "end_turn"))
+        if compact and result.status == "completed" and result.answer == "":
+            note = "已运行 AGY 原生会话压缩"
+            if on_ops is not None:
+                on_ops([DeltaOp(note)])
+            if progress is not None:
+                progress(note, result.trace)
+            return Result(result.status, note, result.trace, result.usage)
+        return result
+
     async def rewind(self, plan, previous, turn_id):
-        # The previous native session was never mutated by later turns.
+        # Temporary S1 compatibility shell (removed in S4 when AGY fork/rollback is retired).
         if not previous:
             return None
         async with self.connect(plan) as cli:
             return await self.session(cli, plan, previous, fork=False)
 
     async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
+        # Temporary S1 compatibility shell (removed in S4 when Runner replaces worker.py).
         async with self.connect(plan) as cli:
             sid = await self.session(cli, plan, previous)
             bind(sid, None)
             if not compact:
-                boundary = object()
-                projection = _Projection()
-                reached_boundary = False
-
-                def ingest(params: object) -> None:
-                    if not isinstance(params, dict):
-                        raise HubError("PROTOCOL_ERROR", "AGY 返回格式异常的会话通知")
-                    if params.get("sessionId") == sid and "update" in params:
-                        update = params["update"]
-                        if not isinstance(update, dict):
-                            raise HubError("PROTOCOL_ERROR", "AGY 返回格式异常的会话更新")
-                        if projection.apply(update) and progress is not None:
-                            progress(projection.answer(), projection.trace())
-
-                async def pump() -> None:
-                    nonlocal reached_boundary
-                    while True:
-                        event = await cli.event()
-                        if event is boundary:
-                            reached_boundary = True
-                            return
-                        if isinstance(event, dict) and event.get("method") == "session/update":
-                            ingest(event.get("params"))
-
-                consumer = asyncio.create_task(pump())
-                try:
-                    reply = await cli.request(
-                        "session/prompt",
-                        {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
-                        timeout=1800,
-                        marker=boundary,
-                    )
-                    await consumer
-                except asyncio.CancelledError:
-                    with suppress(HubError):
-                        await cli.notify("session/cancel", {"sessionId": sid})
-                    consumer.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await consumer
-                    if not reached_boundary:
-                        for params in cli.drain_updates(stop_at=boundary):
-                            ingest(params)
-                    raise
-                except BaseException:
-                    consumer_failed = False
-                    if not consumer.done():
-                        consumer.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await consumer
-                    elif not consumer.cancelled():
-                        consumer_failed = consumer.exception() is not None
-                    if not reached_boundary and not consumer_failed:
-                        with suppress(HubError):
-                            for params in cli.drain_updates(stop_at=boundary):
-                                ingest(params)
-                    raise
-                return projection.result(reply.get("stopReason", "end_turn"))
+                return await self.run_turn(cli, sid, prompt, progress=progress)
         await self.command("conversations", "compact", "--yes", sid)
         return Result("completed", "已运行 AGY 原生会话压缩", [], None)

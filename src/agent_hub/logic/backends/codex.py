@@ -4,13 +4,22 @@ import asyncio
 import json
 import os
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..common import HubError, Object
 from ..tool_policy import Plan
-from .base import Backend, Result, describe, trace_id
+from .base import (
+    AnswerOp,
+    Backend,
+    DeltaOp,
+    ProjectionOp,
+    Result,
+    TraceSpliceOp,
+    describe,
+    trace_id,
+)
 from .rpc import Rpc
 
 type _Slot = str | tuple[str, ...]
@@ -89,6 +98,23 @@ def _tool_entry(item: Object, *, started: bool, previous: Object | None = None) 
     return entry
 
 
+def _diff_trace_splice(
+    old: list[Object], new: list[Object]
+) -> tuple[int, int, list[Object]] | None:
+    if old == new:
+        return None
+    start = 0
+    limit = min(len(old), len(new))
+    while start < limit and old[start] == new[start]:
+        start += 1
+    old_end = len(old)
+    new_end = len(new)
+    while old_end > start and new_end > start and old[old_end - 1] == new[new_end - 1]:
+        old_end -= 1
+        new_end -= 1
+    return start, old_end - start, [dict(e) for e in new[start:new_end]]
+
+
 @dataclass
 class _Message:
     key: str
@@ -106,6 +132,8 @@ class Turn:
     turn_id: str | None = None
     usage: Object | None = None
     error: str = ""
+    seen_turn_ids: set[str] | None = None
+    on_turn_claimed: Callable[[str], None] | None = None
     _seq: int = 0
     _tools: list[tuple[int, Object]] = field(default_factory=list)
     _tool_index: dict[str, int] = field(default_factory=dict)
@@ -116,6 +144,9 @@ class Turn:
     _messages: dict[str, _Message] = field(default_factory=dict)
     _completed_ids: set[str] = field(default_factory=set)
     _candidate: _Message | None = None
+    _emitted_answer: str = ""
+    _emitted_trace: list[Object] = field(default_factory=list)
+    _failure: str = ""
 
     def _next_seq(self) -> int:
         self._seq += 1
@@ -314,57 +345,127 @@ class Turn:
     def answer(self) -> str:
         return self._candidate.text if self._candidate is not None else ""
 
+    def _emit_ops(self) -> list[ProjectionOp]:
+        """Compute minimal incremental ops since last emission; bundle trace+answer atomically."""
+        new_ans = self.answer()
+        ans_changed = new_ans != self._emitted_answer
+        splice: tuple[int, int, list[Object]] | None = None
+        if self._trace_dirty:
+            new_trace = self.trace
+            splice = _diff_trace_splice(self._emitted_trace, new_trace)
+            self._emitted_trace = [dict(e) for e in new_trace]
+        if splice is not None:
+            index, delete_count, entries = splice
+            self._emitted_answer = new_ans
+            return [
+                TraceSpliceOp(
+                    index=index,
+                    delete_count=delete_count,
+                    entries=entries,
+                    answer=new_ans if ans_changed else None,
+                )
+            ]
+        if ans_changed:
+            old_ans = self._emitted_answer
+            self._emitted_answer = new_ans
+            if new_ans.startswith(old_ans):
+                return [DeltaOp(new_ans[len(old_ans) :])]
+            return [AnswerOp(new_ans)]
+        return []
+
+    def apply_event(self, event: object) -> tuple[str | None, list[ProjectionOp]]:
+        """Process one Codex notification under strict threadId + turnId ownership."""
+        if not isinstance(event, dict):
+            return None, []
+        method = event.get("method")
+        params = event.get("params")
+        if not isinstance(method, str) or not isinstance(params, dict):
+            return None, []
+        if params.get("threadId") != self.thread_id:
+            return None, []
+        turn = params.get("turn")
+        turn_obj = turn if isinstance(turn, dict) else {}
+
+        if not self.turn_id:
+            # thread/compact/start returns {}. Claim ONLY a fresh turn/started matching this threadId.
+            if method != "turn/started":
+                return None, []
+            claimed = turn_obj.get("id")
+            if not isinstance(claimed, str) or not claimed:
+                return None, []
+            if self.seen_turn_ids is not None and claimed in self.seen_turn_ids:
+                return None, []
+            self.turn_id = claimed
+            if self.seen_turn_ids is not None:
+                self.seen_turn_ids.add(claimed)
+            if self.on_turn_claimed is not None:
+                self.on_turn_claimed(claimed)
+            return None, []
+
+        current = params.get("turnId") or turn_obj.get("id")
+        if current != self.turn_id:
+            return None, []
+
+        if method == "item/started":
+            self.started(params["item"])
+            return None, self._emit_ops()
+        if method == "item/agentMessage/delta":
+            self.delta(params["itemId"], params["delta"])
+            return None, self._emit_ops()
+        if method == "item/completed":
+            self.item(params["item"])
+            return None, self._emit_ops()
+        if method == "thread/tokenUsage/updated":
+            self.usage = params["tokenUsage"].get("last")
+            return None, []
+        if method == "error" and not params.get("willRetry"):
+            self.error = str((params.get("error") or {}).get("message") or "")
+            return None, []
+        if method == "turn/completed":
+            status = turn_obj.get("status")
+            interrupted = status == "interrupted"
+            if not (
+                self._candidate is not None
+                and self._candidate.phase == "final_answer"
+                and self._candidate.completed
+            ):
+                for item in turn_obj.get("items", []):
+                    if item.get("type") == "agentMessage":
+                        iid = item.get("id")
+                        if iid and iid in self._completed_ids:
+                            continue
+                        self.item(item, preserve_longer=interrupted)
+            final_ops = self._emit_ops()
+            if status == "interrupted":
+                return "cancelled", final_ops
+            if status == "completed":
+                return "completed", final_ops
+            self._failure = str(
+                (turn_obj.get("error") or {}).get("message") or self.error or "Codex turn failed."
+            )
+            return "failed", final_ops
+        return None, []
+
     async def consume(
-        self, cli: Rpc, progress: Callable[[str, list[Object]], None] | None = None
+        self,
+        cli,
+        progress: Callable[[str, list[Object]], None] | None = None,
+        *,
+        on_ops: Callable[[list[ProjectionOp]], None] | None = None,
+        sink: asyncio.Queue[object] | None = None,
     ) -> str:
         while True:
-            event = await cli.event()
-            if not isinstance(event, dict):
-                continue
-            method, params = event["method"], event["params"]
-            if params.get("threadId") != self.thread_id:
-                continue
-            turn = params.get("turn") or {}
-            current = params.get("turnId") or turn.get("id")
-            if not self.turn_id and method in {"turn/started", "turn/completed"}:
-                self.turn_id = current  # thread/compact/start returns an empty acknowledgement.
-            if not self.turn_id or self.turn_id != current:
-                continue
-            changed = False
-            if method == "item/started":
-                changed = self.started(params["item"])
-            elif method == "item/agentMessage/delta":
-                changed = self.delta(params["itemId"], params["delta"])
-            elif method == "item/completed":
-                changed = self.item(params["item"])
-            elif method == "thread/tokenUsage/updated":
-                self.usage = params["tokenUsage"].get("last")
-            elif method == "error" and not params.get("willRetry"):
-                self.error = str((params.get("error") or {}).get("message") or "")
-            elif method == "turn/completed":
-                status = turn.get("status")
-                interrupted = status == "interrupted"
-                if not (
-                    self._candidate is not None
-                    and self._candidate.phase == "final_answer"
-                    and self._candidate.completed
-                ):
-                    for item in turn.get("items", []):
-                        if item.get("type") == "agentMessage":
-                            iid = item.get("id")
-                            if iid and iid in self._completed_ids:
-                                continue
-                            self.item(item, preserve_longer=interrupted)
-                if status == "interrupted":
-                    return "cancelled"
-                if status == "completed":
-                    return "completed"
-                reason = (
-                    (turn.get("error") or {}).get("message") or self.error or "Codex turn failed."
-                )
-                raise HubError("TURN_FAILED", str(reason))
-            if changed and progress is not None:
-                progress(self.answer(), self.trace)
+            event = await Rpc.read_sink(sink) if sink is not None else await cli.event()
+            terminal, ops = self.apply_event(event)
+            if ops:
+                if on_ops is not None:
+                    on_ops(ops)
+                if progress is not None:
+                    progress(self.answer(), self.trace)
+            if terminal == "failed":
+                raise HubError("TURN_FAILED", self._failure or "Codex turn failed.")
+            if terminal is not None:
+                return terminal
 
     async def interrupt(self, cli: Rpc) -> None:
         if self.turn_id:
@@ -380,16 +481,42 @@ class Turn:
 
 
 class Codex(Backend):
-    def connect(self):
+    def _auth_source(self) -> Path:
+        return Path(os.getenv("CODEX_HOME", Path.home() / ".codex"))
+
+    def auth_version(self) -> str | None:
+        auth = self._auth_source() / "auth.json"
+        if not auth.is_file():
+            return None
+        stat = auth.stat()
+        return f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}"
+
+    def launch_config(
+        self,
+        plan: Plan,
+        session_id: str | None,
+        *,
+        auth_version: object = _MISSING,
+    ) -> tuple[str, str | None, str | None]:
+        """Complete immutable comparison key covering codex_params, login source version, and session."""
+        ver = self.auth_version() if auth_version is _MISSING else auth_version
+        return (
+            json.dumps(plan.codex_params(), sort_keys=True),
+            ver if isinstance(ver, str) else None,
+            session_id,
+        )
+
+    def prepare_home(self) -> tuple[Path, str | None]:
         profile = self.paths.directory / "codex"
         profile.mkdir(mode=0o700, exist_ok=True)
         # Never import project-level .codex settings or persist into the login source.
-        source = Path(os.getenv("CODEX_HOME", Path.home() / ".codex"))
+        source = self._auth_source()
         if source.resolve() == profile.resolve():
             raise HubError("INVALID_PROFILE", "CODEX_HOME 必须与 Hub 私有设置目录分开")
         auth = source / "auth.json"
         local = profile / "auth.json"
         stamp = profile / ".login-source"
+        version: str | None = None
         if auth.is_file():
             # Refresh only on a change at the login source. The CLI can rotate the private copy.
             stat = auth.stat()
@@ -410,9 +537,30 @@ class Codex(Backend):
             for p in sorted(roots)
         )
         self.atomic(profile / "config.toml", content)
+        return profile, version
+
+    def _env_for(self, profile: Path) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("CODEX_")}
         env.update(CODEX_HOME=str(profile), AGENT_HUB_CHILD="1")
-        return Rpc(["codex", "app-server", "--listen", "stdio://"], str(cwd), env)
+        return env
+
+    def connect(self):
+        profile, _ = self.prepare_home()
+        return Rpc(
+            ["codex", "app-server", "--listen", "stdio://"],
+            str(self.paths.project),
+            self._env_for(profile),
+        )
+
+    def connect_resident(self, *, on_exit: Callable[[HubError], None] | None = None) -> Rpc:
+        profile, _ = self.prepare_home()
+        return Rpc(
+            ["codex", "app-server", "--listen", "stdio://"],
+            str(self.paths.project),
+            self._env_for(profile),
+            resident=True,
+            on_exit=on_exit,
+        )
 
     async def thread(
         self,
@@ -450,6 +598,66 @@ class Codex(Backend):
             raise HubError("PROJECT_SCOPE", "Codex 返回其他项目目录")
         return tid
 
+    async def open_thread(
+        self,
+        cli: Rpc,
+        plan: Plan,
+        previous: str | None = None,
+        *,
+        bind_session: Callable[[str], None] | None = None,
+    ) -> str:
+        """Open or resume a Codex thread on a resident process; binds session ID separately from turns."""
+        try:
+            tid = await self.thread(cli, plan, previous)
+        except HubError as exc:
+            if previous and exc.code == "CLI_RPC_ERROR":
+                raise HubError("SESSION_RESUME_FAILED", f"Codex 无法续接原生会话：{exc}") from exc
+            raise
+        if not previous and bind_session is not None:
+            bind_session(tid)
+        return tid
+
+    async def run_turn(
+        self,
+        cli,
+        tid: str,
+        plan: Plan,
+        prompt: str,
+        *,
+        compact: bool = False,
+        seen_turn_ids: set[str] | None = None,
+        bind_turn: Callable[[str], None] | None = None,
+        progress: Callable[[str, list[Object]], None] | None = None,
+        on_ops: Callable[[list[ProjectionOp]], None] | None = None,
+        before_send: Callable[[], None] | None = None,
+    ) -> Result:
+        """Run one Codex turn or compact on a resident thread; binds native_turn per turn."""
+        if before_send is not None:
+            before_send()
+        has_sink = hasattr(cli, "turn_sink")
+        sink_cm = cli.turn_sink() if has_sink else nullcontext(None)
+        with sink_cm as sink:
+            turn = Turn(tid, seen_turn_ids=seen_turn_ids, on_turn_claimed=bind_turn)
+            if compact:
+                await cli.request("thread/compact/start", {"threadId": tid})
+            else:
+                params: Object = {"threadId": tid, "input": [{"type": "text", "text": prompt}]}
+                if plan.effort:
+                    params["effort"] = plan.effort
+                response = await cli.request("turn/start", params)
+                claimed = response["turn"]["id"]
+                turn.turn_id = claimed
+                if seen_turn_ids is not None:
+                    seen_turn_ids.add(claimed)
+                if bind_turn is not None:
+                    bind_turn(claimed)
+            try:
+                status = await turn.consume(cli, progress, on_ops=on_ops, sink=sink)
+            except asyncio.CancelledError:
+                await turn.interrupt(cli)
+                raise
+            return Result(status, turn.answer(), turn.trace, turn.usage)
+
     async def rewind(self, plan: Plan, previous: str | None, turn_id: str | None):
         if not previous:
             return None
@@ -459,24 +667,28 @@ class Codex(Backend):
             return await self.thread(cli, plan, previous, before=turn_id)
 
     async def run(self, plan, previous, prompt, bind, compact=False, progress=None):
+        # Temporary S1 compatibility shell (removed in S4 when Runner replaces worker.py).
         async with self.connect() as cli:
             tid = await self.thread(cli, plan, previous)
-            turn = Turn(tid)
             if compact:
-                await cli.request("thread/compact/start", {"threadId": tid})
-            else:
-                params = {"threadId": tid, "input": [{"type": "text", "text": prompt}]}
-                if plan.effort:
-                    params["effort"] = plan.effort
-                response = await cli.request("turn/start", params)
-                turn.turn_id = response["turn"]["id"]
-            bind(tid, turn.turn_id)
-            try:
-                status = await turn.consume(cli, progress)
-            except asyncio.CancelledError:
-                await turn.interrupt(cli)
-                raise
-            return Result(status, turn.answer(), turn.trace, turn.usage)
+                bind(tid, None)
+                return await self.run_turn(
+                    cli,
+                    tid,
+                    plan,
+                    prompt,
+                    compact=True,
+                    bind_turn=lambda native: bind(tid, native),
+                    progress=progress,
+                )
+            return await self.run_turn(
+                cli,
+                tid,
+                plan,
+                prompt,
+                bind_turn=lambda native: bind(tid, native),
+                progress=progress,
+            )
 
     async def tool_names(self, cli: Rpc, tid: str, names: list[str]) -> dict[str, list[str]]:
         """Return discovered names only. Never expose provider credentials or tool content."""

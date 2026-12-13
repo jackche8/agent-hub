@@ -12,10 +12,13 @@ import os
 import signal
 import subprocess
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from typing import Any
 from weakref import WeakKeyDictionary
+
+import anyio
+import anyio.abc
 
 _ACTIVE_CLEANUPS: set[asyncio.Task[None]] = set()
 _PGID_LOCK = threading.Lock()
@@ -248,6 +251,51 @@ def spawn_sync(
     return proc
 
 
+async def spawn_anyio_process(
+    command: Sequence[str],
+    *,
+    stdin: Any = subprocess.PIPE,
+    stdout: Any = subprocess.PIPE,
+    stderr: Any = subprocess.DEVNULL,
+    cwd: Any = None,
+    env: Any = None,
+) -> anyio.abc.Process:
+    """Unified anyio.open_process launcher: starts a new session and registers PGID ownership.
+
+    anyio's Process.wait() watches protocol.exited directly (independent of stdout/stderr pipe EOF).
+    """
+    proc = await anyio.open_process(
+        list(command),
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+    )
+    register_owned_pgid(proc.pid)
+    return proc
+
+
+def close_process_pipes(
+    proc: asyncio.subprocess.Process, *, fds: tuple[int, ...] = (0, 1, 2)
+) -> None:
+    """Close underlying asyncio pipe transports so BaseSubprocessTransport._wait() never hangs on paused pipes."""
+    transport = getattr(proc, "_transport", None)
+    if transport is None:
+        return
+    for fd in fds:
+        pipe = transport.get_pipe_transport(fd)
+        if pipe is None:
+            continue
+        with suppress(OSError):
+            if fd == 0 and hasattr(pipe, "abort"):
+                if not pipe.is_closing() or pipe.get_write_buffer_size() > 0:
+                    pipe.abort()
+            elif not pipe.is_closing():
+                pipe.close()
+
+
 async def converge_process_group(
     pgid: int,
     *,
@@ -369,6 +417,9 @@ async def close_owned_process(
         if proc.stdin is not None and not proc.stdin.is_closing():
             with suppress(OSError):
                 proc.stdin.close()
+        # Close unread stdout/stderr pipe transports so CPython's BaseSubprocessTransport._try_finish()
+        # never stalls proc.wait() on a paused StreamReader buffer.
+        close_process_pipes(proc, fds=(1, 2))
         term_sent = False
         kill_sent = False
         if proc.returncode is None:
@@ -377,6 +428,7 @@ async def close_owned_process(
                 signal_owned_pgid(pgid, signal.SIGKILL)
                 with suppress(ProcessLookupError):
                     proc.kill()
+                close_process_pipes(proc, fds=(0, 1, 2))
                 await proc.wait()
                 await converge_process_group(
                     pgid,
@@ -399,6 +451,111 @@ async def close_owned_process(
                 kill_sent = True
                 signal_owned_pgid(pgid, signal.SIGKILL)
                 with suppress(ProcessLookupError):
+                    proc.kill()
+                close_process_pipes(proc, fds=(0, 1, 2))
+                await proc.wait()
+        sd = get_loop_shutdown_deadline(loop)
+        group_deadline = (
+            min(loop.time() + term_grace, sd) if sd is not None else loop.time() + term_grace
+        )
+        await converge_process_group(
+            pgid,
+            deadline=group_deadline,
+            reap_deadline=get_loop_reap_deadline(loop),
+            term_sent=term_sent,
+            kill_sent=kill_sent,
+        )
+    finally:
+        close_process_pipes(proc, fds=(0, 1, 2))
+        release_owned_pgid(pgid)
+
+
+async def _wait_anyio_exit_until(
+    proc: anyio.abc.Process,
+    phase_cap: float,
+    *,
+    share_of_shutdown: float,
+) -> bool:
+    """Wait for anyio Process exit (independent of pipe EOF), tightening automatically on shutdown."""
+    loop = asyncio.get_running_loop()
+    while proc.returncode is None:
+        now = loop.time()
+        until = phase_cap
+        sd = get_loop_shutdown_deadline(loop)
+        if sd is not None:
+            rem = sd - now
+            if rem <= 0:
+                return proc.returncode is not None
+            until = min(until, now + rem * share_of_shutdown)
+        wait_sec = until - now
+        if wait_sec <= 0:
+            return proc.returncode is not None
+        wait_task = asyncio.create_task(proc.wait())
+        waiters: set[asyncio.Task[Any]] = {wait_task}
+        sd_ev = get_loop_shutdown_event(loop)
+        sd_wait: asyncio.Task[bool] | None = None
+        if sd is None:
+            sd_wait = asyncio.create_task(sd_ev.wait())
+            waiters.add(sd_wait)
+        try:
+            await asyncio.wait(waiters, timeout=wait_sec, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in waiters:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+        if proc.returncode is not None:
+            return True
+        if sd_wait is not None and sd_ev.is_set():
+            continue
+        return False
+    return True
+
+
+async def close_owned_anyio_process(
+    proc: anyio.abc.Process,
+    *,
+    eof_grace: float = 2.0,
+    term_grace: float = 2.0,
+    immediate_kill: bool = False,
+) -> None:
+    """Converge an owned anyio Process and its process group using SDK grace normally and shutdown deadline on stop."""
+    loop = asyncio.get_running_loop()
+    pgid = proc.pid
+    try:
+        if proc.stdin is not None:
+            with suppress(Exception):
+                await proc.stdin.aclose()
+        term_sent = False
+        kill_sent = False
+        if proc.returncode is None:
+            if immediate_kill:
+                kill_sent = True
+                signal_owned_pgid(pgid, signal.SIGKILL)
+                with suppress(ProcessLookupError, OSError):
+                    proc.kill()
+                await proc.wait()
+                await converge_process_group(
+                    pgid,
+                    deadline=loop.time(),
+                    reap_deadline=get_loop_reap_deadline(loop),
+                    kill_sent=True,
+                )
+                return
+            if eof_grace > 0:
+                await _wait_anyio_exit_until(proc, loop.time() + eof_grace, share_of_shutdown=0.5)
+            if proc.returncode is None:
+                sd = get_loop_shutdown_deadline(loop)
+                if sd is None or loop.time() < sd:
+                    term_sent = True
+                    if signal_owned_pgid(pgid, signal.SIGTERM):
+                        await _wait_anyio_exit_until(
+                            proc, loop.time() + term_grace, share_of_shutdown=1.0
+                        )
+            if proc.returncode is None:
+                kill_sent = True
+                signal_owned_pgid(pgid, signal.SIGKILL)
+                with suppress(ProcessLookupError, OSError):
                     proc.kill()
                 await proc.wait()
         sd = get_loop_shutdown_deadline(loop)

@@ -5034,3 +5034,232 @@ def test_r7_structural_guard_no_direct_subprocess_launches_outside_subproc():
         "Direct subprocess launches found outside src/agent_hub/logic/subproc.py:\n"
         + "\n".join(violations)
     )
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "paginated",
+        "large_300kb",
+        "broken_stdin_keep_stdout",
+        "eof_no_newline",
+        "empty_line",
+        "slow_exit_076s",
+    ],
+)
+async def test_r8_owned_stdio_client_matches_sdk_differential(scenario, tmp_path):
+    """Differential test: owned_stdio_client vs MCP SDK 1.30.0 stdio_client across 6 scenarios."""
+    import os
+    import sys
+    import time
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from agent_hub.logic.mcp_catalog import discover, list_tools, owned_stdio_client
+    from agent_hub.logic.subproc import owned_pgids_snapshot
+
+    srv = tmp_path / f"diff_mcp_{scenario}.py"
+    srv.write_text(
+        "import json, os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "sc = os.environ['DIFF_SCENARIO']\n"
+        "md = Path(os.environ['DIFF_DIR'])\n"
+        "def on_term(_sig, _frame):\n"
+        "    (md / 'sigterm').touch()\n"
+        "    os._exit(99)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "(md / 'pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw); mid = req.get('id'); m = req.get('method'); p = req.get('params') or {}\n"
+        "    if m == 'initialize':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'protocolVersion': '2024-11-05',\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'diff', 'version': '1'},\n"
+        "        }})\n"
+        "    elif m == 'tools/list':\n"
+        "        if sc == 'paginated':\n"
+        "            if p.get('cursor') == 'c2':\n"
+        "                emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 't2', 'inputSchema': {'type': 'object'}}]}})\n"
+        "            else:\n"
+        "                emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 't1', 'inputSchema': {'type': 'object'}}], 'nextCursor': 'c2'}})\n"
+        "        elif sc == 'large_300kb':\n"
+        "            pad = 'x' * 480\n"
+        "            tools = [{'name': f'big_{i:03d}', 'description': pad, 'inputSchema': {'type': 'object'}} for i in range(600)]\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': tools}})\n"
+        "        elif sc == 'broken_stdin_keep_stdout':\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 'p1', 'inputSchema': {'type': 'object'}}], 'nextCursor': 'c2'}})\n"
+        "            os.close(0)\n"
+        "            time.sleep(10)\n"
+        "            break\n"
+        "        elif sc == 'eof_no_newline':\n"
+        "            payload = {'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 'no_nl', 'inputSchema': {'type': 'object'}}]}}\n"
+        "            sys.stdout.write(json.dumps(payload))\n"
+        "            sys.stdout.flush()\n"
+        "            os._exit(0)\n"
+        "        elif sc == 'empty_line':\n"
+        "            sys.stdout.write('\\n')\n"
+        "            sys.stdout.flush()\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 'after_blank', 'inputSchema': {'type': 'object'}}]}})\n"
+        "        elif sc == 'slow_exit_076s':\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 'slow_ok', 'inputSchema': {'type': 'object'}}]}})\n"
+        "if sc == 'slow_exit_076s':\n"
+        "    time.sleep(0.76)\n"
+        "    (md / 'clean-exit').touch()\n",
+        encoding="utf-8",
+    )
+
+    def _leaf_error_types(exc: BaseException) -> list[str]:
+        if isinstance(exc, BaseExceptionGroup):
+            out: list[str] = []
+            for sub in exc.exceptions:
+                out.extend(_leaf_error_types(sub))
+            return sorted(out)
+        return [type(exc).__name__]
+
+    async def _run(use_owned: bool, tag: str) -> tuple[bool, list[str], list[str], float, Path]:
+        md = tmp_path / f"diff_{scenario}_{tag}"
+        md.mkdir()
+        spec = {
+            "command": sys.executable,
+            "args": ["-B", str(srv)],
+            "env": {"DIFF_SCENARIO": scenario, "DIFF_DIR": str(md)},
+        }
+        incoming_errs: list[str] = []
+
+        async def _on_msg(msg) -> None:
+            if isinstance(msg, Exception):
+                incoming_errs.append(type(msg).__name__)
+
+        t0 = time.monotonic()
+        try:
+            if use_owned:
+                async with owned_stdio_client(spec) as (read, write):
+                    async with ClientSession(read, write, message_handler=_on_msg) as session:
+                        await session.initialize()
+                        tools = sorted(t.name for t in await list_tools(session, spec))
+            else:
+                params = StdioServerParameters(**spec)
+                with open(os.devnull, "w", encoding="utf-8") as errlog:
+                    async with stdio_client(params, errlog=errlog) as (read, write):
+                        async with ClientSession(read, write, message_handler=_on_msg) as session:
+                            await session.initialize()
+                            tools = sorted(t.name for t in await list_tools(session, spec))
+            return True, tools, incoming_errs, time.monotonic() - t0, md
+        except BaseException as exc:
+            return False, _leaf_error_types(exc), incoming_errs, time.monotonic() - t0, md
+
+    sdk_ok, sdk_val, sdk_errs, sdk_dt, sdk_md = await _run(False, "sdk")
+    own_ok, own_val, own_errs, own_dt, own_md = await _run(True, "owned")
+
+    assert own_ok == sdk_ok, (
+        f"{scenario}: owned ok={own_ok} ({own_val}) vs sdk ok={sdk_ok} ({sdk_val})"
+    )
+    assert own_val == sdk_val, f"{scenario}: owned={own_val[:5]} vs sdk={sdk_val[:5]}"
+    assert own_errs == sdk_errs, f"{scenario}: owned_errs={own_errs} vs sdk_errs={sdk_errs}"
+
+    # Ensure owned_stdio_client cleaned up process and revoked PGID.
+    if (own_md / "pid").exists():
+        own_pid = int((own_md / "pid").read_text(encoding="utf-8").strip())
+        assert own_pid not in owned_pgids_snapshot()
+
+    if scenario == "paginated":
+        assert own_ok and own_val == ["t1", "t2"]
+        assert own_dt < 1.5 and sdk_dt < 1.5
+    elif scenario == "large_300kb":
+        assert own_ok and len(own_val) == 600
+        assert own_dt < 2.0 and sdk_dt < 2.0
+    elif scenario == "broken_stdin_keep_stdout":
+        # Both SDK and owned fail fast (~0.02s, NOT waiting for 20s discover timeout!).
+        assert not own_ok
+        assert own_dt < 0.8 and sdk_dt < 0.8
+        # Verify discover() also fails fast with MCP_CONNECT instead of hanging 20s.
+        md_disc = tmp_path / "diff_broken_discover"
+        md_disc.mkdir()
+        t0 = time.monotonic()
+        with pytest.raises(HubError) as exc_info:
+            await discover(
+                "myai_tools",
+                {
+                    "command": sys.executable,
+                    "args": ["-B", str(srv)],
+                    "env": {"DIFF_SCENARIO": scenario, "DIFF_DIR": str(md_disc)},
+                },
+            )
+        assert exc_info.value.code == "MCP_CONNECT"
+        assert time.monotonic() - t0 < 1.0
+    elif scenario == "eof_no_newline":
+        assert not own_ok
+        assert own_dt < 1.0 and sdk_dt < 1.0
+    elif scenario == "empty_line":
+        assert own_ok and own_val == ["after_blank"]
+        assert own_errs == ["ValidationError"]
+        assert own_dt < 1.5 and sdk_dt < 1.5
+    elif scenario == "slow_exit_076s":
+        # Normal close preserves SDK's 2.0s EOF grace: neither sends SIGTERM to a 0.76s clean exit.
+        assert own_ok and own_val == ["slow_ok"]
+        assert (sdk_md / "clean-exit").exists() and not (sdk_md / "sigterm").exists()
+        assert (own_md / "clean-exit").exists() and not (own_md / "sigterm").exists()
+        assert 0.70 <= own_dt < 2.0 and 0.70 <= sdk_dt < 2.0
+
+
+async def test_r8_close_owned_process_with_300kb_paused_stdout_does_not_hang():
+    """R8 B1 unit proof: asyncio.subprocess.Process with 196KB+ paused stdout must not deadlock proc.wait()."""
+    import asyncio
+    import os
+    import sys
+    import time
+    from contextlib import suppress
+
+    from agent_hub.logic.subproc import close_owned_process, owned_pgids_snapshot, spawn_async
+
+    code = (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "try:\n"
+        "    sys.stdout.write('x' * 300000)\n"
+        "    sys.stdout.flush()\n"
+        "except BrokenPipeError:\n"
+        "    pass\n"
+        "time.sleep(60)\n"
+    )
+    proc = await spawn_async(
+        sys.executable,
+        "-B",
+        "-c",
+        code,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    pgid = proc.pid
+    try:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + 3.0
+        while len(proc.stdout._buffer) < 131072 and time.monotonic() < deadline:  # type: ignore[attr-defined]
+            await asyncio.sleep(0.01)
+        assert len(proc.stdout._buffer) >= 131072  # type: ignore[attr-defined]
+        t0 = time.monotonic()
+        await asyncio.wait_for(
+            close_owned_process(proc, eof_grace=0.05, term_grace=0.05),
+            timeout=1.5,
+        )
+        assert time.monotonic() - t0 < 1.5
+        assert proc.returncode is not None
+        assert pgid not in owned_pgids_snapshot()
+    finally:
+        if proc.returncode is None:
+            try:
+                os.killpg(pgid, 9)
+            except ProcessLookupError:
+                pass
+            if proc.stdout is not None:
+                proc.stdout._buffer.clear()  # type: ignore[attr-defined]
+                if proc.stdout._transport is not None:  # type: ignore[attr-defined]
+                    proc.stdout._transport.close()  # type: ignore[attr-defined]
+            with suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=1.0)

@@ -3654,3 +3654,160 @@ async def test_r7_b1_pre_dispatch_mcp_discover_shutdown_and_internal_route(paths
                     fn(p, 9)
                 except ProcessLookupError:
                     pass
+
+
+async def test_r8_b1_large_300kb_stdout_shutdown_releases_serve_lock(paths, tmp_path, monkeypatch):
+    """R8 B1: ~300KB stdout + ignore SIGTERM during shutdown must exit <5s and release serve.lock."""
+    import fcntl
+    import sys
+    import time
+
+    from conftest import start_test_serve
+
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "r8_bin"
+    md = tmp_path / "r8_m"
+    bin_dir.mkdir()
+    md.mkdir()
+
+    # Fake MCP: completes initialize; on tools/list waits until stdin closes (shutdown), then writes
+    # ~300KB valid JSON-RPC response to stdout while ignoring SIGTERM (exact R8 B1 reproducer!).
+    fake_mcp = tmp_path / "r8_big_mcp.py"
+    fake_mcp.write_text(
+        "import json, os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R8_DIR'])\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "def emit(obj): sys.stdout.write(json.dumps(obj) + '\\n'); sys.stdout.flush()\n"
+        "pad = 'y' * 480\n"
+        "big_tools = [{'name': f'tool_{i:03d}', 'description': pad, 'inputSchema': {'type': 'object'}} for i in range(600)]\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw); mid = req.get('id'); m = req.get('method')\n"
+        "    if m == 'initialize':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'protocolVersion': '2024-11-05',\n"
+        "            'capabilities': {'tools': {}},\n"
+        "            'serverInfo': {'name': 'big-mcp', 'version': '1'},\n"
+        "        }})\n"
+        "    elif m == 'tools/list':\n"
+        "        if not (md / 'arm-big').exists():\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': [{'name': 'fs_read', 'inputSchema': {'type': 'object'}}]}})\n"
+        "            continue\n"
+        "        (md / 'mcp.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "        # Wait for stdin EOF (triggered on shutdown), then blast ~300KB to stdout and ignore SIGTERM.\n"
+        "        sys.stdin.read()\n"
+        "        try:\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {'tools': big_tools}})\n"
+        "        except BrokenPipeError:\n"
+        "            pass\n"
+        "        time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    # Also test close_owned_process (asyncio.subprocess.Process) with ~300KB buffered stdout + SIG_IGN!
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable} -B\n"
+        "import os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R8_DIR'])\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'models':\n"
+        "    (md / 'agy.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    # Write >300KB to stdout so asyncio StreamReader hits high-water mark, then stay alive.\n"
+        "    try:\n"
+        "        for i in range(650):\n"
+        "            sys.stdout.write(f'model_{i:03d}  ' + 'z' * 480 + '\\n')\n"
+        "        sys.stdout.flush()\n"
+        "    except BrokenPipeError:\n"
+        "        pass\n"
+        "    (md / 'agy-blasted').touch()\n"
+        "    time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o700)
+
+    (paths.project / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "myai_tools": {
+                        "command": sys.executable,
+                        "args": ["-B", str(fake_mcp)],
+                        "env": {"R8_DIR": str(md)},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R8_DIR", str(md))
+
+    proc, port = start_test_serve(paths)
+    pids: list[int] = []
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=15.0
+        ) as http:
+            s_resp = await http.post(
+                "/api/operator/settings", json={"settings": {"mcp_only": True}}
+            )
+            assert s_resp.status_code == 200, s_resp.text
+
+            (md / "arm-big").touch()
+            create_task = asyncio.create_task(
+                http.post(
+                    "/api/agent/create", json={"backend": "agy", "params": {"name": "BigOrphan"}}
+                )
+            )
+            models_task = asyncio.create_task(http.post("/api/hub/models", json={"backend": "agy"}))
+            await _r2_wait_until(
+                lambda: (md / "mcp.pid").exists() and (md / "agy-blasted").exists(),
+                timeout=5.0,
+            )
+            pids.append(int((md / "mcp.pid").read_text(encoding="utf-8").strip()))
+            pids.append(int((md / "agy.pid").read_text(encoding="utf-8").strip()))
+
+            t0 = time.monotonic()
+            proc.terminate()
+            rc = await asyncio.to_thread(proc.wait, 5.5)
+            elapsed = time.monotonic() - t0
+            assert rc in (0, -15)
+            assert elapsed < 3.9, f"R8 B1 300KB shutdown took {elapsed:.3f}s"
+
+            create_resp, models_resp = await asyncio.gather(
+                create_task, models_task, return_exceptions=True
+            )
+            assert isinstance(create_resp, httpx.Response)
+            assert create_resp.status_code == 503
+            assert create_resp.json()["error"]["code"] == "SERVICE_DRAINING"
+            if isinstance(models_resp, httpx.Response):
+                assert models_resp.status_code == 503
+            for p in pids:
+                assert not _r4_pid_or_pgid_alive(p), f"pid/pgid {p} leaked in R8 B1"
+
+        # serve.lock MUST be released immediately upon exit.
+        lock_fd = os.open(paths.data / "serve.lock", os.O_RDWR)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+        check = Sessions(paths)
+        try:
+            assert check.agents(include_closed=True) == []
+        finally:
+            check.close()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for p in pids:
+            for fn in (os.killpg, os.kill):
+                try:
+                    fn(p, 9)
+                except ProcessLookupError:
+                    pass

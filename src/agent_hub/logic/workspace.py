@@ -111,6 +111,10 @@ def _git(
                 proc.kill()
             with suppress(OSError):
                 proc.wait(timeout=1.0)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with suppress(OSError):
+                    pipe.close()
         signal_owned_pgid(pgid, 0)
         release_owned_pgid(pgid)
 

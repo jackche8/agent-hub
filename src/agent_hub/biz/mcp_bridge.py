@@ -14,7 +14,12 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 
 from ..logic.common import Engine, HubError, Object
-from ..logic.subproc import release_owned_pgid, signal_owned_pgid, spawn_async
+from ..logic.subproc import (
+    close_process_pipes,
+    release_owned_pgid,
+    signal_owned_pgid,
+    spawn_async,
+)
 from .service import AgentOp, HubOp, McpOp, SessionOp
 
 DEFAULT_PORT = 4320
@@ -110,6 +115,7 @@ async def _default_start_service() -> None:
     try:
         _, stderr = await asyncio.wait_for(proc.communicate(), timeout=_SYSTEMCTL_TIMEOUT)
     except TimeoutError as exc:
+        close_process_pipes(proc)
         signal_owned_pgid(pgid, signal.SIGKILL)
         with suppress(ProcessLookupError):
             proc.kill()
@@ -117,6 +123,7 @@ async def _default_start_service() -> None:
         raise HubError("SERVICE_UNREACHABLE", "自动拉起 agent-hub.service 超时") from exc
     finally:
         if proc.returncode is None:
+            close_process_pipes(proc)
             signal_owned_pgid(pgid, signal.SIGKILL)
             with suppress(ProcessLookupError):
                 proc.kill()

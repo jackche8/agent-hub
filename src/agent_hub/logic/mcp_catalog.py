@@ -1,17 +1,20 @@
 """Read only project MCP declarations. No endpoint or environment comes from a client."""
 
 import asyncio
-import codecs
 import json
+import logging
 import os
 import re
+import subprocess
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 import anyio
+import anyio.lowlevel
 import httpx
 import mcp.types as mcp_types
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+from anyio.streams.text import TextReceiveStream
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.message import SessionMessage
@@ -19,13 +22,16 @@ from mcp.shared.message import SessionMessage
 from .common import HubError, Object
 from .subproc import (
     await_or_shutdown,
-    close_owned_process,
+    close_owned_anyio_process,
     is_loop_shutting_down,
-    spawn_async,
+    spawn_anyio_process,
     track_cleanup,
 )
 
+logger = logging.getLogger(__name__)
+
 _DEFAULT_STDIO_ENV_VARS = ("HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER")
+PROCESS_TERMINATION_TIMEOUT = 2.0
 
 FILES = (".mcp.json", ".agents/mcp_config.json")
 MANAGERS = {"agent-hub", "agy-hub", "agy-mcp", "antigravity-mcp", "codex-hub", "codex-mcp"}
@@ -160,7 +166,10 @@ def _stdio_env(extra: dict[str, str] | None) -> dict[str, str]:
 
 @asynccontextmanager
 async def owned_stdio_client(spec: Object):
-    """MCP stdio transport launched via logic.subproc so PGID ownership and shutdown convergence apply."""
+    """MCP stdio transport mirroring SDK 1.30.0 stdio_client, differing only in:
+    1. Launching/registering the process group via logic.subproc.spawn_anyio_process;
+    2. Tightening cleanup to the shared shutdown/reap deadlines during service shutdown.
+    """
     read_stream_writer: MemoryObjectSendStream[SessionMessage | Exception]
     read_stream: MemoryObjectReceiveStream[SessionMessage | Exception]
     write_stream: MemoryObjectSendStream[SessionMessage]
@@ -175,87 +184,118 @@ async def owned_stdio_client(spec: Object):
     cwd = spec.get("cwd")
 
     try:
-        proc = await spawn_async(
-            spec["command"],
-            *args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+        process = await spawn_anyio_process(
+            [spec["command"], *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=env,
             cwd=cwd,
         )
     except OSError:
         with anyio.CancelScope(shield=True):
-            for stream in (read_stream, write_stream, read_stream_writer, write_stream_reader):
-                with suppress(Exception):
-                    await stream.aclose()
+            await read_stream.aclose()
+            await write_stream.aclose()
+            await read_stream_writer.aclose()
+            await write_stream_reader.aclose()
         raise
 
+    closing = False
+    transport_failed = False
+
     async def stdout_reader() -> None:
-        assert proc.stdout is not None
-        decoder = codecs.getincrementaldecoder(encoding)(errors)
-        buf = ""
+        nonlocal transport_failed
+        assert process.stdout, "Opened process is missing stdout"
+
         try:
             async with read_stream_writer:
-                while True:
-                    chunk = await proc.stdout.read(65536)
-                    if not chunk:
-                        tail = decoder.decode(b"", final=True)
-                        if tail:
-                            buf += tail
-                        if buf.strip():
-                            try:
-                                msg = mcp_types.JSONRPCMessage.model_validate_json(buf)
-                                await read_stream_writer.send(SessionMessage(msg))
-                            except Exception as exc:
-                                await read_stream_writer.send(exc)
-                        break
-                    buf += decoder.decode(chunk)
-                    lines = buf.split("\n")
-                    buf = lines.pop()
+                buffer = ""
+                async for chunk in TextReceiveStream(
+                    process.stdout,
+                    encoding=encoding,
+                    errors=errors,
+                ):
+                    if closing:
+                        continue
+                    lines = (buffer + chunk).split("\n")
+                    buffer = lines.pop()
+
                     for line in lines:
-                        if not line:
-                            continue
+                        if closing:
+                            break
                         try:
-                            msg = mcp_types.JSONRPCMessage.model_validate_json(line)
+                            message = mcp_types.JSONRPCMessage.model_validate_json(line)
                         except Exception as exc:
+                            logger.exception("Failed to parse JSONRPC message from server")
                             await read_stream_writer.send(exc)
                             continue
-                        await read_stream_writer.send(SessionMessage(msg))
-        except (anyio.ClosedResourceError, asyncio.CancelledError):
-            return
+
+                        session_message = SessionMessage(message)
+                        await read_stream_writer.send(session_message)
+        except anyio.ClosedResourceError:
+            if closing:
+                with suppress(anyio.ClosedResourceError, anyio.BrokenResourceError, OSError):
+                    async for _chunk in process.stdout:
+                        pass
+            await anyio.lowlevel.checkpoint()
+        except Exception:
+            if closing:
+                with suppress(anyio.ClosedResourceError, anyio.BrokenResourceError, OSError):
+                    async for _chunk in process.stdout:
+                        pass
+                await anyio.lowlevel.checkpoint()
+                return
+            transport_failed = True
+            raise
 
     async def stdin_writer() -> None:
-        assert proc.stdin is not None
+        nonlocal transport_failed
+        assert process.stdin, "Opened process is missing stdin"
+
         try:
             async with write_stream_reader:
                 async for session_message in write_stream_reader:
                     raw = session_message.message.model_dump_json(by_alias=True, exclude_none=True)
-                    proc.stdin.write((raw + "\n").encode(encoding=encoding, errors=errors))
-                    await proc.stdin.drain()
-        except (
-            anyio.ClosedResourceError,
-            BrokenPipeError,
-            ConnectionResetError,
-            OSError,
-            asyncio.CancelledError,
-        ):
-            return
+                    await process.stdin.send((raw + "\n").encode(encoding=encoding, errors=errors))
+        except anyio.ClosedResourceError:
+            await anyio.lowlevel.checkpoint()
+        except Exception:
+            if not closing:
+                transport_failed = True
+                raise
 
-    reader_task = asyncio.create_task(stdout_reader())
-    writer_task = asyncio.create_task(stdin_writer())
-    try:
-        yield read_stream, write_stream
-    finally:
-        reader_task.cancel()
-        writer_task.cancel()
-        cleanup = track_cleanup(close_owned_process(proc, eof_grace=0.5, term_grace=1.0))
-        with anyio.CancelScope(shield=True):
-            await asyncio.gather(reader_task, writer_task, return_exceptions=True)
-            await asyncio.shield(cleanup)
-            for stream in (read_stream, write_stream, read_stream_writer, write_stream_reader):
+    async with anyio.create_task_group() as tg, process:
+        tg.start_soon(stdout_reader)
+        tg.start_soon(stdin_writer)
+        try:
+            yield read_stream, write_stream
+        finally:
+            closing = True
+            with anyio.CancelScope(shield=True):
+                # Wake stdout_reader (if stalled on an unconsumed read_stream) so it drains stdout
+                # during shutdown, and stop stdin_writer before closing stdin.
                 with suppress(Exception):
-                    await stream.aclose()
+                    await read_stream.aclose()
+                with suppress(Exception):
+                    await write_stream.aclose()
+                with suppress(Exception):
+                    await write_stream_reader.aclose()
+                cleanup = track_cleanup(
+                    close_owned_anyio_process(
+                        process,
+                        eof_grace=PROCESS_TERMINATION_TIMEOUT,
+                        term_grace=PROCESS_TERMINATION_TIMEOUT,
+                        immediate_kill=transport_failed,
+                    )
+                )
+                try:
+                    await asyncio.shield(cleanup)
+                finally:
+                    if process.stdout is not None:
+                        with suppress(Exception):
+                            await process.stdout.aclose()
+                    with suppress(Exception):
+                        await read_stream_writer.aclose()
 
 
 @asynccontextmanager

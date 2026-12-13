@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 from .common import HubError
 from .subproc import (
     await_or_shutdown,
+    close_process_pipes,
     is_loop_shutting_down,
     release_owned_pgid,
     signal_owned_pgid,
@@ -55,6 +56,7 @@ async def choose_directory(start: Path) -> str:
         raise
     finally:
         if proc.returncode is None:
+            close_process_pipes(proc)
             signal_owned_pgid(pgid, signal.SIGKILL)
             with suppress(ProcessLookupError):
                 proc.kill()

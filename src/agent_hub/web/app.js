@@ -267,11 +267,11 @@ function renderTurns(items, a = current()) {
 }
 const isElement = (n) => n.nodeType === Node.ELEMENT_NODE
 // Containers patched in place: turns, the trace, reply bodies, process cards, tool rows and
-// their details, down to a result box, whose unchanged text blocks stay. A kept element
-// takes the new attributes, so a focused row, card head or result box stays focused and
-// keeps its scroll.
+// their details, down to the text blocks of a result box. A kept element takes the new
+// attributes, so a focused row, card head or result box stays focused and keeps its scroll,
+// and a block that turns far keeps the height it was laid out with: the lines in view stay.
 const patched =
-  '.turn, .trace, .a.md, .proc, .proc-head, .proc-body, .tl-row, .tl-detail, .td-head, .td-k, .td-box'
+  '.turn, .trace, .a.md, .proc, .proc-head, .proc-body, .tl-row, .tl-detail, .td-head, .td-k, .td-box, .td-box > pre'
 const same = (a, b) => a.tagName === b.tagName && a.matches(patched) && b.matches(patched)
 function attributes(el, from) {
   for (const { name } of [...el.attributes]) if (!from.hasAttribute(name)) el.removeAttribute(name)

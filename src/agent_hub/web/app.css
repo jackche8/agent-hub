@@ -1494,7 +1494,8 @@ summary::-webkit-details-marker {
   font-size: 11.5px;
 }
 /* A text box holds its text in blocks. Blocks far from the end (see trace.js) are laid out only
-   in view, at the height they last had or a guess. */
+   in view. Every block remembers its laid-out height: one that turns far keeps it, so the
+   lines in view do not move; one never laid out has a guess until it comes into view. */
 .td-box {
   max-height: 320px;
   overflow: auto;

@@ -2215,3 +2215,62 @@ async def test_whole_output_at_turn_end(page, paths, console):
         assert await out.evaluate("o => o.scrollTop") == top
     finally:
         store.close()
+
+
+async def test_wrapped_output_keeps_place(page, paths, console):
+    """Wrapped output growing past a block edge (399, 400, 401 lines) keeps the lines the
+    reader is looking at where they are, on a phone and a desktop: the block that turns far
+    keeps its laid-out height, so neither the lines in view nor the scroll position move."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Wrapper"))["agent_id"]
+    store = Sessions(paths)
+
+    def command(n):
+        output = "\n".join(f"L{i:03d} " + "x" * 92 for i in range(n))
+        return {**TOOL, "id": "c", "status": "running", "arguments": "c", "output": output}
+
+    # The numbers of the first and last lines shown in the box, once layout has settled.
+    shown = """o => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => {
+      const box = o.getBoundingClientRect()
+      const at = (y) => {
+        const r = document.caretRangeFromPoint(box.left + 14, y)
+        const text = r.startContainer.data || ''
+        const start = text.lastIndexOf('\\n', r.startOffset - 1) + 1
+        return Number(/^L(\\d+)/.exec(text.slice(start))?.[1] ?? -1)
+      }
+      done([at(box.top + 8), at(box.bottom - 12), Math.round(o.scrollTop)])
+    })))"""
+    to275 = """o => {
+      for (const pre of o.querySelectorAll('pre')) {
+        const i = pre.firstChild.data.indexOf('L275 ')
+        if (i < 0) continue
+        const r = document.createRange()
+        r.setStart(pre.firstChild, i)
+        r.setEnd(pre.firstChild, i + 1)
+        o.scrollTop += r.getBoundingClientRect().top - o.getBoundingClientRect().top - 6
+      }
+    }"""
+    try:
+        for size in ({"width": 390, "height": 844}, {"width": 1280, "height": 820}):
+            with store.write():
+                live = store.reserve(aid, "跑", "send", source="console")
+            store.progress(live, answer="", trace=[command(399)])
+            await page.set_viewport_size(size)
+            await page.goto(console)
+            turn = page.locator(f'.turn[data-turn="{live}"]')
+            await turn.locator(".tl-row").click()
+            out = turn.locator(".tl-detail .td-out")
+            await expect(out).to_contain_text("L398 ")
+            await out.scroll_into_view_if_needed()
+            await out.evaluate(to275)
+            before = await out.evaluate(shown)
+            assert before[0] in (274, 275), (size, before)
+            for n in (400, 401):
+                store.progress(live, answer="", trace=[command(n)])
+                await expect(out).to_contain_text(f"L{n - 1:03d} ")
+                await out.scroll_into_view_if_needed()
+                assert await out.evaluate(shown) == before, (size, n)
+            store.finish(live, "completed", answer="好")
+            await expect(page.locator(".turn.live")).to_have_count(0)
+    finally:
+        store.close()

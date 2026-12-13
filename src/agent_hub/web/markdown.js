@@ -99,25 +99,33 @@ function finish(fragment, key) {
 
 // Parsing is cached per key. While a reply of 20 000 characters or more is still growing it
 // is re-parsed at most once per (length / 25) ms, that is every 0.8 to 4 seconds. Until then
-// the older HTML is returned; `overdue` tells the caller when to paint the newest text.
+// the older HTML is returned. `shown` keeps the text behind the HTML last handed out, apart
+// from the cache, so dropping a cache entry never hides that newer text is still unshown.
 const cache = new Map()
+const shown = new Map()
 const pause = (length) => (length < 20000 ? 0 : Math.min(4000, length / 25))
+// The page shows older text than `text`, and a parse now would show the newest: the pause is
+// over, or the cache entry is gone (a failed image, for one).
 export function overdue(key, text) {
+  if (!shown.has(key) || shown.get(key) === text) return false
   const hit = cache.get(key)
-  return !!hit && hit.text !== text && performance.now() - hit.at >= pause(text.length)
+  return !hit || performance.now() - hit.at >= pause(text.length)
 }
 export function markdown(key, text, live = false) {
   const hit = cache.get(key)
-  if (hit?.text === text) return hit.html
   const now = performance.now()
-  if (live && hit && now - hit.at < pause(text.length)) return hit.html
-  const html = finish(purify.sanitize(parser.parse(text), policy), key)
-  cache.set(key, { text, html, at: now })
-  return html
+  if (hit?.text !== text && !(live && hit && now - hit.at < pause(text.length))) {
+    const html = finish(purify.sanitize(parser.parse(text), policy), key)
+    cache.set(key, { text, html, at: now })
+  }
+  const out = cache.get(key)
+  shown.set(key, out.text)
+  return out.html
 }
 // Drop cached replies that are no longer shown.
 export function keepOnly(keys) {
-  for (const key of cache.keys()) if (!keys.has(key.split('#')[0])) cache.delete(key)
+  for (const map of [cache, shown])
+    for (const key of map.keys()) if (!keys.has(key.split('#')[0])) map.delete(key)
 }
 export function imageFailed(src) {
   failed.add(src)

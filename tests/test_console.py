@@ -1481,6 +1481,15 @@ async def test_live_patching(page, paths, console):
     await page.add_init_script(
         "(() => { let now = 0; performance.now = () => now; window.advance = (ms) => (now += ms) })()"
     )
+    # The one https image in this test fails, when the test lets it.
+    asked_image, fail_image = asyncio.Event(), asyncio.Event()
+
+    async def broken(route):
+        asked_image.set()
+        await fail_image.wait()
+        await route.abort()
+
+    await page.route("https://img.test/**", broken)
     api = await api_for(page, console)
     await api("agent/create", name="Other")
     aid = (await api("agent/create", name="Runner"))["agent_id"]
@@ -1546,6 +1555,20 @@ async def test_live_patching(page, paths, console):
         await expect(body).not_to_contain_text("尾段一")
         await page.evaluate(f"window.advance({len(tail) / 25})")
         await expect(body).to_contain_text("尾段一")
+        # An image fails while newer text is held back: that text shows at the next poll,
+        # without waiting for the pause to end.
+        pictured = tail + "\n\n![图](https://img.test/late.png)"
+        await page.evaluate(f"window.advance({len(pictured) / 25})")
+        store.progress(live, answer=pictured, trace=[])
+        await expect(body.locator("img")).to_have_count(1)
+        await body.locator("img").scroll_into_view_if_needed()
+        await asked_image.wait()
+        store.progress(live, answer=pictured + "\n\n尾段四", trace=[])
+        await requests(page, live, 2)
+        await expect(body).not_to_contain_text("尾段四")
+        fail_image.set()
+        await expect(body.locator(".img-gap > span")).to_have_text("https://img.test/late.png")
+        await expect(body).to_contain_text("尾段四")
         # Held-back text also shows after leaving and coming back, and when the turn ends.
         store.progress(live, answer=tail + "\n\n尾段二", trace=[])
         await requests(page, live, 2)

@@ -25,7 +25,13 @@ from ..logic.backends.base import (
     TraceSpliceOp,
     diff_trace_splice,
 )
-from ..logic.backends.rpc import drain_cleanups
+from ..logic.backends.rpc import (
+    clear_loop_shutdown_deadline,
+    drain_cleanups,
+    kill_remaining_owned_pgids,
+    set_loop_shutdown_deadline,
+    signal_owned_pgid,
+)
 from ..logic.common import Engine, HubError, Object
 from ..logic.sessions import Sessions
 from ..logic.sessions import now as sessions_now
@@ -96,12 +102,13 @@ async def _await_cancellable[T](coro: Awaitable[T], cancel_event: asyncio.Event)
 
 
 async def _default_force_kill(rpc: Any) -> None:
-    """Kill the CLI process group with SIGKILL and close its Rpc wrapper."""
+    """Kill the service-owned CLI process group with SIGKILL and close its Rpc wrapper."""
     proc = getattr(rpc, "proc", None)
     pid = getattr(proc, "pid", None)
     if isinstance(pid, int) and pid > 0:
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(pid, signal.SIGKILL)
+        if not signal_owned_pgid(pid, signal.SIGKILL) and getattr(proc, "returncode", None) is None:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, signal.SIGKILL)
     with suppress(Exception):
         await rpc.close()
 
@@ -490,6 +497,11 @@ class Runner:
         self._draining = False
         self._shutting_down = False
         self._shutdown_event = asyncio.Event()
+        self._shutdown_deadline: float | None = None
+        self._turn_shutdown_deadline: float | None = None
+        self._shutdown_kick_task: asyncio.Task[None] | None = None
+        self._shutdown_begin_hooks: list[Callable[[], None]] = []
+        self._shutdown_wait_hooks: list[Callable[[], Awaitable[None]]] = []
         self._reaper_stop = asyncio.Event()
         self._reaper_task: asyncio.Task[None] | None = None
         self._turn_tasks: set[asyncio.Task[Any]] = set()
@@ -749,12 +761,14 @@ class Runner:
         return True
 
     async def evict_all_idle(self) -> int:
-        """Evict all currently IDLE pooled processes via EXCLUSIVE (used after global Settings change)."""
-        evicted = 0
-        for key in list(self._slots):
-            if await self.evict_slot(key, kind="evict", allow_during_drain=True):
-                evicted += 1
-        return evicted
+        """Evict all currently IDLE pooled processes concurrently via EXCLUSIVE."""
+        keys = list(self._slots)
+        if not keys:
+            return 0
+        results = await asyncio.gather(
+            *(self.evict_slot(key, kind="evict", allow_during_drain=True) for key in keys)
+        )
+        return sum(1 for ok in results if ok)
 
     # ------------------------------------------------------------------
     # R2-2 Cancellation (3 boundaries + single coalesced cancel_task)
@@ -2063,58 +2077,130 @@ class Runner:
                 )
         return recovered
 
-    def begin_shutdown(self) -> None:
-        """Synchronous, idempotent shutdown hook safe to call from signal / Server.handle_exit.
+    def register_shutdown_hooks(
+        self,
+        *,
+        on_begin: Callable[[], None] | None = None,
+        on_wait: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Register transport-level probe cancel/wait hooks into Runner's single shutdown entry."""
+        if on_begin is not None:
+            self._shutdown_begin_hooks.append(on_begin)
+        if on_wait is not None:
+            self._shutdown_wait_hooks.append(on_wait)
 
-        Stops accepting new operations and new reap cycles, closes all active SSE streams via
-        EventBus.close_all(), and wakes all in-flight wait_turn() waiters so uvicorn does not
-        block waiting for open long-lived HTTP requests before entering lifespan teardown.
+    async def _kick_shutdown_convergence(self, grace_sec: float) -> None:
+        """Concurrently initiate native cancels on active turns and closes on all idle slots."""
+        for slot in list(self._slots.values()):
+            async with slot.lock:
+                owner = slot.owner
+                if owner is not None and owner.kind in ("send", "compact"):
+                    self._trigger_cancel_locked(slot, owner, grace_sec=grace_sec)
+                elif owner is None and slot.pooled is not None:
+                    handle = OpHandle(kind="evict", state="EXCLUSIVE")
+                    slot.owner = handle
+                    self._start_close_pooled(slot, slot.pooled, release_handle=handle)
+
+    def begin_shutdown(self, *, grace_sec: float | None = None) -> None:
+        """Single synchronous, idempotent shutdown entry called from signal / Server.handle_exit.
+
+        Computes the shared shutdown deadline once, stops intake/reaps, closes SSE streams, wakes
+        wait_turn() and HTTP probe handlers, cancels in-flight probes, and immediately schedules
+        concurrent native cancel on active turns plus concurrent close on all idle slots.
         """
+        first = not self._shutting_down
         self._draining = True
         self._shutting_down = True
         self._reaper_stop.set()
         self._shutdown_event.set()
         if self.events is not None:
             self.events.close_all()
+        for hook in list(self._shutdown_begin_hooks):
+            hook()
+        if not first:
+            return
+        budget = min(3.0, self._cancel_grace_sec) if grace_sec is None else float(grace_sec)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        now = loop.time()
+        self._shutdown_deadline = now + budget
+        self._turn_shutdown_deadline = now + budget
+        set_loop_shutdown_deadline(self._shutdown_deadline, loop)
+        if self._shutdown_kick_task is None:
+            self._shutdown_kick_task = asyncio.create_task(self._kick_shutdown_convergence(budget))
 
     async def shutdown(self, *, grace_sec: float = 3.0) -> None:
-        """Full async teardown: stop new reaps, cancel active turns immediately, converge concurrently."""
-        self.begin_shutdown()
+        """Single converged async teardown sharing one deadline across turns, probes, and idle slots."""
+        loop = asyncio.get_running_loop()
+        self.begin_shutdown(grace_sec=grace_sec)
+        now = loop.time()
+        if self._shutdown_deadline is None:
+            self._shutdown_deadline = now + grace_sec
+            set_loop_shutdown_deadline(self._shutdown_deadline, loop)
+        if self._turn_shutdown_deadline is None:
+            self._turn_shutdown_deadline = now + grace_sec
+        else:
+            self._turn_shutdown_deadline = min(self._turn_shutdown_deadline, now + grace_sec)
+        turn_deadline = self._turn_shutdown_deadline
+
         reaper_task = self._reaper_task
         self._reaper_task = None
+        try:
+            if self._shutdown_kick_task is not None:
+                await self._shutdown_kick_task
+            else:
+                await self._kick_shutdown_convergence(grace_sec)
 
-        # Immediately trigger native cancel on all active turns (do NOT wait on in-flight reaper first).
-        for slot in list(self._slots.values()):
-            async with slot.lock:
-                owner = slot.owner
-                if owner is not None and owner.kind in ("send", "compact"):
-                    self._trigger_cancel_locked(slot, owner, grace_sec=grace_sec)
+            async def _converge_turns() -> None:
+                active_tasks = list(self._turn_tasks)
+                if not active_tasks:
+                    return
+                rem = max(0.0, turn_deadline - loop.time())
+                _, pending = await asyncio.wait(active_tasks, timeout=rem + 0.05)
+                if pending:
+                    kill_coros = []
+                    for slot in list(self._slots.values()):
+                        async with slot.lock:
+                            owner = slot.owner
+                            target = owner.cli if owner is not None else None
+                        if owner is not None and owner.state == "RUNNING" and target is not None:
+                            kill_coros.append(
+                                self._force_kill_if_still_running(slot, owner, target)
+                            )
+                    if kill_coros:
+                        await asyncio.gather(*kill_coros, return_exceptions=True)
+                    await asyncio.gather(*pending, return_exceptions=True)
 
-        async def _converge_turns() -> None:
-            active_tasks = list(self._turn_tasks)
-            if not active_tasks:
-                return
-            _, pending = await asyncio.wait(active_tasks, timeout=grace_sec + 0.25)
-            if pending:
-                for slot in list(self._slots.values()):
-                    async with slot.lock:
-                        owner = slot.owner
-                        target = owner.cli if owner is not None else None
-                    if owner is not None and owner.state == "RUNNING" and target is not None:
-                        await self._force_kill_if_still_running(slot, owner, target)
-                await asyncio.gather(*pending, return_exceptions=True)
+            async def _converge_probes() -> None:
+                if self._shutdown_wait_hooks:
+                    await asyncio.gather(
+                        *(hook() for hook in list(self._shutdown_wait_hooks)),
+                        return_exceptions=True,
+                    )
 
-        # Concurrently await turn convergence and any in-flight reaper task.
-        waiters: list[Awaitable[Any]] = [_converge_turns()]
-        if reaper_task is not None:
-            waiters.append(reaper_task)
-        await asyncio.gather(*waiters, return_exceptions=True)
+            async def _converge_idle_and_closes() -> None:
+                await self.evict_all_idle()
+                while self._bg_close_tasks:
+                    await asyncio.gather(*list(self._bg_close_tasks), return_exceptions=True)
 
-        # Final single-flight compensation pass for any remaining dirty_finish entries.
-        await self.flush_all_dirty_once(force=True)
+            waiters: list[Awaitable[Any]] = [
+                _converge_turns(),
+                _converge_probes(),
+                _converge_idle_and_closes(),
+                drain_cleanups(),
+            ]
+            if reaper_task is not None:
+                waiters.append(reaper_task)
+            await asyncio.gather(*waiters, return_exceptions=True)
 
-        # Close all remaining idle pooled CLI processes via EXCLUSIVE and drain background closes.
-        await self.evict_all_idle()
-        while self._bg_close_tasks:
-            await asyncio.gather(*list(self._bg_close_tasks), return_exceptions=True)
-        await drain_cleanups()
+            # Final concurrent sweep for any slots released after turns finished, then SIGKILL stragglers.
+            await _converge_idle_and_closes()
+            await drain_cleanups()
+            await kill_remaining_owned_pgids()
+
+            # Final single-flight compensation pass for any remaining dirty_finish entries.
+            await self.flush_all_dirty_once(force=True)
+        finally:
+            clear_loop_shutdown_deadline(loop)

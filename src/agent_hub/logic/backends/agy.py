@@ -16,7 +16,14 @@ from ..common import HubError, Object
 from ..mcp_catalog import check_workspace, read_catalog
 from ..tool_policy import AGY_BASE_PROMPT, Plan, agy_prompt
 from .base import Backend, DeltaOp, ProjectionOp, Result, TraceSpliceOp, describe, trace_id
-from .rpc import Rpc, _pgid_alive, converge_process_group, track_cleanup
+from .rpc import (
+    Rpc,
+    converge_process_group,
+    get_loop_shutdown_deadline,
+    register_owned_pgid,
+    signal_owned_pgid,
+    track_cleanup,
+)
 
 ANSI = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 QUOTA = re.compile(
@@ -195,10 +202,11 @@ class Agy(Backend):
                 start_new_session=True,
             )
             pgid = proc.pid
+            register_owned_pgid(pgid)
             try:
                 stdout, _ = await asyncio.wait_for(proc.communicate(), 35)
             finally:
-                if proc.returncode is None or _pgid_alive(pgid):
+                if proc.returncode is None or signal_owned_pgid(pgid, 0):
                     cleanup = track_cleanup(self._cleanup_command(proc, pgid))
                     await asyncio.shield(cleanup)
             out_text = stdout.decode(errors="replace")
@@ -215,17 +223,19 @@ class Agy(Backend):
 
     @staticmethod
     async def _cleanup_command(proc: asyncio.subprocess.Process, pgid: int) -> None:
+        loop = asyncio.get_running_loop()
         if proc.returncode is None:
             # Stateless one-shot agy CLI (models/usage) ignores SIGTERM/SIGINT/SIGHUP;
             # kill its process group immediately so shutdown/teardown does not stall.
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pgid, signal.SIGKILL)
+            signal_owned_pgid(pgid, signal.SIGKILL)
             with suppress(ProcessLookupError):
                 proc.kill()
             await proc.wait()
-            await converge_process_group(pgid, kill_sent=True)
+            await converge_process_group(pgid, deadline=loop.time(), kill_sent=True)
         else:
-            await converge_process_group(pgid)
+            sd = get_loop_shutdown_deadline(loop)
+            deadline = min(loop.time() + 1.5, sd) if sd is not None else loop.time() + 1.5
+            await converge_process_group(pgid, deadline=deadline)
 
     async def usage(self):
         return parse_usage(await self.command("usage"))

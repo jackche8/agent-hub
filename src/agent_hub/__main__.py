@@ -102,16 +102,12 @@ def main(*, confirm=confirm_desktop):
 
                 class _HubServer(uvicorn.Server):
                     def handle_exit(self, sig: int, frame: object) -> None:
-                        def _begin() -> None:
-                            runner.begin_shutdown()
-                            app.state.cancel_pending_probes()
-
                         try:
                             loop = asyncio.get_running_loop()
                         except RuntimeError:
-                            _begin()
+                            runner.begin_shutdown()
                         else:
-                            loop.call_soon_threadsafe(_begin)
+                            loop.call_soon_threadsafe(runner.begin_shutdown)
                         super().handle_exit(sig, frame)
 
                 config = uvicorn.Config(

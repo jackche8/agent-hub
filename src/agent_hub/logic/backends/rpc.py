@@ -8,7 +8,8 @@ import os
 import signal
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
-from typing import Self
+from typing import Any, Self
+from weakref import WeakKeyDictionary
 
 from ..common import HubError, Object
 
@@ -27,18 +28,64 @@ _TURN_METHODS = frozenset(
 
 
 _ACTIVE_CLEANUPS: set[asyncio.Task[None]] = set()
+_OWNED_PGIDS: set[int] = set()
+_LOOP_SHUTDOWN_DEADLINES: WeakKeyDictionary[asyncio.AbstractEventLoop, float] = WeakKeyDictionary()
+_LOOP_SHUTDOWN_EVENTS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event] = (
+    WeakKeyDictionary()
+)
 
 
-def _pgid_alive(pgid: int) -> bool:
+def register_owned_pgid(pgid: int) -> None:
+    """Record a process group created by this service via start_new_session=True."""
+    if pgid > 0:
+        _OWNED_PGIDS.add(pgid)
+
+
+def signal_owned_pgid(pgid: int, sig: int) -> bool:
+    """Signal a service-owned process group; discard immediately on first ESRCH to prevent PGID-reuse mis-kills."""
+    if pgid not in _OWNED_PGIDS:
+        return False
     try:
-        os.killpg(pgid, 0)
+        os.killpg(pgid, sig)
         return True
     except ProcessLookupError:
+        _OWNED_PGIDS.discard(pgid)
         return False
     except PermissionError:
         return True
     except OSError:
+        _OWNED_PGIDS.discard(pgid)
         return False
+
+
+def _loop_shutdown_event(loop: asyncio.AbstractEventLoop) -> asyncio.Event:
+    ev = _LOOP_SHUTDOWN_EVENTS.get(loop)
+    if ev is None:
+        ev = asyncio.Event()
+        _LOOP_SHUTDOWN_EVENTS[loop] = ev
+    return ev
+
+
+def set_loop_shutdown_deadline(
+    deadline: float, loop: asyncio.AbstractEventLoop | None = None
+) -> None:
+    """Publish or tighten the single shared shutdown deadline for all in-flight closes on this loop."""
+    target = loop if loop is not None else asyncio.get_running_loop()
+    existing = _LOOP_SHUTDOWN_DEADLINES.get(target)
+    if existing is None or deadline < existing:
+        _LOOP_SHUTDOWN_DEADLINES[target] = deadline
+    _loop_shutdown_event(target).set()
+
+
+def get_loop_shutdown_deadline(loop: asyncio.AbstractEventLoop | None = None) -> float | None:
+    target = loop if loop is not None else asyncio.get_running_loop()
+    return _LOOP_SHUTDOWN_DEADLINES.get(target)
+
+
+def clear_loop_shutdown_deadline(loop: asyncio.AbstractEventLoop | None = None) -> None:
+    target = loop if loop is not None else asyncio.get_running_loop()
+    _LOOP_SHUTDOWN_DEADLINES.pop(target, None)
+    _LOOP_SHUTDOWN_EVENTS.pop(target, None)
 
 
 def track_cleanup(coro: Awaitable[None]) -> asyncio.Task[None]:
@@ -68,29 +115,47 @@ async def drain_cleanups() -> None:
 async def converge_process_group(
     pgid: int,
     *,
+    deadline: float,
     term_sent: bool = False,
     kill_sent: bool = False,
-    term_grace: float = 1.5,
-    kill_grace: float = 1.5,
+    kill_grace: float = 1.0,
 ) -> None:
-    """Ensure every process remaining in `pgid` has exited (SIGTERM -> grace -> SIGKILL)."""
-    if not _pgid_alive(pgid):
+    """Converge a single service-owned process group up to caller-supplied `deadline`, then SIGKILL."""
+    if not signal_owned_pgid(pgid, 0):
         return
     loop = asyncio.get_running_loop()
     if not kill_sent:
         if not term_sent:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pgid, signal.SIGTERM)
-        deadline = loop.time() + term_grace
-        while _pgid_alive(pgid) and loop.time() < deadline:
-            await asyncio.sleep(0.02)
-    if _pgid_alive(pgid):
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(pgid, signal.SIGKILL)
-        deadline = loop.time() + kill_grace
-        while _pgid_alive(pgid) and loop.time() < deadline:
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pgid, signal.SIGKILL)
+            if not signal_owned_pgid(pgid, signal.SIGTERM):
+                return
+        while True:
+            if not signal_owned_pgid(pgid, 0):
+                return
+            sd = get_loop_shutdown_deadline(loop)
+            eff_deadline = min(deadline, sd) if sd is not None else deadline
+            remaining = eff_deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.02, remaining))
+    if not signal_owned_pgid(pgid, signal.SIGKILL):
+        return
+    kill_until = loop.time() + kill_grace
+    while loop.time() < kill_until:
+        if not signal_owned_pgid(pgid, signal.SIGKILL):
+            return
+        await asyncio.sleep(0.02)
+
+
+async def kill_remaining_owned_pgids(*, kill_grace: float = 1.0) -> None:
+    """Final shutdown sweep: SIGKILL every remaining service-owned process group at/past deadline."""
+    remaining = [pgid for pgid in list(_OWNED_PGIDS) if signal_owned_pgid(pgid, signal.SIGKILL)]
+    if not remaining:
+        return
+    loop = asyncio.get_running_loop()
+    until = loop.time() + kill_grace
+    while remaining and loop.time() < until:
+        remaining = [pgid for pgid in remaining if signal_owned_pgid(pgid, signal.SIGKILL)]
+        if remaining:
             await asyncio.sleep(0.02)
 
 
@@ -162,6 +227,7 @@ class Rpc:
             )
             self._transport = transport
             self.proc = asyncio.subprocess.Process(transport, protocol, loop)
+            register_owned_pgid(self.proc.pid)
         except OSError as exc:
             raise HubError("CLI_START_FAILED", f"Could not start CLI. {exc}") from exc
         self._reader = asyncio.create_task(self._read())
@@ -190,26 +256,70 @@ class Rpc:
             self._close_task = track_cleanup(self._close_impl())
         await asyncio.shield(self._close_task)
 
+    async def _wait_exited_until(self, phase_cap: float, *, share_of_shutdown: float) -> bool:
+        """Wait for self._proc_exited up to phase_cap, tightening automatically on shutdown deadline."""
+        loop = asyncio.get_running_loop()
+        while not self._proc_exited.is_set():
+            now = loop.time()
+            until = phase_cap
+            sd = get_loop_shutdown_deadline(loop)
+            if sd is not None:
+                rem = sd - now
+                if rem <= 0:
+                    return self._proc_exited.is_set()
+                until = min(until, now + rem * share_of_shutdown)
+            wait_sec = until - now
+            if wait_sec <= 0:
+                return self._proc_exited.is_set()
+            exited_wait = asyncio.create_task(self._proc_exited.wait())
+            waiters: set[asyncio.Task[Any]] = {exited_wait}
+            sd_ev = _loop_shutdown_event(loop)
+            sd_wait: asyncio.Task[bool] | None = None
+            if sd is None:
+                sd_wait = asyncio.create_task(sd_ev.wait())
+                waiters.add(sd_wait)
+            try:
+                await asyncio.wait(waiters, timeout=wait_sec, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for t in waiters:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+            if self._proc_exited.is_set():
+                return True
+            if sd_wait is not None and sd_ev.is_set():
+                continue
+            return False
+        return True
+
     async def _close_impl(self) -> None:
+        loop = asyncio.get_running_loop()
         pgid = self.proc.pid
         if self.proc.stdin:
             with suppress(OSError):
                 self.proc.stdin.close()
         term_sent = False
         kill_sent = False
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                await asyncio.wait_for(self._proc_exited.wait(), 1.5)
-                break
-            except TimeoutError:
-                if sig == signal.SIGTERM:
-                    term_sent = True
-                else:
-                    kill_sent = True
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(pgid, sig)
+        # Phase 1: EOF grace (max 1.5s, or half of remaining shutdown budget).
+        if not await self._wait_exited_until(loop.time() + 1.5, share_of_shutdown=0.5):
+            sd = get_loop_shutdown_deadline(loop)
+            if sd is None or loop.time() < sd:
+                term_sent = True
+                if signal_owned_pgid(pgid, signal.SIGTERM):
+                    # Phase 2: SIGTERM grace (max 1.5s, capped by shared shutdown deadline).
+                    await self._wait_exited_until(loop.time() + 1.5, share_of_shutdown=1.0)
+        if not self._proc_exited.is_set():
+            kill_sent = True
+            signal_owned_pgid(pgid, signal.SIGKILL)
+            if self.proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    self.proc.kill()
         await self._proc_exited.wait()
-        await converge_process_group(pgid, term_sent=term_sent, kill_sent=kill_sent)
+        sd = get_loop_shutdown_deadline(loop)
+        group_deadline = min(loop.time() + 1.5, sd) if sd is not None else loop.time() + 1.5
+        await converge_process_group(
+            pgid, deadline=group_deadline, term_sent=term_sent, kill_sent=kill_sent
+        )
         for task in (getattr(self, "_waiter", None), getattr(self, "_reader", None)):
             if task is not None:
                 task.cancel()

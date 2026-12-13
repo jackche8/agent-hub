@@ -16,7 +16,6 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from ..logic.backends.rpc import drain_cleanups
 from ..logic.common import HubError, Object
 from ..logic.projects import choose_directory
 from .projects import Projects
@@ -123,6 +122,7 @@ def http_app(
     pending_shared: dict[tuple[str, str, str], asyncio.Task] = {}
     pending_probes: set[asyncio.Task] = set()
     probes_shutting_down = False
+    probes_shutdown_event = asyncio.Event()
 
     def health_payload() -> Object:
         r = projects.runner
@@ -152,6 +152,31 @@ def http_app(
             raise HubError("JSON", "请提供 JSON 对象")
         return body
 
+    async def _await_probe_or_shutdown(task: asyncio.Task, *, cancel_on_client_cancel: bool):
+        """Await a probe task without blocking HTTP shutdown while its CLI cleans up in lifespan."""
+        waiter = asyncio.shield(task)
+        shutdown_waiter = asyncio.create_task(probes_shutdown_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {waiter, shutdown_waiter}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if waiter in done:
+                return await waiter
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+        except asyncio.CancelledError:
+            if probes_shutting_down:
+                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
+            if cancel_on_client_cancel and not task.done():
+                task.cancel()
+                with suppress(BaseException):
+                    await task
+            raise
+        finally:
+            for t in (waiter, shutdown_waiter):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(waiter, shutdown_waiter, return_exceptions=True)
+
     async def run_shared_probe(project_key: str, kind: str, backend: str, factory):
         # Share only in-flight CLI catalog/quota queries within the same project (README CLI isolation),
         # never across projects and never caching completed results.
@@ -172,38 +197,42 @@ def http_app(
                     t.exception()
 
             task.add_done_callback(_done)
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if probes_shutting_down:
-                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
-            raise
+        return await _await_probe_or_shutdown(task, cancel_on_client_cancel=False)
 
     async def run_probe(factory):
         if probes_shutting_down:
             raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
         task = asyncio.create_task(factory())
         pending_probes.add(task)
-        task.add_done_callback(pending_probes.discard)
-        try:
-            return await task
-        except asyncio.CancelledError:
-            if probes_shutting_down:
-                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
-            raise
-        finally:
-            if not task.done():
-                task.cancel()
-                with suppress(BaseException):
-                    await task
+
+        def _done(t: asyncio.Task) -> None:
+            pending_probes.discard(t)
+            if not t.cancelled():
+                t.exception()
+
+        task.add_done_callback(_done)
+        return await _await_probe_or_shutdown(task, cancel_on_client_cancel=True)
 
     def cancel_pending_probes() -> None:
         nonlocal probes_shutting_down
         if probes_shutting_down:
             return
         probes_shutting_down = True
+        probes_shutdown_event.set()
         for task in list(pending_probes):
             task.cancel()
+
+    async def wait_pending_probes() -> None:
+        while True:
+            pending = list(pending_probes)
+            if not pending:
+                break
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    projects.runner.register_shutdown_hooks(
+        on_begin=cancel_pending_probes,
+        on_wait=wait_pending_probes,
+    )
 
     @asynccontextmanager
     async def lifespan(app):
@@ -214,15 +243,7 @@ def http_app(
         try:
             yield
         finally:
-            projects.runner.begin_shutdown()
-            cancel_pending_probes()
-            while True:
-                pending = list(pending_probes)
-                if not pending:
-                    break
-                await asyncio.gather(*pending, return_exceptions=True)
             await projects.runner.shutdown()
-            await drain_cleanups()
             projects.close()
 
     async def health(_request: Request):

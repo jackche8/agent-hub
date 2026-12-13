@@ -2684,3 +2684,324 @@ async def test_r4_b3_models_and_usage_isolated_per_project_under_concurrency(
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+async def test_r5_shutdown_budget_concurrent_idle_probe_and_active_turn(
+    paths, tmp_path, monkeypatch
+):
+    import sqlite3
+    import sys
+    import time
+
+    from conftest import start_test_serve
+
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "r5_bin"
+    marker_dir = tmp_path / "r5_markers"
+    bin_dir.mkdir()
+    marker_dir.mkdir()
+
+    # Fake AGY ACP:
+    # - prompt "idle_desc:<tag>": spawns a same-group SIGTERM-ignoring descendant, completes turn.
+    # - prompt "idle_stubborn:<tag>": ignores SIGTERM and pauses on stdin EOF, completes turn.
+    # - prompt "dirty_ok": completes turn (caller holds DB write lock so finish enters dirty_finish).
+    # - prompt "hang_turn": emits partial text, records timestamp when session/cancel arrives, ignores cancel & SIGTERM.
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R5_DIR'])\n"
+        "stubborn_eof = False\n"
+        "sid = f's-{os.getpid()}'\n"
+        "def emit(obj):\n"
+        "    print(json.dumps({'jsonrpc': '2.0', **obj}), flush=True)\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw)\n"
+        "    mid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    params = req.get('params') or {}\n"
+        "    if method == 'initialize':\n"
+        "        emit({'id': mid, 'result': {'protocolVersion': 1}})\n"
+        "    elif method == 'session/new':\n"
+        "        emit({'id': mid, 'result': {'sessionId': sid}})\n"
+        "    elif method == 'session/set_model':\n"
+        "        emit({'id': mid, 'result': {}})\n"
+        "    elif method == 'session/cancel':\n"
+        "        (md / 'cancel-ts.txt').write_text(str(time.time()), encoding='utf-8')\n"
+        "    elif method == 'session/prompt':\n"
+        "        txt = ''.join(b.get('text', '') for b in params.get('prompt', []))\n"
+        "        if txt.startswith('idle_desc:'):\n"
+        "            tag = txt.split(':', 1)[1]\n"
+        "            ready = md / f'desc-{tag}.ready'\n"
+        "            code = f'import signal, time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); Path({str(ready)!r}).touch(); time.sleep(60)'\n"
+        "            ch = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "            end = time.monotonic() + 5.0\n"
+        "            while not ready.exists() and time.monotonic() < end:\n"
+        "                time.sleep(0.002)\n"
+        "            (md / f'pid-{tag}.txt').write_text(f'{os.getpid()},{ch.pid}', encoding='utf-8')\n"
+        "            emit({'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'warm'}}}})\n"
+        "            emit({'id': mid, 'result': {'stopReason': 'end_turn'}})\n"
+        "        elif txt.startswith('idle_stubborn:'):\n"
+        "            tag = txt.split(':', 1)[1]\n"
+        "            signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "            stubborn_eof = True\n"
+        "            (md / f'pid-{tag}.txt').write_text(f'{os.getpid()},{os.getpid()}', encoding='utf-8')\n"
+        "            emit({'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'stub'}}}})\n"
+        "            emit({'id': mid, 'result': {'stopReason': 'end_turn'}})\n"
+        "        elif txt == 'dirty_ok':\n"
+        "            (md / 'dirty-pid.txt').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "            (md / 'dirty-ready.txt').touch()\n"
+        "            end = time.monotonic() + 5.0\n"
+        "            while not (md / 'dirty-go.txt').exists() and time.monotonic() < end:\n"
+        "                time.sleep(0.002)\n"
+        "            emit({'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'dirty-ok'}}}})\n"
+        "            emit({'id': mid, 'result': {'stopReason': 'end_turn'}})\n"
+        "        elif txt == 'hang_turn':\n"
+        "            signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "            stubborn_eof = True\n"
+        "            (md / 'hang-pid.txt').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "            emit({'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'partial-r5'}}}})\n"
+        "            (md / 'hang-started.txt').touch()\n"
+        "if stubborn_eof:\n"
+        "    time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o700)
+
+    # Fake Codex: hangs in model/list, ignores stdin EOF and SIGTERM.
+    fake_codex = bin_dir / "codex"
+    fake_codex.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R5_DIR'])\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw)\n"
+        "    mid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'id': mid, 'result': {}}), flush=True)\n"
+        "    elif method == 'model/list':\n"
+        "        (md / 'probe-codex.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o700)
+
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R5_DIR", str(marker_dir))
+
+    proc, port = start_test_serve(paths)
+    base = f"http://127.0.0.1:{port}"
+    tracked_pgids: list[int] = []
+    tracked_pids: list[int] = []
+    locker: sqlite3.Connection | None = None
+    try:
+        async with httpx.AsyncClient(base_url=base, trust_env=False, timeout=15.0) as http:
+            # 1. Warm 4 idle AGY slots with SIGTERM-ignoring descendants + 2 stubborn main idle AGY slots.
+            for idx in range(4):
+                r = await http.post(
+                    "/api/agent/run",
+                    json={
+                        "backend": "agy",
+                        "params": {"prompt": f"idle_desc:d{idx}", "wait": True},
+                    },
+                )
+                assert r.status_code == 200 and r.json()["status"] == "completed", r.text
+                m_p, c_p = map(int, (marker_dir / f"pid-d{idx}.txt").read_text().split(","))
+                tracked_pgids.append(m_p)
+                tracked_pids.extend([m_p, c_p])
+
+            for idx in range(2):
+                r = await http.post(
+                    "/api/agent/run",
+                    json={
+                        "backend": "agy",
+                        "params": {"prompt": f"idle_stubborn:s{idx}", "wait": True},
+                    },
+                )
+                assert r.status_code == 200 and r.json()["status"] == "completed", r.text
+                m_p, _ = map(int, (marker_dir / f"pid-s{idx}.txt").read_text().split(","))
+                tracked_pgids.append(m_p)
+                tracked_pids.append(m_p)
+
+            # 2. Start 1 uncooperative active AGY turn AND 1 blocking Codex models probe.
+            hang_resp = (
+                await http.post(
+                    "/api/agent/run",
+                    json={"backend": "agy", "params": {"prompt": "hang_turn", "wait": False}},
+                )
+            ).json()
+            hang_aid = hang_resp["agent_id"]
+            hang_tid = hang_resp["turn_id"]
+            await _r2_wait_until((marker_dir / "hang-started.txt").exists, timeout=4.0)
+            hang_pid = int((marker_dir / "hang-pid.txt").read_text().strip())
+            tracked_pgids.append(hang_pid)
+            tracked_pids.append(hang_pid)
+
+            probe_task = asyncio.create_task(
+                http.post("/api/hub/models", json={"backend": "codex"})
+            )
+            await _r2_wait_until((marker_dir / "probe-codex.pid").exists, timeout=4.0)
+            probe_pid = int((marker_dir / "probe-codex.pid").read_text().strip())
+            tracked_pgids.append(probe_pid)
+            tracked_pids.append(probe_pid)
+
+            # 3. Put one slot into dirty_finish right before SIGTERM so shutdown() must flush it.
+            created_dirty = (
+                await http.post(
+                    "/api/agent/create", json={"backend": "agy", "params": {"name": "D"}}
+                )
+            ).json()
+            dirty_aid = created_dirty["agent_id"]
+            dirty_send = (
+                await http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "agy",
+                        "params": {"agent_id": dirty_aid, "prompt": "dirty_ok", "wait": False},
+                    },
+                )
+            ).json()
+            dirty_tid = dirty_send["turn_id"]
+            await _r2_wait_until((marker_dir / "dirty-ready.txt").exists, timeout=4.0)
+            locker = sqlite3.connect(paths.directory / "hub.db", isolation_level=None, timeout=5.0)
+            locker.execute("BEGIN IMMEDIATE")
+            (marker_dir / "dirty-go.txt").touch()
+            async with asyncio.timeout(5.0):
+                while True:
+                    h = (await http.get("/api/health")).json()
+                    if h["pending_finishes"] >= 1:
+                        break
+                    await asyncio.sleep(0.01)
+            dp = int((marker_dir / "dirty-pid.txt").read_text().strip())
+            tracked_pgids.append(dp)
+            tracked_pids.append(dp)
+            # Release SQLite lock immediately before SIGTERM so shutdown() flushes dirty_finish.
+            locker.execute("ROLLBACK")
+            locker.close()
+            locker = None
+
+            # 4. Send SIGTERM: native cancel MUST fire immediately, total shutdown MUST stay under 5s!
+            sigterm_wall = time.time()
+            t0 = time.monotonic()
+            proc.terminate()
+            rc = await asyncio.to_thread(proc.wait, 6.0)
+            elapsed = time.monotonic() - t0
+            assert rc in (0, -15)
+            await asyncio.gather(probe_task, return_exceptions=True)
+
+            # Must honor 3s turn grace (>= 2.8s) AND converge concurrently well within 5s budget (< 4.5s)!
+            assert 2.8 <= elapsed < 4.5, f"shutdown elapsed {elapsed:.3f}s outside [2.8, 4.5)s"
+
+            # Native cancel MUST have been sent immediately on signal (NOT delayed behind the 3s probe!).
+            assert (marker_dir / "cancel-ts.txt").exists(), "native session/cancel was never sent"
+            cancel_delay = float((marker_dir / "cancel-ts.txt").read_text().strip()) - sigterm_wall
+            assert cancel_delay < 0.8, f"native cancel delayed {cancel_delay:.3f}s after SIGTERM"
+
+            # ZERO surviving processes or process groups anywhere.
+            for p in tracked_pids:
+                assert not _r4_pid_or_pgid_alive(p), f"process {p} leaked after shutdown"
+            for pg in tracked_pgids:
+                assert not _r4_pid_or_pgid_alive(pg), f"pgid {pg} leaked after shutdown"
+
+        # 5. Verify DB terminal states (DAEMON_RESTARTED preserving partial answer + dirty_finish flushed).
+        check_store = Sessions(paths)
+        try:
+            hang_row = check_store.turn(hang_aid, hang_tid)
+            assert hang_row["status"] == "error"
+            assert hang_row["error"]["code"] == "DAEMON_RESTARTED"
+            assert hang_row["answer"] == "partial-r5"
+            dirty_row = check_store.turn(dirty_aid, dirty_tid)
+            assert dirty_row["status"] == "completed"
+            assert dirty_row["answer"] == "dirty-ok"
+        finally:
+            check_store.close()
+    finally:
+        (marker_dir / "dirty-go.txt").touch()
+        if locker is not None:
+            try:
+                locker.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            locker.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for pg in tracked_pgids:
+            try:
+                os.killpg(pg, 9)
+            except ProcessLookupError:
+                pass
+        for p in tracked_pids:
+            try:
+                os.kill(p, 9)
+            except ProcessLookupError:
+                pass
+
+
+async def test_r5_pgid_ownership_and_esrch_no_reuse_miskill(monkeypatch):
+    import signal
+
+    from agent_hub.logic.backends import rpc as rpc_mod
+
+    loop = asyncio.get_running_loop()
+
+    # 1. Unowned PGID must NEVER be signalled.
+    calls: list[tuple[int, int]] = []
+
+    def fake_killpg_unowned(pgid: int, sig: int) -> None:
+        calls.append((pgid, sig))
+
+    monkeypatch.setattr(os, "killpg", fake_killpg_unowned)
+    await rpc_mod.converge_process_group(999991, deadline=loop.time() + 0.05)
+    assert calls == []
+
+    # 2. Owned PGID returning ESRCH on SIGTERM must return immediately and NEVER send SIGKILL
+    #    even if the OS reuses that PGID right afterwards.
+    calls.clear()
+    pgid_a = 999992
+    rpc_mod.register_owned_pgid(pgid_a)
+    reused_a = False
+
+    def fake_killpg_term_esrch(pgid: int, sig: int) -> None:
+        nonlocal reused_a
+        calls.append((pgid, sig))
+        if sig == signal.SIGTERM:
+            reused_a = True
+            raise ProcessLookupError()
+        if sig == 0 and not reused_a:
+            return
+        # Simulate newly reused PGID responding alive to any further probe/kill!
+        return
+
+    monkeypatch.setattr(os, "killpg", fake_killpg_term_esrch)
+    await rpc_mod.converge_process_group(pgid_a, deadline=loop.time() + 0.05)
+    assert (pgid_a, signal.SIGKILL) not in calls
+    assert calls == [(pgid_a, 0), (pgid_a, signal.SIGTERM)]
+    # Subsequent attempts on the discarded PGID also send nothing.
+    assert not rpc_mod.signal_owned_pgid(pgid_a, signal.SIGKILL)
+    assert calls == [(pgid_a, 0), (pgid_a, signal.SIGTERM)]
+
+    # 3. Owned PGID disappearing during grace poll (ESRCH on probe 0) must return immediately
+    #    without falling through to SIGKILL on a reused PGID.
+    calls.clear()
+    pgid_b = 999993
+    rpc_mod.register_owned_pgid(pgid_b)
+    probe_count = 0
+
+    def fake_killpg_poll_esrch(pgid: int, sig: int) -> None:
+        nonlocal probe_count
+        calls.append((pgid, sig))
+        if sig == 0:
+            probe_count += 1
+            if probe_count == 2:
+                raise ProcessLookupError()
+
+    monkeypatch.setattr(os, "killpg", fake_killpg_poll_esrch)
+    await rpc_mod.converge_process_group(pgid_b, deadline=loop.time() + 0.05)
+    assert (pgid_b, signal.SIGKILL) not in calls
+    assert calls == [(pgid_b, 0), (pgid_b, signal.SIGTERM), (pgid_b, 0)]

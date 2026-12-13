@@ -1493,7 +1493,8 @@ summary::-webkit-details-marker {
   padding: 0 8px;
   font-size: 11.5px;
 }
-/* A text box holds its text in blocks; when there are several, one out of view is not laid out. */
+/* A text box holds its text in blocks. Blocks far from the end (see trace.js) are laid out only
+   in view, at the height they last had or a guess. */
 .td-box {
   max-height: 320px;
   overflow: auto;
@@ -1508,10 +1509,13 @@ summary::-webkit-details-marker {
   font: 12px/1.6 ui-monospace, monospace;
   color: #2d3b38;
 }
-.td-box > pre:not(:only-child),
-.df-part:not(:only-child) {
-  content-visibility: auto;
+.td-box > pre,
+.df-part {
   contain-intrinsic-block-size: auto 3840px;
+}
+.td-box > pre.far,
+.df-part.far {
+  content-visibility: auto;
 }
 .td-in {
   max-height: 140px;
@@ -1549,21 +1553,29 @@ summary::-webkit-details-marker {
 .td-diff + .td-diff {
   border-top: 1px solid var(--line);
 }
+/* A diff's head wraps where it is narrow: the path, the kind of change with the path moved to,
+   and the counts all show in full. */
 .df-head {
   display: flex;
-  gap: 8px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
   padding: 6px 10px 2px;
   font: 12px ui-monospace, monospace;
 }
+.df-path,
 .df-kind {
-  flex-shrink: 0;
-  color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .df-path {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: 1 1 auto;
+}
+.df-kind {
+  color: var(--muted);
+}
+.df-head > .tl-stat {
+  margin-left: auto;
   white-space: nowrap;
 }
 .df-body {

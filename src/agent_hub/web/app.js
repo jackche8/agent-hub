@@ -240,7 +240,14 @@ function settle() {
     last.insertAdjacentHTML('beforeend', '<span class="caret" aria-hidden="true"></span>')
   }
 }
+// A reader inside a result that still shows whole keeps it whole: once it grows past the cut,
+// the lines being read would be left out.
+function hold(root) {
+  for (const box of root.querySelectorAll('.td-out[data-box]:not(.td-long)'))
+    if (!atEnd(box)) seen(box.closest('.turn').dataset.turn).full.add(box.dataset.box)
+}
 function renderTurns(items, a = current()) {
+  hold(thread)
   const ids = new Set(items.map((m) => m.turn_id))
   keepOnly(ids)
   for (const id of opened.keys()) if (!ids.has(id)) opened.delete(id)
@@ -330,6 +337,7 @@ function paintTurn(m, follow = true) {
   const el = thread.querySelector(`.turn[data-turn="${CSS.escape(m.turn_id)}"]`)
   if (!el) return
   const bottom = follow && nearBottom()
+  if (follow) hold(el)
   patch(el, turnHTML(m, state.missing ? state.missing.agent : current(), !state.missing), follow, true)
   painted.delete(thread)
   if (bottom) thread.scrollTop = thread.scrollHeight

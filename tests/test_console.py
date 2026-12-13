@@ -1869,49 +1869,59 @@ async def test_reply_details_stay_open(page, paths, console):
 
 async def test_output_keeps_reading_place(page, paths, console):
     """A growing command output is patched in place: its box keeps the focus, follows its end
-    only while the reader is there, and keeps the reading place otherwise, also when the
-    output grows past the cut."""
+    only while the reader is there, and keeps the reading place otherwise. Past the cut, a box
+    at its end shows its first and last lines; one the reader is inside stays whole."""
     api = await api_for(page, console)
     aid = (await api("agent/create", name="Reader"))["agent_id"]
     store = Sessions(paths)
+    sizes = {"c": 300, "d": 390}
 
-    def command(n, status="running"):
-        output = "\n".join(f"line {i:03d}" for i in range(n))
-        return {**TOOL, "id": "c", "status": status, "arguments": "make", "output": output}
+    def command(key, n, status="running"):
+        output = "\n".join(f"{key} {i:03d}" for i in range(n))
+        return {**TOOL, "id": key, "status": status, "arguments": key, "output": output}
 
-    def grow(n):
-        store.progress(live, answer="", trace=[command(n)])
+    def grow(**more):
+        sizes.update(more)
+        store.progress(live, answer="", trace=[command(k, n) for k, n in sizes.items()])
 
     try:
         with store.write():
             live = store.reserve(aid, "跑", "send", source="console")
-        grow(300)
+        grow()
         await page.goto(console)
         turn = page.locator(f'.turn[data-turn="{live}"]')
-        await turn.locator(".tl-row").click()
+        rows = turn.locator(".tl-row")
+        await rows.first.click()
         out = turn.locator(".tl-detail .td-out")
-        await expect(out).to_contain_text("line 299")
+        await expect(out).to_contain_text("c 299")
         place = """o => [o === window.box, o === document.activeElement, o.scrollTop,
           o.scrollHeight - o.scrollTop - o.clientHeight < 24]"""
         await out.evaluate("o => { window.box = o; o.focus() }")
         # At its end: it stays there.
         assert (await out.evaluate(place))[3]
-        grow(301)
-        await expect(out).to_contain_text("line 300")
+        grow(c=301)
+        await expect(out).to_contain_text("c 300")
         kept = await out.evaluate(place)
         assert kept[:2] == [True, True] and kept[3], kept
         # Scrolled up by hand: the place stays.
         await out.evaluate("o => { o.scrollTop = 1500 }")
-        grow(302)
-        await expect(out).to_contain_text("line 301")
+        grow(c=302)
+        await expect(out).to_contain_text("c 301")
         assert await out.evaluate(place) == [True, True, 1500, False]
-        # Past the cut (400 lines): the same box, the first lines still in the same place.
-        grow(450)
+        # Reading line 275 while the output grows past the cut (400 lines): nothing is cut
+        # away, the place stays.
+        await out.evaluate("o => { o.scrollTop = 275 * 19.2 }")
+        top = await out.evaluate("o => o.scrollTop")
+        grow(c=401)
+        await expect(out).to_contain_text("c 400")
+        await expect(out.locator(".td-gap")).to_have_count(0)
+        assert await out.evaluate(place) == [True, True, top, False]
+        # At its end when it grows past the cut: the first and last lines, still at the end.
+        await rows.nth(1).click()
+        await expect(out).to_contain_text("d 389")
+        await out.evaluate("o => { window.box = o; o.focus() }")
+        grow(d=450)
         await expect(out.locator(".td-gap")).to_have_text("中间 250 行未显示")
-        assert await out.evaluate(place) == [True, True, 1500, False]
-        await out.evaluate("o => { o.scrollTop = o.scrollHeight }")
-        grow(460)
-        await expect(out).to_contain_text("line 459")
         kept = await out.evaluate(place)
         assert kept[:2] == [True, True] and kept[3], kept
         # The buttons above it keep the focus too, while the counts and the status beside
@@ -1920,11 +1930,12 @@ async def test_output_keeps_reading_place(page, paths, console):
         focused = "b => { window.button = b; b.focus() }"
         same = "() => window.button === document.activeElement && window.button.isConnected"
         await detail.get_by_role("button", name="显示全部").evaluate(focused)
-        grow(470)
+        grow(d=470)
         await expect(detail.locator(".td-size")).to_contain_text("470 行")
         assert await page.evaluate(same)
         await detail.get_by_role("button", name="复制全部结果").evaluate(focused)
-        store.progress(live, answer="", trace=[command(470, "completed")])
+        trace = [command("c", 402), command("d", 470, "completed")]
+        store.progress(live, answer="", trace=trace)
         await expect(detail.locator(".td-status")).to_have_text("完成")
         assert await page.evaluate(same)
     finally:
@@ -2051,5 +2062,156 @@ async def test_opened_row_keeps_card(page, paths, console):
         assert await page.evaluate(
             "window.box === document.activeElement && window.box.isConnected"
         )
+    finally:
+        store.close()
+
+
+async def test_full_output_stays_at_end(page, paths, console):
+    """A result box at its end stays there with long wrapped lines, on a phone and a desktop:
+    when a long output first opens, after 显示全部, and after one more line."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Ender"))["agent_id"]
+    store = Sessions(paths)
+    wide = "x" * 90
+
+    def command(key, n):
+        output = "\n".join(f"line {i} {wide} END" for i in range(n))
+        return {**TOOL, "id": key, "status": "running", "arguments": key, "output": output}
+
+    # Distance from the end once layout has settled (two frames).
+    end = """o => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(
+      () => r(o.scrollHeight - o.scrollTop - o.clientHeight))))"""
+    try:
+        with store.write():
+            live = store.reserve(aid, "跑", "send", source="console")
+        n = 4220
+        store.progress(live, answer="", trace=[command("big", n), command("mid", 300)])
+        for size in ({"width": 390, "height": 844}, {"width": 1280, "height": 820}):
+            await page.set_viewport_size(size)
+            await page.goto(console)
+            turn = page.locator(f'.turn[data-turn="{live}"]')
+            out = turn.locator(".tl-detail .td-out")
+            await turn.locator(".tl-row").nth(1).click()
+            await expect(out).to_contain_text("line 299 ")
+            assert await out.evaluate(end) < 24, size
+            await turn.locator(".tl-row").first.click()
+            await expect(out.locator(".td-gap")).to_be_visible()
+            assert await out.evaluate(end) < 24, size
+            await turn.locator(".tl-detail").get_by_role("button", name="显示全部").click()
+            await expect(out).to_contain_text("line 2000 ")
+            assert await out.evaluate(end) < 24, size
+            n += 1
+            store.progress(live, answer="", trace=[command("big", n), command("mid", 300)])
+            await expect(out).to_contain_text(f"line {n - 1} ")
+            assert await out.evaluate(end) < 24, size
+    finally:
+        store.close()
+
+
+async def test_move_path_fits(page, paths, console):
+    """On a phone a file change's head wraps: its path, the kind of change with the path it
+    moved to, and its counts all show in full."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Mover"))["agent_id"]
+    moved = "src/agent_hub/web/components/process/renamed_process_card.js"
+    kind = {"type": "update", "move_path": moved}
+    files = [{"path": "src/agent_hub/web/old.js", "kind": kind, "diff": "@@ -1 +1 @@\n-a\n+abc"}]
+    change = {"kind": "fileChange", "id": "f1", "tool": "fileChange", "status": "completed"}
+    change |= {"arguments": "", "output": json.dumps(files)}
+    store = Sessions(paths)
+    try:
+        done = finished(store, aid, "改", "好", trace=[change])
+        await page.set_viewport_size({"width": 390, "height": 844})
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{done}"]')
+        await turn.locator(".proc-head").click()
+        await turn.locator(".tl-row").click()
+        head = turn.locator(".df-head")
+        await expect(head.locator(".df-kind")).to_have_text(f"修改 → {moved}")
+        await expect(head.locator(".df-path")).to_have_text("src/agent_hub/web/old.js")
+        await expect(head.locator(".tl-stat")).to_have_text("+1 −1")
+        fits = """h => {
+          const box = h.getBoundingClientRect()
+          return [...h.children].map((c) => {
+            const r = c.getBoundingClientRect()
+            return r.width > 0 && r.left >= box.left - 1 && r.right <= box.right + 1 &&
+              c.scrollWidth <= c.clientWidth + 1
+          })
+        }"""
+        assert await head.evaluate(fits) == [True, True, True]
+    finally:
+        store.close()
+
+
+async def test_blocks_keep_code_points(page, paths, console):
+    """Long lines split into blocks, and the first and last part of a cut line, never split a
+    character: a CJK character and an emoji at the edges stay whole."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Splitter"))["agent_id"]
+    # Blocks hold 20 000 UTF-16 units: 𠀀 sits across the first edge, 😀 across the second.
+    whole = "a" * 19999 + "𠀀" + "b" * 19997 + "😀" + "c" * 10
+    # A cut line keeps its first 40 000 and last 16 000 units; an emoji sits across each edge.
+    cut = "x" * 39999 + "😀" + "y" * 300000 + "😀" + "z" * 15999
+    calls = [
+        {**TOOL, "id": "w", "status": "completed", "arguments": "w", "output": whole},
+        {**TOOL, "id": "c", "status": "completed", "arguments": "c", "output": cut},
+    ]
+    store = Sessions(paths)
+    try:
+        done = finished(store, aid, "长", "好", trace=calls)
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{done}"]')
+        await turn.locator(".proc-head").click()
+        out = turn.locator(".tl-detail .td-out")
+        lone = "/[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/"
+        check = f"""(o, text) => {{
+          const parts = [...o.querySelectorAll('pre')].map((p) => p.textContent)
+          return [parts.length, parts.some((p) => {lone}.test(p)), parts.join('') === text]
+        }}"""
+        await turn.locator(".tl-row").first.click()
+        await expect(out).to_contain_text("ccc")
+        assert await out.evaluate(check, whole) == [3, False, True]
+        await turn.locator(".tl-row").nth(1).click()
+        await expect(out.locator(".td-gap")).to_be_visible()
+        shown = "x" * 39999 + "😀" + "z" * 15999
+        assert await out.evaluate(check, shown) == [2, False, True]
+    finally:
+        store.close()
+
+
+async def test_whole_output_at_turn_end(page, paths, console):
+    """The full repaint when a turn ends also keeps a result the reader is inside whole."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Ending"))["agent_id"]
+    store = Sessions(paths)
+
+    def command(n, status="running"):
+        output = "\n".join(f"c {i:03d}" for i in range(n))
+        return {**TOOL, "id": "c", "status": status, "arguments": "c", "output": output}
+
+    # Only the full refresh sees the end: live requests for the turn fail.
+    async def full_only(route):
+        if json.loads(route.request.post_data)["params"].get("turn_id"):
+            await route.abort()
+        else:
+            await route.continue_()
+
+    try:
+        with store.write():
+            live = store.reserve(aid, "跑", "send", source="console")
+        store.progress(live, answer="", trace=[command(300)])
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{live}"]')
+        await turn.locator(".tl-row").click()
+        out = turn.locator(".tl-detail .td-out")
+        await expect(out).to_contain_text("c 299")
+        await out.evaluate("o => { o.scrollTop = 275 * 19.2 }")
+        top = await out.evaluate("o => o.scrollTop")
+        await page.route("**/api/agent/messages", full_only)
+        store.finish(live, "completed", answer="好", trace=[command(450, "completed")])
+        await expect(page.locator(".turn.live")).to_have_count(0)
+        await expect(out).to_contain_text("c 449")
+        await expect(out.locator(".td-gap")).to_have_count(0)
+        assert await out.evaluate("o => o.scrollTop") == top
     finally:
         store.close()

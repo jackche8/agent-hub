@@ -325,13 +325,16 @@ export function size(s) {
 }
 
 // One cut for long text and long diffs (see LINES).
+// Where text is cut, the cut moves off the middle of a surrogate pair: no character is split.
+const pair = (s, i) => s.charCodeAt(i) >>> 10 === 0x36 && s.charCodeAt(i + 1) >>> 10 === 0x37
+const edge = (s, i) => (i > 0 && pair(s, i - 1) ? i - 1 : i)
 // Lines up to `limit` characters; a first line that alone is longer is cut.
 function fit(lines, limit, end = false) {
   const out = []
   let chars = 0
   for (const l of end ? lines.toReversed() : lines) {
     if (chars + l.length > limit) {
-      if (!out.length) out.push(end ? l.slice(-limit) : l.slice(0, limit))
+      if (!out.length) out.push(end ? l.slice(edge(l, l.length - limit)) : l.slice(0, edge(l, limit)))
       break
     }
     out.push(l)
@@ -369,7 +372,10 @@ function blocks(lines, split = true) {
   for (const l of lines) {
     if (split && l.length > BLOCK) {
       flush()
-      for (let i = 0; i < l.length; i += BLOCK) out.push([l.slice(i, i + BLOCK)])
+      for (let i = 0, j; i < l.length; i = j) {
+        j = Math.min(edge(l, i + BLOCK), l.length)
+        out.push([l.slice(i, j)])
+      }
       continue
     }
     if (cur.length === CHUNK || chars + l.length > BLOCK) flush()
@@ -379,14 +385,32 @@ function blocks(lines, split = true) {
   flush()
   return out
 }
+// Blocks before the last CHUNK lines or BLOCK characters are "far": the browser lays them out
+// only once they come into view, with a guessed height until then. The end is always laid
+// out, so a box kept at its end lands there exactly, whatever the lines wrap to.
+function far(list) {
+  const out = list.map(() => true)
+  let lines = 0
+  let chars = 0
+  for (let i = list.length - 1; i >= 0 && lines < CHUNK && chars < BLOCK; i--) {
+    out[i] = false
+    lines += list[i].length
+    for (const l of list[i]) chars += l.length + 1
+  }
+  return out
+}
 const gapHTML = (cut) => `<div class="td-gap">${cut.gap}</div>`
 // A text box. `key` names it for 显示全部 and the focus after it. A newline right after <pre>
 // is dropped by the parser, so each block starts with one.
 function textHTML(cls, name, body, key, full, stick = '') {
   const lines = body.split('\n')
   const cut = full ? null : clip(lines)
-  const pre = (ls) => `<pre>\n${esc(ls.join('\n'))}</pre>`
-  const inner = cut ? pre(cut.head) + gapHTML(cut) + pre(cut.tail) : blocks(lines).map(pre).join('')
+  const pre = (ls, away) => `<pre${away ? ' class="far"' : ''}>\n${esc(ls.join('\n'))}</pre>`
+  const all = cut ? [] : blocks(lines)
+  const away = far(all)
+  const inner = cut
+    ? pre(cut.head) + gapHTML(cut) + pre(cut.tail)
+    : all.map((b, i) => pre(b, away[i])).join('')
   const html = `<div class="td-box ${cls}${cut ? ' td-long' : ''}" tabindex="0" role="region" aria-label="${name}${cut ? '（部分）' : ''}" data-box="${esc(key)}"${stick}>${inner}</div>`
   return { html, cut, lines: lines.length }
 }
@@ -397,9 +421,10 @@ function diffHTML(path, lines, key, full, note = '') {
     return `<div class="df-line ${k}">${esc(l || ' ')}</div>`
   }
   const rows = (ls) => ls.map(row).join('')
-  const inner = cut
-    ? rows(cut.head) + gapHTML(cut) + rows(cut.tail)
-    : blocks(lines, false).map((b) => `<div class="df-part">${rows(b)}</div>`).join('')
+  const all = cut ? [] : blocks(lines, false)
+  const away = far(all)
+  const part = (b, i) => `<div class="df-part${away[i] ? ' far' : ''}">${rows(b)}</div>`
+  const inner = cut ? rows(cut.head) + gapHTML(cut) + rows(cut.tail) : all.map(part).join('')
   const html = `<div class="td-diff"><div class="df-head"><span class="df-path">${esc(path)}</span>${note}${statsHTML(stats(lines))}</div><div class="df-body" tabindex="0" role="region" aria-label="${esc(path)} 改动" data-box="${esc(key)}">${inner}</div></div>`
   return { html, cut }
 }

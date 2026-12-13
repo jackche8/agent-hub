@@ -2888,11 +2888,11 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
         )
 
         # Late callback and direct store.progress (both full and answer-only) cannot overwrite finished turn.
+        before_late = store.turn(aid, tid)
         captured_cb["fn"]("LATE_CB", [{"tool": "bad"}])
         real_progress(tid, answer="LATE_DIRECT", trace=[{"tool": "bad"}])
         real_progress(tid, answer="LATE_ANS_ONLY", trace=None)
-        assert store.turn(aid, tid)["answer"] == done["answer"]
-        assert store.turn(aid, tid)["status"] == "completed"
+        assert store.turn(aid, tid) == before_late
 
         # 4. Decision #29 (no turn timeout — wait expiry keeps turn running; active cancel preserves partial),
         #    HubError, RuntimeError, and recover_daemon_restart() all preserve partial progress.

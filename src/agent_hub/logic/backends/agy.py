@@ -328,8 +328,14 @@ class Agy(Backend):
             params["sessionId"] = previous
             method = "session/resume"
         result = await cli.request(method, params)
-        sid = result.get("sessionId") or previous
-        if not sid:
+        returned = result.get("sessionId")
+        if previous and returned is not None and returned != previous:
+            raise HubError(
+                "SESSION_MISMATCH",
+                f"AGY 恢复会话返回了不匹配的原生会话 ID（预期 {previous}，收到 {returned}）",
+            )
+        sid = returned or previous
+        if not isinstance(sid, str) or not sid:
             raise HubError("SESSION_MISMATCH", "AGY 未返回预期的原生会话 ID")
         if plan.model:
             await cli.request("session/set_model", {"sessionId": sid, "modelId": plan.model})

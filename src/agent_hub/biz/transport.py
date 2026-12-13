@@ -222,7 +222,7 @@ def http_app(
             domain, op = request.path_params["domain"], request.path_params["op"]
             if domain not in OPS or op not in OPS[domain]:
                 raise HubError("INVALID_OPERATION", f"没有 {domain}.{op} 操作，请用 help 查找")
-            service = projects.resolve_explicit(request.headers.get("X-Agent-Project"))
+            service = await projects.resolve_explicit(request.headers.get("X-Agent-Project"))
             result = await service.call(
                 domain, op, body.get("backend"), body.get("params"), source="mcp"
             )
@@ -262,7 +262,7 @@ def http_app(
                 )
             if domain == "operator" and op == "project_pick":
                 return JSONResponse({"path": await choose_directory(projects.start.project)})
-            service = projects.resolve(request.headers.get("X-Agent-Project"))
+            service = await projects.resolve(request.headers.get("X-Agent-Project"))
             if (
                 domain == "hub"
                 and op == "usage"

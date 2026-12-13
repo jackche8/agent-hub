@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -11,7 +12,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -315,6 +316,7 @@ class PendingFinish:
     last_error: str
     next_retry_at: float
     retry_delay: float = NON_LOCK_INITIAL_RETRY_SEC
+    native_turn: str | None = None
 
     def overlay_on(self, record: Object, *, include_trace: bool = True) -> Object:
         return _overlay_turn(record, self, include_trace=include_trace)
@@ -491,6 +493,7 @@ class Runner:
         self._reaper_task: asyncio.Task[None] | None = None
         self._turn_tasks: set[asyncio.Task[Any]] = set()
         self._bg_close_tasks: set[asyncio.Task[None]] = set()
+        self._pending_mutations: int = 0
         self.recovered_projects: set[str] = set()
 
     @property
@@ -507,7 +510,8 @@ class Runner:
 
     @property
     def active_ops(self) -> int:
-        return sum(1 for slot in self._slots.values() if slot.owner is not None)
+        slot_ops = sum(1 for slot in self._slots.values() if slot.owner is not None)
+        return slot_ops + self._pending_mutations
 
     @property
     def running_turns(self) -> int:
@@ -532,6 +536,20 @@ class Runner:
         if self._shutting_down:
             raise HubError("SERVICE_DRAINING", "服务正在停机，不能重新开放派发")
         self._draining = False
+
+    def require_not_draining(self) -> None:
+        if self._draining or self._shutting_down:
+            raise HubError("SERVICE_DRAINING", "服务正在发布排空或即将重启，暂停接收新变更。")
+
+    @contextmanager
+    def track_mutation(self):
+        """Count an in-flight non-slot mutation (probe / desktop confirm / DB write) in active_ops."""
+        self.require_not_draining()
+        self._pending_mutations += 1
+        try:
+            yield
+        finally:
+            self._pending_mutations -= 1
 
     def slot(self, key: SlotKey) -> Slot:
         existing = self._slots.get(key)
@@ -990,7 +1008,7 @@ class Runner:
         plan: Plan,
         session_id: str | None,
         *,
-        bind_session: Callable[[str], None] | None = None,
+        bind_session: Callable[[str], Awaitable[None] | None] | None = None,
     ) -> tuple[Any, PooledCli]:
         """Return a warm reusable PooledCli or close the old one before starting a fresh process."""
         if handle.cancel_event.is_set():
@@ -1034,15 +1052,16 @@ class Runner:
                 native_sid = await _await_cancellable(
                     backend.open_session(cli, plan, session_id), handle.cancel_event
                 )
-                if handle.cancel_event.is_set():
-                    raise asyncio.CancelledError()
-                if not session_id and bind_session is not None:
-                    bind_session(native_sid)
             else:
                 native_sid = await _await_cancellable(
-                    backend.open_thread(cli, plan, session_id, bind_session=bind_session),
-                    handle.cancel_event,
+                    backend.open_thread(cli, plan, session_id), handle.cancel_event
                 )
+            if handle.cancel_event.is_set():
+                raise asyncio.CancelledError()
+            if not session_id and bind_session is not None:
+                bound_res = bind_session(native_sid)
+                if inspect.isawaitable(bound_res):
+                    await _await_cancellable(bound_res, handle.cancel_event)
         except BaseException:
             if entered:
                 await self._close_unpooled_rpc(cli)
@@ -1134,7 +1153,7 @@ class Runner:
         *,
         compact: bool = False,
         verified_myai_digest: str | None = None,
-        bind_session: Callable[[str], None] | None = None,
+        bind_session: Callable[[str], Awaitable[None] | None] | None = None,
     ) -> T:
         """Run R2-1 prepare-and-ensure (max 2 tries), zero-await final gate, B1 no-replay, and B4 eviction.
 
@@ -1145,11 +1164,13 @@ class Runner:
         current_sid = session_id
         current_digest = verified_myai_digest
 
-        def on_bind(new_sid: str) -> None:
+        async def on_bind(new_sid: str) -> None:
             nonlocal current_sid
-            current_sid = new_sid
             if bind_session is not None:
-                bind_session(new_sid)
+                res = bind_session(new_sid)
+                if inspect.isawaitable(res):
+                    await res
+            current_sid = new_sid
 
         committed: tuple[Any, PooledCli, Plan] | None = None
         for attempt in range(2):
@@ -1430,6 +1451,7 @@ class Runner:
                 error=pending.error,
                 workspace_changed=pending.workspace_changed,
                 workspace_note=pending.workspace_note,
+                native_turn=pending.native_turn,
                 finished_at=pending.finished_at,
             )
         if on_committed is not None:
@@ -1705,31 +1727,49 @@ class Runner:
                     self._snapshot_fn(store.paths.project), handle.cancel_event
                 )
 
-            def on_bind_session(tid: str) -> None:
-                try:
-                    with _fast_lock(store):
-                        bound, titled = store.bind_session(turn_id, tid)
-                except (sqlite3.Error, OSError) as exc:
-                    logger.warning(
-                        "Failed to persist bind_session for turn=%s (%s): %s",
-                        turn_id,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return
-                if bound and titled and self.events is not None:
-                    self.events.publish_session_changed(
-                        key[0], agent_id, job["session_id"], "titled"
-                    )
+            async def on_bind_session(tid: str) -> None:
+                last_exc: BaseException | None = None
+                max_attempts = 1 + len(self._lock_retry_delays)
+                for attempt in range(max_attempts):
+                    try:
+                        with _fast_lock(store):
+                            bound, titled = store.bind_session(turn_id, tid)
+                        if not bound:
+                            raise HubError(
+                                "STORAGE_UNAVAILABLE", "无法绑定原生会话 ID，未发出原生请求"
+                            )
+                        if titled and self.events is not None:
+                            self.events.publish_session_changed(
+                                key[0], agent_id, job["session_id"], "titled"
+                            )
+                        return
+                    except (sqlite3.Error, OSError) as exc:
+                        last_exc = exc
+                        if _is_lock_error(exc) and attempt < len(self._lock_retry_delays):
+                            await _await_cancellable(
+                                asyncio.sleep(self._lock_retry_delays[attempt]),
+                                handle.cancel_event,
+                            )
+                            continue
+                        break
+                raise HubError(
+                    "STORAGE_UNAVAILABLE",
+                    f"写入原生会话 ID 失败，未发出原生请求：{last_exc}",
+                )
 
             def on_bind_turn(native_turn: str) -> None:
                 handle.bind_native_turn(native_turn)
                 try:
                     with _fast_lock(store):
-                        store.bind_turn(turn_id, native_turn)
+                        bound = store.bind_turn(turn_id, native_turn)
+                    if not bound:
+                        logger.warning(
+                            "bind_turn affected 0 rows for turn=%s; will persist at finish",
+                            turn_id,
+                        )
                 except (sqlite3.Error, OSError) as exc:
                     logger.warning(
-                        "Failed to persist bind_turn for turn=%s (%s): %s",
+                        "Failed to persist bind_turn for turn=%s (%s): %s; will persist at finish",
                         turn_id,
                         type(exc).__name__,
                         exc,
@@ -1855,6 +1895,7 @@ class Runner:
                 is_lock_error=False,
                 last_error="",
                 next_retry_at=0.0,
+                native_turn=handle.native_turn_id,
             )
             await self._persist_finish_with_retry(slot, handle, store, pending)
         finally:
@@ -1977,6 +2018,8 @@ class Runner:
             if not existing_fin or dirty.finished_at > existing_fin:
                 merged["last_finished_at"] = dirty.finished_at
             merged["conflict"] = dict(STORAGE_CONFLICT)
+        elif slot.owner is not None and slot.owner.kind == "rollback":
+            merged["status"] = "rewinding"
         elif slot.owner is not None and slot.owner.live_turn is not None:
             live = slot.owner.live_turn
             merged["status"] = "running"

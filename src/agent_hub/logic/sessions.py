@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 from .common import HubError, Paths
 from .common import Object as Record
-from .preset_store import RUNTIME_BUSY_TIMEOUT_MS, Store, ident
+from .preset_store import INIT_BUSY_TIMEOUT_SEC, RUNTIME_BUSY_TIMEOUT_MS, Store, ident
 
 _SCHEMA_STMTS = (
     """CREATE TABLE IF NOT EXISTS agents(
@@ -106,10 +106,14 @@ def _turn(row: sqlite3.Row, include_trace: bool = True) -> Record:
 
 
 class Sessions(Store):
-    def __init__(self, paths: Paths):
-        super().__init__(paths)
-        self._init_schema()
-        self.set_busy_timeout(RUNTIME_BUSY_TIMEOUT_MS)
+    def __init__(self, paths: Paths, *, busy_timeout_sec: float = INIT_BUSY_TIMEOUT_SEC):
+        super().__init__(paths, busy_timeout_sec=busy_timeout_sec)
+        try:
+            self._init_schema()
+            self.set_busy_timeout(RUNTIME_BUSY_TIMEOUT_MS)
+        except BaseException:
+            self.db.close()
+            raise
 
     def _init_schema(self):
         turn_needed = ("workspace_changed", "workspace_note", "source")
@@ -319,6 +323,18 @@ class Sessions(Store):
             )
             return cur.rowcount > 0
 
+    def rollback_target(self, aid, key):
+        """Read-only lookup of rollback checkpoint; concurrency is owned by Runner EXCLUSIVE."""
+        agent = self.agent(aid, idle=True)
+        sid = agent["active_session_id"]
+        row = self.db.execute(
+            "SELECT rowid,* FROM turns WHERE turn_id=? AND agent_id=? AND session_id=? AND action='send'",
+            (key, aid, sid),
+        ).fetchone()
+        if not row:
+            raise HubError("TURN_NOT_FOUND", "找不到当前会话的用户消息")
+        return row
+
     def checkpoint(self, aid, key):
         with self.write():
             agent = self.agent(aid, idle=True)
@@ -471,12 +487,14 @@ class Sessions(Store):
         error: Record | None = None,
         workspace_changed: list[str] | None = None,
         workspace_note: str | None = None,
+        native_turn: str | None = None,
         finished_at: str | None = None,
     ) -> int:
         cur = self.db.execute(
             """UPDATE turns SET status=?, answer=COALESCE(?, answer), usage=?,
                trace=COALESCE(?, trace, '[]'), error=?,
-               workspace_changed=?, workspace_note=?, finished_at=?
+               workspace_changed=?, workspace_note=?,
+               native_turn=COALESCE(?, native_turn), finished_at=?
                WHERE turn_id=? AND status='running'""",
             (
                 status,
@@ -486,6 +504,7 @@ class Sessions(Store):
                 json.dumps(error),
                 json.dumps(workspace_changed) if workspace_changed is not None else None,
                 workspace_note,
+                native_turn,
                 finished_at if finished_at is not None else now(),
                 turn_id,
             ),

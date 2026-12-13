@@ -1,7 +1,10 @@
+import asyncio
+import json
 import os
 from pathlib import Path
 
 import httpx
+import pytest
 from conftest import ask, bridge
 
 from agent_hub.logic.common import Paths
@@ -1075,3 +1078,795 @@ async def test_mcp_bridge_b1_b7_auth_retry_autostart_timeouts_and_no_proxy(
     async with bridge(paths) as client:
         listed = await ask(client, "agent", "list", "agy")
         assert listed["agents"] == []
+
+
+# ------------------------------------------------------------------
+# R2 review regressions: real Service/HTTP -> Runner -> Rpc -> fake CLI/MCP -> SQLite
+# ------------------------------------------------------------------
+
+_R2_MCP_SERVER_SCRIPT = r"""
+import json, os, sys, time
+from pathlib import Path
+
+tools = json.loads(os.environ["FAKE_MCP_TOOLS"])
+gate_dir = os.environ.get("FAKE_MCP_GATE_DIR")
+gate_name = os.environ.get("FAKE_MCP_GATE_NAME")
+log_file = os.environ.get("FAKE_MCP_LOG")
+
+
+def log(msg):
+    if log_file:
+        with Path(log_file).open("a", encoding="utf-8") as fh:
+            fh.write(msg + "\n")
+
+
+for raw in sys.stdin:
+    req = json.loads(raw)
+    method = req.get("method")
+    mid = req.get("id")
+    if method == "initialize":
+        proto = (req.get("params") or {}).get("protocolVersion", "2024-11-05")
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-mcp", "version": "0.1"},
+            },
+        }
+        print(json.dumps(resp), flush=True)
+    elif method == "tools/list":
+        log("tools/list:" + ",".join(t["name"] for t in tools))
+        if gate_dir and gate_name:
+            gd = Path(gate_dir)
+            (gd / gate_name).touch()
+            end = time.monotonic() + 8.0
+            while not (gd / f"{gate_name}-ok").exists() and time.monotonic() < end:
+                time.sleep(0.002)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}), flush=True)
+"""
+
+_R2_CLI_SCRIPT = r"""
+import json, os, sys, time
+from pathlib import Path
+
+root = Path(os.environ["R2_GATE_DIR"])
+mode = os.environ.get("R2_CLI_MODE", "normal")
+is_agy = Path(sys.argv[0]).name == "agy"
+active_sid = os.environ.get("R2_INIT_SID", f"s-{os.getpid()}")
+active_tid = os.environ.get("R2_INIT_TID", f"h-{os.getpid()}")
+turn_num = 0
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def note(line):
+    with (root / "cli.log").open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def gate(name):
+    (root / name).touch()
+    end = time.monotonic() + 8.0
+    while not (root / f"{name}-ok").exists() and time.monotonic() < end:
+        time.sleep(0.002)
+
+
+for raw in sys.stdin:
+    req = json.loads(raw)
+    method = req["method"]
+    params = req.get("params") or {}
+    note(method)
+
+    def reply(res):
+        emit({"id": req["id"], "result": res})
+
+    if method == "initialize":
+        reply({"agentCapabilities": {}})
+    elif method == "session/set_model":
+        reply({})
+    elif method == "session/new":
+        reply({"sessionId": active_sid})
+    elif method == "session/resume":
+        if mode == "wrong_resume":
+            reply({"sessionId": "s-wrong-other"})
+        else:
+            active_sid = params.get("sessionId") or active_sid
+            reply({"sessionId": active_sid})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        emit(
+            {
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"text": f"reply:{sid}"},
+                    },
+                },
+            }
+        )
+        reply({"stopReason": "end_turn"})
+    elif method in ("thread/start", "thread/resume", "thread/fork"):
+        sb = "workspaceWrite" if params.get("sandbox") == "workspace-write" else "readOnly"
+        if method == "thread/fork":
+            if mode == "fork_gate":
+                gate("fork")
+            reply({"thread": {"id": f"fork-{os.getpid()}", "turns": []}, "sandbox": {"type": sb}})
+        elif method == "thread/resume":
+            active_tid = params["threadId"]
+            reply({"thread": {"id": active_tid}, "sandbox": {"type": sb}})
+        else:
+            if mode == "bind_session_gate":
+                gate("thread_start")
+            reply({"thread": {"id": active_tid}, "sandbox": {"type": sb}})
+    elif method == "turn/start":
+        turn_num += 1
+        tid = f"t{turn_num}"
+        if mode == "bind_turn_gate" and turn_num == 2:
+            gate("turn_start")
+        reply({"turn": {"id": tid}})
+        emit({"method": "turn/started", "params": {"threadId": active_tid, "turn": {"id": tid}}})
+        emit(
+            {
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": active_tid, "turnId": tid, "itemId": "m1", "delta": "ok"},
+            }
+        )
+        if mode == "bind_turn_gate" and turn_num == 2:
+            gate("turn_finish")
+        emit(
+            {
+                "method": "turn/completed",
+                "params": {
+                    "threadId": active_tid,
+                    "turn": {
+                        "id": tid,
+                        "status": "completed",
+                        "items": [
+                            {
+                                "type": "agentMessage",
+                                "id": "m1",
+                                "phase": "final_answer",
+                                "text": f"ans-{tid}",
+                            }
+                        ],
+                    },
+                },
+            }
+        )
+"""
+
+
+async def _r2_wait_until(predicate, *, timeout: float = 4.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.002)
+
+
+def _r2_install_cli(bin_dir: Path, backend: str) -> None:
+    import sys
+
+    exe = bin_dir / backend
+    exe.write_text(f"#!{sys.executable} -B\n{_R2_CLI_SCRIPT}", encoding="utf-8")
+    exe.chmod(0o700)
+
+
+def _r2_write_mcp_config(
+    project: Path,
+    server_script: Path,
+    tools: list[dict[str, object]],
+    *,
+    gate_dir: Path | None = None,
+    gate_name: str | None = None,
+    log_file: Path | None = None,
+) -> None:
+    import sys
+
+    env = {"FAKE_MCP_TOOLS": json.dumps(tools)}
+    if gate_dir is not None and gate_name is not None:
+        env["FAKE_MCP_GATE_DIR"] = str(gate_dir)
+        env["FAKE_MCP_GATE_NAME"] = gate_name
+    if log_file is not None:
+        env["FAKE_MCP_LOG"] = str(log_file)
+    cfg = {
+        "mcpServers": {
+            "myai_tools": {
+                "command": sys.executable,
+                "args": ["-B", str(server_script)],
+                "env": env,
+            }
+        }
+    }
+    (project / ".mcp.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+
+async def test_r2_b1_agent_run_rechecks_changed_mcp_file_tools(paths, tmp_path, monkeypatch):
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.logic.common import HubError
+    from agent_hub.logic.sessions import Sessions
+    from agent_hub.logic.tool_policy import Permissions, Settings
+
+    bin_dir = tmp_path / "r2_b1_bin"
+    gate_dir = tmp_path / "r2_b1_gate"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    _r2_install_cli(bin_dir, "codex")
+    mcp_script = tmp_path / "fake_mcp.py"
+    mcp_script.write_text(_R2_MCP_SERVER_SCRIPT, encoding="utf-8")
+    mcp_log = gate_dir / "mcp.log"
+
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R2_GATE_DIR", str(gate_dir))
+    monkeypatch.setenv("R2_CLI_MODE", "normal")
+
+    # MCP A provides fs_read (paused on gate); before A replies, .mcp.json switches to MCP B (no file tools).
+    _r2_write_mcp_config(
+        paths.project,
+        mcp_script,
+        [{"name": "fs_read", "inputSchema": {"type": "object"}}],
+        gate_dir=gate_dir,
+        gate_name="probe_a",
+        log_file=mcp_log,
+    )
+
+    store = Sessions(paths)
+    runner = Runner(EventBus())
+    svc = Service(store, runner=runner)
+    try:
+        store.configure(
+            Settings(mcp_only=True, permissions=Permissions(mcp_servers=["myai_tools"]))
+        )
+        run_task = asyncio.create_task(svc.call("agent", "run", "codex", {"prompt": "hello"}))
+        await _r2_wait_until((gate_dir / "probe_a").exists)
+
+        # Switch .mcp.json to MCP B (no file tools) while MCP A's tools/list is in flight.
+        _r2_write_mcp_config(
+            paths.project,
+            mcp_script,
+            [{"name": "noop_only", "inputSchema": {"type": "object"}}],
+            log_file=mcp_log,
+        )
+        (gate_dir / "probe_a-ok").touch()
+
+        with pytest.raises(HubError) as exc:
+            await asyncio.wait_for(run_task, timeout=5.0)
+        assert exc.value.code == "MYAI_REQUIRED"
+        # MCP B MUST have been probed, fake Codex CLI MUST NOT run, and no orphan Agent created.
+        assert "tools/list:noop_only" in mcp_log.read_text(encoding="utf-8")
+        assert not (gate_dir / "cli.log").exists()
+        assert store.agents(True) == []
+
+        # Also cover changing .mcp.json AFTER _create_agent and BEFORE _dispatch_send:
+        _r2_write_mcp_config(
+            paths.project,
+            mcp_script,
+            [{"name": "fs_read", "inputSchema": {"type": "object"}}],
+            log_file=mcp_log,
+        )
+        created, verified_digest = await svc._create_agent("codex", name="LateSwitch")
+        assert verified_digest is not None
+        _r2_write_mcp_config(
+            paths.project,
+            mcp_script,
+            [{"name": "noop_two", "inputSchema": {"type": "object"}}],
+            log_file=mcp_log,
+        )
+        with pytest.raises(HubError) as exc2:
+            await svc._dispatch_send(
+                created["agent_id"],
+                "hello",
+                True,
+                10,
+                False,
+                verified_myai_digest=verified_digest,
+            )
+        assert exc2.value.code == "MYAI_REQUIRED"
+        assert "tools/list:noop_two" in mcp_log.read_text(encoding="utf-8")
+        assert not (gate_dir / "cli.log").exists()
+    finally:
+        (gate_dir / "probe_a-ok").touch()
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+
+async def test_r2_b2_agy_resume_rejects_mismatched_session_id(paths, tmp_path, monkeypatch):
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "r2_b2_bin"
+    gate_dir = tmp_path / "r2_b2_gate"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    _r2_install_cli(bin_dir, "agy")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R2_GATE_DIR", str(gate_dir))
+    monkeypatch.setenv("R2_INIT_SID", "s-orig")
+    monkeypatch.setenv("R2_CLI_MODE", "normal")
+
+    store = Sessions(paths)
+    runner = Runner(EventBus())
+    svc = Service(store, runner=runner)
+    try:
+        agent = await svc.call("agent", "create", "agy", {"name": "AgyRes", "model": "m-test"})
+        aid = agent["agent_id"]
+        sid = agent["active_session_id"]
+        t1 = await svc.call("agent", "send", "agy", {"agent_id": aid, "prompt": "turn1"})
+        assert t1["status"] == "completed" and t1["answer"] == "reply:s-orig"
+        assert store.session(aid, sid)["thread_id"] == "s-orig"
+
+        # Evict warm process and make next session/resume return a mismatched native session ID.
+        assert await runner.evict_all_idle() == 1
+        (gate_dir / "cli.log").write_text("", encoding="utf-8")
+        monkeypatch.setenv("R2_CLI_MODE", "wrong_resume")
+
+        t2 = await svc.call("agent", "send", "agy", {"agent_id": aid, "prompt": "turn2"})
+        assert t2["status"] == "error"
+        assert t2["error"]["code"] == "SESSION_MISMATCH"
+        # Mismatched process MUST be closed before set_model or prompt is sent!
+        log_lines = (gate_dir / "cli.log").read_text(encoding="utf-8").splitlines()
+        assert "session/resume" in log_lines
+        assert "session/set_model" not in log_lines
+        assert "session/prompt" not in log_lines
+        assert runner.pooled_processes == 0
+        assert store.session(aid, sid)["thread_id"] == "s-orig"
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+
+async def test_r2_b3_native_id_lock_blocks_send_and_persists_turn_id_at_finish(
+    paths, tmp_path, monkeypatch
+):
+    import sqlite3
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "r2_b3_bin"
+    gate_dir = tmp_path / "r2_b3_gate"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    _r2_install_cli(bin_dir, "codex")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R2_GATE_DIR", str(gate_dir))
+
+    # --- Part A: bind_session locked past retries -> NEVER sends turn/start, fails STORAGE_UNAVAILABLE ---
+    monkeypatch.setenv("R2_CLI_MODE", "bind_session_gate")
+    store = Sessions(paths)
+    runner = Runner(EventBus(), lock_retry_delays=(0.01, 0.01))
+    svc = Service(store, runner=runner)
+    try:
+        agent = await svc.call("agent", "create", "codex", {"name": "BindLock"})
+        aid = agent["agent_id"]
+        sid = agent["active_session_id"]
+        key = (store.paths.key, aid)
+
+        dispatched = await svc.call(
+            "agent", "send", "codex", {"agent_id": aid, "prompt": "first", "wait": False}
+        )
+        tid1 = dispatched["turn_id"]
+        h1 = runner.slot(key).owner
+        assert h1 is not None
+        await _r2_wait_until((gate_dir / "thread_start").exists)
+
+        ext = sqlite3.connect(store.paths.directory / "hub.db", isolation_level=None)
+        try:
+            ext.execute("BEGIN IMMEDIATE")
+            (gate_dir / "thread_start-ok").touch()
+            await asyncio.wait_for(h1.done_event.wait(), timeout=3.0)
+        finally:
+            ext.rollback()
+            ext.close()
+
+        assert await runner.flush_dirty_finish(key, force=True) is True
+        row1 = store.turn(aid, tid1)
+        assert row1["status"] == "error"
+        assert row1["error"]["code"] == "STORAGE_UNAVAILABLE"
+        assert store.session(aid, sid)["thread_id"] is None
+        assert "turn/start" not in (gate_dir / "cli.log").read_text(encoding="utf-8")
+        assert runner.pooled_processes == 0
+
+        # --- Part B: bind_turn hits SQLite lock during RUNNING -> finish() persists native_turn, rollback works ---
+        (gate_dir / "cli.log").write_text("", encoding="utf-8")
+        monkeypatch.setenv("R2_CLI_MODE", "bind_turn_gate")
+        t1 = await svc.call("agent", "send", "codex", {"agent_id": aid, "prompt": "real-1"})
+        assert t1["status"] == "completed" and t1["answer"] == "ans-t1"
+        assert store.session(aid, sid)["thread_id"] is not None
+
+        d2 = await svc.call(
+            "agent", "send", "codex", {"agent_id": aid, "prompt": "real-2", "wait": False}
+        )
+        t2_id = d2["turn_id"]
+        h2 = runner.slot(key).owner
+        assert h2 is not None
+        await _r2_wait_until((gate_dir / "turn_start").exists)
+
+        ext2 = sqlite3.connect(store.paths.directory / "hub.db", isolation_level=None)
+        try:
+            ext2.execute("BEGIN IMMEDIATE")
+            (gate_dir / "turn_start-ok").touch()
+            # Wait until turn_start reply bound h2.native_turn_id (so on_bind_turn hit the lock!).
+            await _r2_wait_until(
+                lambda: h2.native_turn_id == "t2" and (gate_dir / "turn_finish").exists()
+            )
+            # Confirm DB did NOT receive native_turn during RUNNING because of the lock.
+            assert (
+                store.db.execute(
+                    "SELECT native_turn FROM turns WHERE turn_id=?", (t2_id,)
+                ).fetchone()[0]
+                is None
+            )
+        finally:
+            ext2.rollback()
+            ext2.close()
+
+        (gate_dir / "turn_finish-ok").touch()
+        done2 = await svc.call("agent", "wait", "codex", {"agent_id": aid, "turn_id": t2_id})
+        assert done2["status"] == "completed" and done2["answer"] == "ans-t2"
+        # No replay: exactly 2 turn/start total (turn 1 + turn 2).
+        log_lines = (gate_dir / "cli.log").read_text(encoding="utf-8").splitlines()
+        assert log_lines.count("turn/start") == 2
+        # native_turn WAS persisted atomically by finish()!
+        assert (
+            store.db.execute("SELECT native_turn FROM turns WHERE turn_id=?", (t2_id,)).fetchone()[
+                0
+            ]
+            == "t2"
+        )
+        # Rollback succeeds cleanly instead of failing ROLLBACK_UNAVAILABLE!
+        monkeypatch.setenv("R2_CLI_MODE", "normal")
+        rb = await svc.call("session", "rollback", "codex", {"agent_id": aid, "turn_id": t2_id})
+        assert rb["draft"] == "real-2" and rb["turn_id"] == t2_id
+
+        # --- Part C: lock held past finish() retries -> dirty_finish preserves native_turn for rollback ---
+        for g in ("turn_start", "turn_start-ok", "turn_finish", "turn_finish-ok"):
+            (gate_dir / g).unlink(missing_ok=True)
+        monkeypatch.setenv("R2_CLI_MODE", "bind_turn_gate")
+        # After rollback, pool was evicted -> fresh CLI starts at turn_num=1, so run 1st turn then 2nd gated turn.
+        t_pre = await svc.call("agent", "send", "codex", {"agent_id": aid, "prompt": "after-rb-1"})
+        assert t_pre["status"] == "completed"
+        d3 = await svc.call(
+            "agent", "send", "codex", {"agent_id": aid, "prompt": "dirty-nt", "wait": False}
+        )
+        t3_id = d3["turn_id"]
+        h3 = runner.slot(key).owner
+        assert h3 is not None
+        await _r2_wait_until((gate_dir / "turn_start").exists)
+        ext3 = sqlite3.connect(store.paths.directory / "hub.db", isolation_level=None)
+        try:
+            ext3.execute("BEGIN IMMEDIATE")
+            (gate_dir / "turn_start-ok").touch()
+            await _r2_wait_until(
+                lambda: h3.native_turn_id == "t2" and (gate_dir / "turn_finish").exists()
+            )
+            (gate_dir / "turn_finish-ok").touch()
+            await asyncio.wait_for(h3.done_event.wait(), timeout=3.0)
+            assert runner.pending_finishes == 1
+        finally:
+            ext3.rollback()
+            ext3.close()
+        # Rollback flushes dirty_finish first (persisting native_turn="t2"), then forks cleanly!
+        monkeypatch.setenv("R2_CLI_MODE", "normal")
+        rb3 = await svc.call("session", "rollback", "codex", {"agent_id": aid, "turn_id": t3_id})
+        assert rb3["draft"] == "dirty-nt" and rb3["turn_id"] == t3_id
+        assert runner.pending_finishes == 0
+    finally:
+        for g in ("thread_start-ok", "turn_start-ok", "turn_finish-ok"):
+            (gate_dir / g).touch()
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+
+async def test_r2_b4_codex_rollback_lock_never_strands_rewinding(paths, tmp_path, monkeypatch):
+    import sqlite3
+    import time
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.logic.sessions import Sessions
+
+    bin_dir = tmp_path / "r2_b4_bin"
+    gate_dir = tmp_path / "r2_b4_gate"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    _r2_install_cli(bin_dir, "codex")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R2_GATE_DIR", str(gate_dir))
+    monkeypatch.setenv("R2_CLI_MODE", "normal")
+
+    store = Sessions(paths)
+    runner = Runner(EventBus())
+    svc = Service(store, runner=runner)
+    try:
+        agent = await svc.call("agent", "create", "codex", {"name": "RbLock"})
+        aid = agent["agent_id"]
+        key = (store.paths.key, aid)
+
+        t1 = await svc.call("agent", "send", "codex", {"agent_id": aid, "prompt": "one"})
+        t2 = await svc.call("agent", "send", "codex", {"agent_id": aid, "prompt": "two"})
+        assert t1["status"] == "completed" and t2["status"] == "completed"
+
+        monkeypatch.setenv("R2_CLI_MODE", "fork_gate")
+        rb_task = asyncio.create_task(
+            svc.call("session", "rollback", "codex", {"agent_id": aid, "turn_id": t2["turn_id"]})
+        )
+        await _r2_wait_until((gate_dir / "fork").exists)
+        # In-memory overlay shows rewinding while EXCLUSIVE rollback runs, without writing rewind_pid!
+        assert svc.agent_get("codex", aid)["status"] == "rewinding"
+        assert store.agent(aid)["status"] == "idle"
+
+        ext = sqlite3.connect(store.paths.directory / "hub.db", isolation_level=None)
+        try:
+            ext.execute("BEGIN IMMEDIATE")
+            t0 = time.monotonic()
+            (gate_dir / "fork-ok").touch()
+            with pytest.raises(sqlite3.OperationalError):
+                await asyncio.wait_for(rb_task, timeout=2.0)
+            assert time.monotonic() - t0 < 0.5  # Fails fast, never 5s!
+        finally:
+            ext.rollback()
+            ext.close()
+
+        # After lock release, Runner is IDLE, DB is idle (NOT rewinding!), and next send succeeds!
+        assert runner.slot(key).state == "IDLE"
+        assert store.agent(aid)["status"] == "idle"
+        monkeypatch.setenv("R2_CLI_MODE", "normal")
+        t3 = await svc.call("agent", "send", "codex", {"agent_id": aid, "prompt": "after-lock"})
+        assert t3["status"] == "completed"
+    finally:
+        (gate_dir / "fork-ok").touch()
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+
+async def test_r2_b5_lazy_project_open_nonblocking_under_global_lock(paths, tmp_path):
+    import sqlite3
+    import time
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    proj2 = tmp_path / "projects" / "B_LAZY"
+    proj2.mkdir(parents=True)
+
+    async def approve(_msg):
+        return True
+
+    store = Sessions(paths)
+    runner = Runner(EventBus())
+    svc = Service(store, approve, runner=runner)
+    app = http_app(svc, token="r2-tok", write_token=False)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+        ) as http:
+            reg = await http.post(
+                "/internal/mcp/register",
+                json={"project": str(proj2)},
+                headers={"X-Agent-Token": "r2-tok"},
+            )
+            assert reg.status_code == 200
+            p2_key = reg.json()["key"]
+
+            # Hold external write lock on global operator.db while lazily opening proj2!
+            ext = sqlite3.connect(paths.data / "operator.db", isolation_level=None)
+            try:
+                ext.execute("BEGIN IMMEDIATE")
+                loop = asyncio.get_running_loop()
+                t0 = time.monotonic()
+                sentinel: asyncio.Future[float] = loop.create_future()
+                loop.call_later(0.02, lambda: sentinel.set_result(time.monotonic() - t0))
+
+                req_task = asyncio.create_task(
+                    http.post(
+                        "/internal/mcp/agent/list",
+                        json={"backend": "agy", "params": {}},
+                        headers={"X-Agent-Token": "r2-tok", "X-Agent-Project": p2_key},
+                    )
+                )
+                delay = await asyncio.wait_for(sentinel, timeout=1.0)
+                assert delay < 0.15  # Event loop stayed responsive (NOT blocked 5.0s!)
+            finally:
+                ext.rollback()
+                ext.close()
+
+            # Once unlocked, async retry opens proj2 cleanly and returns 200!
+            resp = await asyncio.wait_for(req_task, timeout=3.0)
+            assert resp.status_code == 200
+            assert resp.json()["agents"] == []
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()
+
+
+async def test_r2_b6_drain_tracks_async_mutations_and_mcp_restrict_publishes_sse(
+    paths, tmp_path, monkeypatch
+):
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+    from agent_hub.logic.tool_policy import Permissions, Profile, Settings
+
+    gate_dir = tmp_path / "r2_b6_gate"
+    gate_dir.mkdir()
+    mcp_script = tmp_path / "fake_mcp_b6.py"
+    mcp_script.write_text(_R2_MCP_SERVER_SCRIPT, encoding="utf-8")
+    _r2_write_mcp_config(
+        paths.project,
+        mcp_script,
+        [{"name": "fs_read", "inputSchema": {"type": "object"}}],
+        gate_dir=gate_dir,
+        gate_name="probe_drain",
+    )
+
+    confirm_entered = asyncio.Event()
+    confirm_release = asyncio.Event()
+
+    async def gated_confirm(_msg):
+        confirm_entered.set()
+        await confirm_release.wait()
+        return True
+
+    bus = EventBus()
+    store = Sessions(paths)
+    runner = Runner(bus)
+    svc = Service(store, gated_confirm, runner=runner, events=bus)
+    store.register(paths)
+    store.configure(Settings(mcp_only=True, permissions=Permissions(mcp_servers=["myai_tools"])))
+    app = http_app(svc, token="r2-tok", write_token=False)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+        ) as http:
+            # --- Part A: agent.run paused in MCP probe -> active_ops=1, drain aborts before creating Agent ---
+            run_task = asyncio.create_task(
+                http.post(
+                    "/internal/mcp/agent/run",
+                    json={"backend": "codex", "params": {"prompt": "hi"}},
+                    headers={"X-Agent-Token": "r2-tok", "X-Agent-Project": paths.key},
+                )
+            )
+            await _r2_wait_until((gate_dir / "probe_drain").exists)
+            h_during = (await http.get("/api/health")).json()
+            assert h_during["active_ops"] == 1
+
+            drain_resp = await http.post(
+                "/internal/admin/drain", headers={"X-Agent-Token": "r2-tok"}
+            )
+            assert drain_resp.status_code == 200 and drain_resp.json()["active_ops"] == 1
+            (gate_dir / "probe_drain-ok").touch()
+
+            run_resp = await asyncio.wait_for(run_task, timeout=4.0)
+            assert run_resp.status_code == 503
+            assert run_resp.json()["error"]["code"] == "SERVICE_DRAINING"
+            assert store.agents(True) == []  # Zero Agents persisted during drain!
+            assert (await http.get("/api/health")).json()["active_ops"] == 0
+
+            # --- Part B: /internal/mcp/register paused in desktop confirm -> active_ops=1, drain aborts ---
+            await http.post("/internal/admin/resume", headers={"X-Agent-Token": "r2-tok"})
+            proj3 = tmp_path / "projects" / "C_DRAIN"
+            proj3.mkdir(parents=True)
+            confirm_entered.clear()
+            confirm_release.clear()
+            reg_task = asyncio.create_task(
+                http.post(
+                    "/internal/mcp/register",
+                    json={"project": str(proj3)},
+                    headers={"X-Agent-Token": "r2-tok"},
+                )
+            )
+            await asyncio.wait_for(confirm_entered.wait(), timeout=2.0)
+            assert (await http.get("/api/health")).json()["active_ops"] == 1
+            await http.post("/internal/admin/drain", headers={"X-Agent-Token": "r2-tok"})
+            confirm_release.set()
+
+            reg_resp = await asyncio.wait_for(reg_task, timeout=2.0)
+            assert reg_resp.status_code == 503
+            assert reg_resp.json()["error"]["code"] == "SERVICE_DRAINING"
+            assert proj3.resolve() not in store.registered().values()
+            assert (await http.get("/api/health")).json()["active_ops"] == 0
+
+            # --- Part C: operator/settings & hub/preset_create desktop confirm also tracked & drain-gated ---
+            await http.post("/internal/admin/resume", headers={"X-Agent-Token": "r2-tok"})
+            confirm_entered.clear()
+            confirm_release.clear()
+            widened_settings = Settings(
+                mcp_only=False, permissions=Permissions(mcp_servers=["myai_tools"])
+            ).model_dump()
+            set_task = asyncio.create_task(
+                http.post("/api/operator/settings", json={"settings": widened_settings})
+            )
+            await asyncio.wait_for(confirm_entered.wait(), timeout=2.0)
+            assert (await http.get("/api/health")).json()["active_ops"] == 1
+            await http.post("/internal/admin/drain", headers={"X-Agent-Token": "r2-tok"})
+            confirm_release.set()
+
+            set_resp = await asyncio.wait_for(set_task, timeout=2.0)
+            assert set_resp.status_code == 503
+            assert set_resp.json()["error"]["code"] == "SERVICE_DRAINING"
+            assert store.settings().mcp_only is True
+            assert (await http.get("/api/health")).json()["active_ops"] == 0
+
+            await http.post("/internal/admin/resume", headers={"X-Agent-Token": "r2-tok"})
+            base_preset = store.save(Profile(name="P1", permissions=Permissions(mcp_servers=[])))
+            confirm_entered.clear()
+            confirm_release.clear()
+            widened_prof = Profile(
+                name="P1", permissions=Permissions(mcp_servers=["myai_tools"])
+            ).model_dump()
+            pr_task = asyncio.create_task(
+                http.post(
+                    "/api/hub/preset_update",
+                    json={
+                        "backend": "codex",
+                        "params": {"preset_id": base_preset["preset_id"], "profile": widened_prof},
+                    },
+                )
+            )
+            await asyncio.wait_for(confirm_entered.wait(), timeout=2.0)
+            assert (await http.get("/api/health")).json()["active_ops"] == 1
+            await http.post("/internal/admin/drain", headers={"X-Agent-Token": "r2-tok"})
+            confirm_release.set()
+
+            pr_resp = await asyncio.wait_for(pr_task, timeout=2.0)
+            assert pr_resp.status_code == 503
+            assert pr_resp.json()["error"]["code"] == "SERVICE_DRAINING"
+            assert store.preset(base_preset["preset_id"])["permissions"]["mcp_servers"] == []
+            assert (await http.get("/api/health")).json()["active_ops"] == 0
+
+            # --- Part D (Non-blocking #1): mcp.restrict changing conflict publishes SSE summary & seq ---
+            await http.post("/internal/admin/resume", headers={"X-Agent-Token": "r2-tok"})
+            _r2_write_mcp_config(
+                paths.project,
+                mcp_script,
+                [{"name": "fs_read", "inputSchema": {"type": "object"}}],
+            )
+            created = await svc.call("agent", "create", "codex", {"name": "RestrictSSE"})
+            aid = created["agent_id"]
+            assert created["effective"]["conflict"] is None
+
+            stream = bus.stream(project_key=paths.key, agent_id=aid)
+            assert "connected" in await anext(stream)
+            seq_before = bus.seq
+
+            restricted = await svc.call(
+                "mcp",
+                "restrict",
+                "codex",
+                {"agent_id": aid, "permissions": {"mcp_servers": []}},
+            )
+            assert restricted["conflict"]["code"] == "MYAI_REQUIRED"
+            assert bus.seq > seq_before
+
+            frame = await asyncio.wait_for(anext(stream), timeout=1.0)
+            await stream.aclose()
+            assert "event: agent.updated" in frame
+            ev_data = json.loads(frame.split("data: ")[1])
+            assert ev_data["agent_id"] == aid
+            assert ev_data["conflict"]["code"] == "MYAI_REQUIRED"
+    finally:
+        (gate_dir / "probe_drain-ok").touch()
+        confirm_release.set()
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()

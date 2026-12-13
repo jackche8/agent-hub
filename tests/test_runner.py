@@ -1442,16 +1442,20 @@ mode = os.environ.get("HUB_CLI_MODE", "normal")
 is_agy = Path(sys.argv[0]).name == "agy"
 
 
+active_sid = f"s-{os.getpid()}"
+active_tid = f"h-{os.getpid()}"
+
+
 def emit(obj):
     print(json.dumps(obj), flush=True)
 
 
 def upd(u):
-    emit({"method": "session/update", "params": {"sessionId": "s1", "update": u}})
+    emit({"method": "session/update", "params": {"sessionId": active_sid, "update": u}})
 
 
 def notice(name, turn_id, **kw):
-    emit({"method": name, "params": {"threadId": "h1", "turn": {"id": turn_id, **kw}}})
+    emit({"method": name, "params": {"threadId": active_tid, "turn": {"id": turn_id, **kw}}})
 
 
 def gate(name):
@@ -1487,7 +1491,9 @@ for raw in sys.stdin:
     elif method == "session/set_model":
         reply({})
     elif method in ("session/new", "session/resume"):
-        reply({"sessionId": "s1"})
+        if method == "session/resume" and params.get("sessionId"):
+            active_sid = params["sessionId"]
+        reply({"sessionId": active_sid})
         upd(
             {
                 "sessionUpdate": "available_commands_update",
@@ -1495,10 +1501,12 @@ for raw in sys.stdin:
             }
         )
     elif method in ("thread/start", "thread/resume"):
+        if method == "thread/resume" and params.get("threadId"):
+            active_tid = params["threadId"]
         if mode == "auth" and method == "thread/start":
             gate("open")
         sb = "workspaceWrite" if params.get("sandbox") == "workspace-write" else "readOnly"
-        reply({"thread": {"id": "h1"}, "sandbox": {"type": sb}})
+        reply({"thread": {"id": active_tid}, "sandbox": {"type": sb}})
     elif method == "session/prompt":
         turn_num += 1
         prompt_text = params["prompt"][0]["text"]
@@ -1538,7 +1546,7 @@ for raw in sys.stdin:
         emit(
             {
                 "method": "item/agentMessage/delta",
-                "params": {"threadId": "h1", "turnId": tid, "itemId": "m1", "delta": "A"},
+                "params": {"threadId": active_tid, "turnId": tid, "itemId": "m1", "delta": "A"},
             }
         )
         if mode in ("preid", "hang"):

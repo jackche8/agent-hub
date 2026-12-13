@@ -129,7 +129,6 @@ class Service:
         events: EventBus | None = None,
     ):
         self.store = store
-        self.access = Access(store, confirm)
         if events is not None:
             self.events = events
         elif runner is not None and runner.events is not None:
@@ -137,6 +136,12 @@ class Service:
         else:
             self.events = EventBus()
         self.runner = runner if runner is not None else Runner(self.events)
+        self.access = Access(
+            store,
+            confirm,
+            before_write=self.runner.require_not_draining,
+            track=self.runner.track_mutation,
+        )
 
     def _slot_key(self, agent_id: str) -> tuple[str, str]:
         return (self.store.paths.key, agent_id)
@@ -303,7 +308,7 @@ class Service:
             **self.events.sync_meta(),
         }
 
-    async def agent_create(
+    async def _create_agent(
         self,
         backend: Engine,
         name: Label | None = None,
@@ -313,7 +318,7 @@ class Service:
         system_prompt: str | None = None,
         mode: Mode | None = None,
         permissions: Permissions | None = None,
-    ):
+    ) -> tuple[Object, str | None]:
         preset = self.store.preset(preset_id) if preset_id else None
         profile = as_profile(preset) if preset else Profile(name=name or backend.upper())
         profile.name = name or profile.name
@@ -330,19 +335,50 @@ class Service:
             "preset_id": preset_id,
             "deny_write": bool(preset and preset["deny_write"]),
         }
-        plan = plan_for(self.store, config)
-        warnings = await verify_file_tools(self.store, plan)
-        created = self.store.create(profile.name, config, source=_SOURCE.get())
+        with self.runner.track_mutation():
+            plan = plan_for(self.store, config)
+            warnings = await verify_file_tools(self.store, plan)
+            verified_digest = spec_digest(plan.servers["myai_tools"]) if plan.mcp_only else None
+            after_plan = plan_for(self.store, config)
+            after_digest = (
+                spec_digest(after_plan.servers["myai_tools"]) if after_plan.mcp_only else None
+            )
+            if after_plan.mcp_only and after_digest != verified_digest:
+                await require_files(after_plan, self.store)
+                verified_digest = after_digest
+                plan = after_plan
+                warnings = []
+            self.runner.require_not_draining()
+            created = self.store.create(profile.name, config, source=_SOURCE.get())
         self._publish_agent_updated(
             {**created, "model": profile.models.get(backend)},
             conflict=plan.conflict,
         )
-        return {
-            **created,
-            "effective": plan.public(),
-            "file_tools": plan.file_tools,
-            "warnings": warnings,
-        }
+        return (
+            {
+                **created,
+                "effective": plan.public(),
+                "file_tools": plan.file_tools,
+                "warnings": warnings,
+            },
+            verified_digest,
+        )
+
+    async def agent_create(
+        self,
+        backend: Engine,
+        name: Label | None = None,
+        preset_id: Label | None = None,
+        model: Label | None = None,
+        effort: Effort | None = None,
+        system_prompt: str | None = None,
+        mode: Mode | None = None,
+        permissions: Permissions | None = None,
+    ):
+        created, _ = await self._create_agent(
+            backend, name, preset_id, model, effort, system_prompt, mode, permissions
+        )
+        return created
 
     async def _dispatch_send(
         self,
@@ -352,13 +388,18 @@ class Service:
         timeout_sec: Timeout,
         interrupt: bool,
         *,
-        verified: bool = False,
+        verified_myai_digest: str | None = None,
     ):
         agent = self.store.agent(agent_id)
         plan = plan_for(self.store, agent)
-        if not verified:
-            await require_files(plan, self.store)
         digest = spec_digest(plan.servers["myai_tools"]) if plan.mcp_only else None
+        if plan.mcp_only and digest != verified_myai_digest:
+            with self.runner.track_mutation():
+                await require_files(plan, self.store)
+                verified_myai_digest = digest
+                self.runner.require_not_draining()
+        elif not plan.mcp_only:
+            verified_myai_digest = None
         key = self._slot_key(agent_id)
         dispatched = await self.runner.dispatch_turn(
             key,
@@ -368,7 +409,7 @@ class Service:
             "send",
             source=_SOURCE.get(),
             interrupt=interrupt,
-            verified_myai_digest=digest,
+            verified_myai_digest=verified_myai_digest,
         )
         if not wait:
             return {
@@ -395,11 +436,16 @@ class Service:
         wait: bool = True,
         timeout_sec: Timeout = 120,
     ):
-        a = await self.agent_create(
+        a, verified_digest = await self._create_agent(
             backend, name, preset_id, model, effort, system_prompt, mode, permissions
         )
         turn = await self._dispatch_send(
-            a["agent_id"], prompt, wait, timeout_sec, False, verified=True
+            a["agent_id"],
+            prompt,
+            wait,
+            timeout_sec,
+            False,
+            verified_myai_digest=verified_digest,
         )
         return {**turn, "warnings": a["warnings"], "file_tools": a["file_tools"]}
 
@@ -524,8 +570,12 @@ class Service:
     ):
         agent = self.store.agent(agent_id)
         plan = plan_for(self.store, agent)
-        await require_files(plan, self.store)
-        digest = spec_digest(plan.servers["myai_tools"]) if plan.mcp_only else None
+        digest: str | None = None
+        if plan.mcp_only:
+            with self.runner.track_mutation():
+                await require_files(plan, self.store)
+                digest = spec_digest(plan.servers["myai_tools"])
+                self.runner.require_not_draining()
         key = self._slot_key(agent_id)
         dispatched = await self.runner.dispatch_turn(
             key,
@@ -553,7 +603,7 @@ class Service:
             raise HubError("ROLLBACK_UNAVAILABLE", "AGY 不支持回退，每个 Agent 对应一个原生会话。")
 
         async def _rollback():
-            row = self.store.checkpoint(agent_id, turn_id)
+            row = self.store.rollback_target(agent_id, turn_id)
             try:
                 plan = plan_for(self.store, self.store.agent(agent_id))
                 cli = driver(self.store, backend, agent_id)
@@ -568,8 +618,6 @@ class Service:
                 raise HubError(
                     "ROLLBACK_UNAVAILABLE", f"{backend} 无法回退，对话保持原状。{exc}"
                 ) from exc
-            finally:
-                self.store.release(agent_id)
 
         result = await self.runner.run_exclusive(
             self._slot_key(agent_id),
@@ -634,14 +682,16 @@ class Service:
                 agent["profile"] = p.model_dump()
                 plan = plan_for(self.store, agent, enforce=False)
                 self.store.set_profile(agent_id, agent["profile"])
-            return plan.public()
+            return agent, plan.public()
 
-        return await self.runner.run_exclusive(
+        updated_agent, public = await self.runner.run_exclusive(
             self._slot_key(agent_id),
             "restrict",
             _restrict,
             evict_process=True,
         )
+        self._publish_agent_updated(updated_agent, conflict=public["conflict"])
+        return public
 
     def hub_status(self, backend: Engine):
         return {

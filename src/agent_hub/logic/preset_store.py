@@ -32,56 +32,67 @@ RUNTIME_BUSY_TIMEOUT_MS = 15
 
 
 class Store:
-    def __init__(self, paths: Paths):
+    def __init__(self, paths: Paths, *, busy_timeout_sec: float = INIT_BUSY_TIMEOUT_SEC):
         self.paths = paths
         self.db = sqlite3.connect(
-            paths.directory / "hub.db", isolation_level=None, timeout=INIT_BUSY_TIMEOUT_SEC
+            paths.directory / "hub.db", isolation_level=None, timeout=busy_timeout_sec
         )
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA foreign_keys=ON")
-        if self.db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
-            self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("ATTACH DATABASE ? AS global_settings", (str(paths.data / "operator.db"),))
-        for db in ("main", "global_settings"):
-            self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.presets(
-                    id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, profile TEXT NOT NULL,
-                    source TEXT NOT NULL, deny_write INTEGER NOT NULL
-                )""")
-            self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.preset_baselines(
-                    name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL
-                )""")
-            if any(
-                _baseline_json(row["profile"]) != row["profile"]
-                for row in self.db.execute(f"SELECT profile FROM {db}.preset_baselines")
+        try:
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA foreign_keys=ON")
+            if self.db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute(
+                "ATTACH DATABASE ? AS global_settings", (str(paths.data / "operator.db"),)
+            )
+            if (
+                self.db.execute("PRAGMA global_settings.journal_mode").fetchone()[0].lower()
+                != "wal"
             ):
-                with self.write():
-                    stale = [
-                        (trimmed, row["name"], row["profile"])
-                        for row in self.db.execute(
-                            f"SELECT name, profile FROM {db}.preset_baselines"
-                        ).fetchall()
-                        if (trimmed := _baseline_json(row["profile"])) != row["profile"]
-                    ]
-                    if stale:
-                        self.db.executemany(
-                            f"UPDATE {db}.preset_baselines SET profile=? WHERE name=? AND profile=?",
-                            stale,
-                        )
-        self.db.execute("""CREATE TEMP VIEW visible_presets AS
-            SELECT *, 'global' AS scope FROM global_settings.presets
-            UNION ALL SELECT *, 'project' AS scope FROM main.presets""")
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS global_settings.settings(id INTEGER PRIMARY KEY, body TEXT NOT NULL)"
-        )
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS global_settings.projects(key TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL)"
-        )
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS global_settings.prompt_sync("
-            "name TEXT PRIMARY KEY, digest TEXT NOT NULL)"
-        )
-        if type(self) is Store:
-            self.set_busy_timeout(RUNTIME_BUSY_TIMEOUT_MS)
+                self.db.execute("PRAGMA global_settings.journal_mode=WAL")
+            for db in ("main", "global_settings"):
+                self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.presets(
+                        id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, profile TEXT NOT NULL,
+                        source TEXT NOT NULL, deny_write INTEGER NOT NULL
+                    )""")
+                self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.preset_baselines(
+                        name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL
+                    )""")
+                if any(
+                    _baseline_json(row["profile"]) != row["profile"]
+                    for row in self.db.execute(f"SELECT profile FROM {db}.preset_baselines")
+                ):
+                    with self.write():
+                        stale = [
+                            (trimmed, row["name"], row["profile"])
+                            for row in self.db.execute(
+                                f"SELECT name, profile FROM {db}.preset_baselines"
+                            ).fetchall()
+                            if (trimmed := _baseline_json(row["profile"])) != row["profile"]
+                        ]
+                        if stale:
+                            self.db.executemany(
+                                f"UPDATE {db}.preset_baselines SET profile=? WHERE name=? AND profile=?",
+                                stale,
+                            )
+            self.db.execute("""CREATE TEMP VIEW visible_presets AS
+                SELECT *, 'global' AS scope FROM global_settings.presets
+                UNION ALL SELECT *, 'project' AS scope FROM main.presets""")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS global_settings.settings(id INTEGER PRIMARY KEY, body TEXT NOT NULL)"
+            )
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS global_settings.projects(key TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL)"
+            )
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS global_settings.prompt_sync("
+                "name TEXT PRIMARY KEY, digest TEXT NOT NULL)"
+            )
+            if type(self) is Store:
+                self.set_busy_timeout(RUNTIME_BUSY_TIMEOUT_MS)
+        except BaseException:
+            self.db.close()
+            raise
 
     def set_busy_timeout(self, ms: int) -> None:
         self.db.execute(f"PRAGMA busy_timeout={int(ms)}")

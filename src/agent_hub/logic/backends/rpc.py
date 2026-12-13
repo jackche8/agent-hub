@@ -26,6 +26,74 @@ _TURN_METHODS = frozenset(
 )
 
 
+_ACTIVE_CLEANUPS: set[asyncio.Task[None]] = set()
+
+
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def track_cleanup(coro: Awaitable[None]) -> asyncio.Task[None]:
+    """Run an uninterruptible cleanup coroutine and register it for shutdown drain."""
+    task = asyncio.create_task(coro)
+    _ACTIVE_CLEANUPS.add(task)
+
+    def _done(t: asyncio.Task[None]) -> None:
+        _ACTIVE_CLEANUPS.discard(t)
+        if not t.cancelled():
+            t.exception()
+
+    task.add_done_callback(_done)
+    return task
+
+
+async def drain_cleanups() -> None:
+    """Await all in-flight process-group cleanups on the current event loop."""
+    loop = asyncio.get_running_loop()
+    while True:
+        pending = [t for t in list(_ACTIVE_CLEANUPS) if not t.done() and t.get_loop() is loop]
+        if not pending:
+            break
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def converge_process_group(
+    pgid: int,
+    *,
+    term_sent: bool = False,
+    kill_sent: bool = False,
+    term_grace: float = 1.5,
+    kill_grace: float = 1.5,
+) -> None:
+    """Ensure every process remaining in `pgid` has exited (SIGTERM -> grace -> SIGKILL)."""
+    if not _pgid_alive(pgid):
+        return
+    loop = asyncio.get_running_loop()
+    if not kill_sent:
+        if not term_sent:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGTERM)
+        deadline = loop.time() + term_grace
+        while _pgid_alive(pgid) and loop.time() < deadline:
+            await asyncio.sleep(0.02)
+    if _pgid_alive(pgid):
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        deadline = loop.time() + kill_grace
+        while _pgid_alive(pgid) and loop.time() < deadline:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
+            await asyncio.sleep(0.02)
+
+
 class _RpcProtocol(asyncio.subprocess.SubprocessStreamProtocol):
     """Stream protocol that signals child exit immediately even if a descendant holds stdout open."""
 
@@ -119,21 +187,29 @@ class Rpc:
         if not hasattr(self, "proc"):
             return
         if self._close_task is None:
-            self._close_task = asyncio.create_task(self._close_impl())
+            self._close_task = track_cleanup(self._close_impl())
         await asyncio.shield(self._close_task)
 
     async def _close_impl(self) -> None:
+        pgid = self.proc.pid
         if self.proc.stdin:
             with suppress(OSError):
                 self.proc.stdin.close()
+        term_sent = False
+        kill_sent = False
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 await asyncio.wait_for(self._proc_exited.wait(), 1.5)
                 break
             except TimeoutError:
+                if sig == signal.SIGTERM:
+                    term_sent = True
+                else:
+                    kill_sent = True
                 with suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(self.proc.pid, sig)
+                    os.killpg(pgid, sig)
         await self._proc_exited.wait()
+        await converge_process_group(pgid, term_sent=term_sent, kill_sent=kill_sent)
         for task in (getattr(self, "_waiter", None), getattr(self, "_reader", None)):
             if task is not None:
                 task.cancel()

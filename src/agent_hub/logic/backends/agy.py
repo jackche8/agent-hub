@@ -16,7 +16,7 @@ from ..common import HubError, Object
 from ..mcp_catalog import check_workspace, read_catalog
 from ..tool_policy import AGY_BASE_PROMPT, Plan, agy_prompt
 from .base import Backend, DeltaOp, ProjectionOp, Result, TraceSpliceOp, describe, trace_id
-from .rpc import Rpc
+from .rpc import Rpc, _pgid_alive, converge_process_group, track_cleanup
 
 ANSI = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 QUOTA = re.compile(
@@ -194,15 +194,13 @@ class Agy(Backend):
                 stderr=err_file,
                 start_new_session=True,
             )
+            pgid = proc.pid
             try:
                 stdout, _ = await asyncio.wait_for(proc.communicate(), 35)
             finally:
-                if proc.returncode is None:
-                    with suppress(ProcessLookupError, PermissionError, OSError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    with suppress(ProcessLookupError):
-                        proc.kill()
-                    await proc.wait()
+                if proc.returncode is None or _pgid_alive(pgid):
+                    cleanup = track_cleanup(self._cleanup_command(proc, pgid))
+                    await asyncio.shield(cleanup)
             out_text = stdout.decode(errors="replace")
             if proc.returncode:
                 err_file.seek(0)
@@ -214,6 +212,20 @@ class Agy(Backend):
                     "AGY_CLI", f"agy {args[0]} 失败（{proc.returncode}），请确认 CLI 登录状态"
                 )
             return out_text
+
+    @staticmethod
+    async def _cleanup_command(proc: asyncio.subprocess.Process, pgid: int) -> None:
+        if proc.returncode is None:
+            # Stateless one-shot agy CLI (models/usage) ignores SIGTERM/SIGINT/SIGHUP;
+            # kill its process group immediately so shutdown/teardown does not stall.
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+            await converge_process_group(pgid, kill_sent=True)
+        else:
+            await converge_process_group(pgid)
 
     async def usage(self):
         return parse_usage(await self.command("usage"))

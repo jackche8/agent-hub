@@ -2270,3 +2270,417 @@ async def test_r3_shutdown_cancels_inflight_probes_without_blocking(paths, tmp_p
                 os.kill(p, 9)
             except ProcessLookupError:
                 pass
+
+
+def _r4_pid_or_pgid_alive(pid: int) -> bool:
+    for fn in (os.kill, os.killpg):
+        try:
+            fn(pid, 0)
+            return True
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            return True
+    return False
+
+
+async def test_r4_b1_sigterm_during_codex_close_waits_for_cli_exit(paths, tmp_path, monkeypatch):
+    import sys
+
+    from conftest import start_test_serve
+
+    bin_dir = tmp_path / "r4_b1_bin"
+    marker_dir = tmp_path / "r4_b1_markers"
+    bin_dir.mkdir()
+    marker_dir.mkdir()
+
+    # Fake Codex replies validly to model/list and account/rateLimits/read, then pauses on stdin EOF.
+    # model/list exits on SIGTERM; account/rateLimits/read ignores SIGTERM (must be reaped by SIGKILL).
+    fake_codex = bin_dir / "codex"
+    fake_codex.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R4_B1_DIR'])\n"
+        "kind = 'unknown'\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw)\n"
+        "    mid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'id': mid, 'result': {}}), flush=True)\n"
+        "    elif method == 'model/list':\n"
+        "        kind = 'models'\n"
+        "        print(json.dumps({'id': mid, 'result': {'data': [{'id': 'm1', 'displayName': 'M1', 'isDefault': True}]}}), flush=True)\n"
+        "    elif method == 'account/rateLimits/read':\n"
+        "        kind = 'usage'\n"
+        "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "        print(json.dumps({'id': mid, 'result': {'rateLimits': {'primary': {'usedPercent': 10, 'resetsAt': 0}}}}), flush=True)\n"
+        "(md / f'eof-{kind}.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R4_B1_DIR", str(marker_dir))
+
+    proc, port = start_test_serve(paths)
+    base = f"http://127.0.0.1:{port}"
+    tracked_pids: list[int] = []
+    try:
+        async with httpx.AsyncClient(base_url=base, trust_env=False, timeout=15.0) as http:
+            t_models = asyncio.create_task(http.post("/api/hub/models", json={"backend": "codex"}))
+            t_usage = asyncio.create_task(http.post("/api/hub/usage", json={"backend": "codex"}))
+            eof_models = marker_dir / "eof-models.pid"
+            eof_usage = marker_dir / "eof-usage.pid"
+            await _r2_wait_until(lambda: eof_models.exists() and eof_usage.exists(), timeout=5.0)
+            p_models = int(eof_models.read_text(encoding="utf-8").strip())
+            p_usage = int(eof_usage.read_text(encoding="utf-8").strip())
+            tracked_pids.extend([p_models, p_usage])
+
+            # SIGTERM arrives while BOTH Codex CLIs already replied and are paused inside Rpc.close().
+            proc.terminate()
+            rc = await asyncio.to_thread(proc.wait, 8.0)
+            assert rc in (0, -15)
+            await asyncio.gather(t_models, t_usage, return_exceptions=True)
+
+            # Immediately upon serve exit, BOTH Codex processes and process groups MUST already be dead.
+            assert not _r4_pid_or_pgid_alive(p_models), f"models Codex {p_models} leaked after exit"
+            assert not _r4_pid_or_pgid_alive(p_usage), f"usage Codex {p_usage} leaked after exit"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for p in tracked_pids:
+            for fn in (os.killpg, os.kill):
+                try:
+                    fn(p, 9)
+                except ProcessLookupError:
+                    pass
+
+
+async def test_r4_b2_descendants_converged_when_main_cli_exits_first(paths, tmp_path, monkeypatch):
+    import sys
+
+    from conftest import start_test_serve
+
+    from agent_hub.logic.backends.rpc import Rpc
+
+    bin_dir = tmp_path / "r4_b2_bin"
+    marker_dir = tmp_path / "r4_b2_markers"
+    bin_dir.mkdir()
+    marker_dir.mkdir()
+
+    # Fake AGY: spawns same-group descendant holding stdout, writes pids, then main process exits immediately.
+    # models child respects SIGTERM; usage child arms SIG_IGN and touches ready marker (verifying SIGKILL fallback).
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable} -B\n"
+        "import os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R4_B2_DIR'])\n"
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else 'models'\n"
+        "ready = str(md / f'agy-{cmd}.ready')\n"
+        "if cmd == 'usage':\n"
+        "    code = f'import signal, time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); Path({ready!r}).touch(); time.sleep(60)'\n"
+        "else:\n"
+        "    code = f'import time; from pathlib import Path; Path({ready!r}).touch(); time.sleep(60)'\n"
+        "child = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "(md / f'agy-{cmd}.pids').write_text(f'{os.getpid()},{child.pid}', encoding='utf-8')\n"
+        "os._exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o700)
+
+    # Fake Codex: spawns same-group descendant, waits for child ready marker, replies validly, then exits on EOF.
+    fake_codex = bin_dir / "codex"
+    fake_codex.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "md = Path(os.environ['R4_B2_DIR'])\n"
+        "def wait_ready(p):\n"
+        "    end = time.monotonic() + 5.0\n"
+        "    while not p.exists() and time.monotonic() < end:\n"
+        "        time.sleep(0.002)\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw)\n"
+        "    mid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'id': mid, 'result': {}}), flush=True)\n"
+        "    elif method == 'model/list':\n"
+        "        ready = md / 'codex-models.ready'\n"
+        "        code = f'import time; from pathlib import Path; Path({str(ready)!r}).touch(); time.sleep(60)'\n"
+        "        child = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "        wait_ready(ready)\n"
+        "        (md / 'codex-models.pids').write_text(f'{os.getpid()},{child.pid}', encoding='utf-8')\n"
+        "        print(json.dumps({'id': mid, 'result': {'data': [{'id': 'm1', 'displayName': 'M1', 'isDefault': True}]}}), flush=True)\n"
+        "    elif method == 'account/rateLimits/read':\n"
+        "        ready = md / 'codex-usage.ready'\n"
+        "        code = f'import signal, time; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); Path({str(ready)!r}).touch(); time.sleep(60)'\n"
+        "        child = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "        wait_ready(ready)\n"
+        "        (md / 'codex-usage.pids').write_text(f'{os.getpid()},{child.pid}', encoding='utf-8')\n"
+        "        print(json.dumps({'id': mid, 'result': {'rateLimits': {'primary': {'usedPercent': 20, 'resetsAt': 0}}}}), flush=True)\n"
+        "os._exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o700)
+
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R4_B2_DIR", str(marker_dir))
+
+    def _pid_dead(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+
+    tracked_pgids: list[int] = []
+    tracked_children: list[int] = []
+    proc = None
+    try:
+        # --- Part A & B: Real serve shutdown converges descendants after AGY & Codex main processes exit ---
+        proc, port = start_test_serve(paths)
+        base = f"http://127.0.0.1:{port}"
+        async with httpx.AsyncClient(base_url=base, trust_env=False, timeout=15.0) as http:
+            t_am = asyncio.create_task(http.post("/api/hub/models", json={"backend": "agy"}))
+            t_au = asyncio.create_task(http.post("/api/hub/usage", json={"backend": "agy"}))
+            t_cm = asyncio.create_task(http.post("/api/hub/models", json={"backend": "codex"}))
+            t_cu = asyncio.create_task(http.post("/api/hub/usage", json={"backend": "codex"}))
+            files = [
+                marker_dir / name
+                for name in (
+                    "agy-models.pids",
+                    "agy-usage.pids",
+                    "codex-models.pids",
+                    "codex-usage.pids",
+                )
+            ]
+            ready_files = [
+                marker_dir / name
+                for name in (
+                    "agy-models.ready",
+                    "agy-usage.ready",
+                    "codex-models.ready",
+                    "codex-usage.ready",
+                )
+            ]
+            await _r2_wait_until(
+                lambda: all(f.exists() for f in files) and all(f.exists() for f in ready_files),
+                timeout=5.0,
+            )
+            pairs = [tuple(map(int, f.read_text(encoding="utf-8").split(","))) for f in files]
+            for main_p, child_p in pairs:
+                tracked_pgids.append(main_p)
+                tracked_children.append(child_p)
+            # Wait until AGY main processes have already exited while their descendants hold stdout.
+            await _r2_wait_until(
+                lambda: _pid_dead(pairs[0][0]) and _pid_dead(pairs[1][0]), timeout=3.0
+            )
+            assert not _pid_dead(pairs[0][1]) and not _pid_dead(pairs[1][1])
+
+            proc.terminate()
+            rc = await asyncio.to_thread(proc.wait, 8.0)
+            assert rc in (0, -15)
+            await asyncio.gather(t_am, t_au, t_cm, t_cu, return_exceptions=True)
+
+            for main_p, child_p in pairs:
+                assert _pid_dead(child_p), f"descendant {child_p} (pgid {main_p}) leaked"
+                assert not _r4_pid_or_pgid_alive(main_p), f"pgid {main_p} still alive"
+
+        # --- Part C: Normal resident turn Rpc.close() path also converges same-group descendants ---
+        rpc_driver = tmp_path / "r4_rpc_desc.py"
+        rpc_pid_file = marker_dir / "rpc-turn.pids"
+        rpc_driver.write_text(
+            "import json, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"Path({str(rpc_pid_file)!r}).write_text(f'{{os.getpid()}},{{child.pid}}', encoding='utf-8')\n"
+            "for raw in sys.stdin:\n"
+            "    req = json.loads(raw)\n"
+            "    if req.get('method') == 'initialize':\n"
+            "        print(json.dumps({'id': req['id'], 'result': {}}), flush=True)\n"
+            "os._exit(0)\n",
+            encoding="utf-8",
+        )
+        async with Rpc(
+            [sys.executable, "-B", str(rpc_driver)],
+            str(paths.project),
+            dict(os.environ),
+            resident=True,
+        ):
+            await _r2_wait_until(rpc_pid_file.exists, timeout=3.0)
+            rpc_main, rpc_child = map(int, rpc_pid_file.read_text(encoding="utf-8").split(","))
+            tracked_pgids.append(rpc_main)
+            tracked_children.append(rpc_child)
+            assert not _pid_dead(rpc_child)
+        assert _pid_dead(rpc_child), f"Rpc.close() leaked descendant {rpc_child}"
+        assert not _r4_pid_or_pgid_alive(rpc_main), f"Rpc.close() leaked pgid {rpc_main}"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for p in tracked_pgids:
+            try:
+                os.killpg(p, 9)
+            except ProcessLookupError:
+                pass
+        for p in tracked_children:
+            try:
+                os.kill(p, 9)
+            except ProcessLookupError:
+                pass
+
+
+async def test_r4_b3_models_and_usage_isolated_per_project_under_concurrency(
+    paths, tmp_path, monkeypatch
+):
+    import sys
+
+    from conftest import start_test_serve
+
+    proj_b = paths.project.parent / "B"
+    proj_b.mkdir(parents=True)
+    paths_b = Paths(proj_b, paths.data)
+
+    bin_dir = tmp_path / "r4_b3_bin"
+    gate_dir = tmp_path / "r4_b3_gates"
+    bin_dir.mkdir()
+    gate_dir.mkdir()
+    inv_log = gate_dir / "invocations.log"
+
+    # Fake AGY distinguishes projects by HOME (state/<project_key>/agy/catalog).
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable} -B\n"
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "gd = Path(os.environ['R4_B3_DIR'])\n"
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else 'models'\n"
+        "home = os.environ.get('HOME', '')\n"
+        "tag = 'A' if os.environ['R4_KEY_A'] in home else ('B' if os.environ['R4_KEY_B'] in home else 'X')\n"
+        "with (gd / 'invocations.log').open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(f'agy:{cmd}:{tag}\\n')\n"
+        "(gd / f'started-agy-{cmd}-{tag}').touch()\n"
+        "end = time.monotonic() + 8.0\n"
+        "while not (gd / f'release-agy-{cmd}-{tag}').exists() and time.monotonic() < end:\n"
+        "    time.sleep(0.002)\n"
+        "if cmd == 'models':\n"
+        "    print(f'agy-model-{tag}  AGY Model {tag}', flush=True)\n"
+        "else:\n"
+        "    pct = 91 if tag == 'A' else 42\n"
+        "    print(f'Group-{tag} Five Hour Limit Remaining {pct}%', flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o700)
+
+    # Fake Codex distinguishes projects by cwd (project root directory).
+    fake_codex = bin_dir / "codex"
+    fake_codex.write_text(
+        f"#!{sys.executable} -B\n"
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "gd = Path(os.environ['R4_B3_DIR'])\n"
+        "cwd = str(Path.cwd().resolve())\n"
+        "tag = 'A' if cwd == os.environ['R4_DIR_A'] else ('B' if cwd == os.environ['R4_DIR_B'] else 'X')\n"
+        "for raw in sys.stdin:\n"
+        "    req = json.loads(raw)\n"
+        "    mid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'id': mid, 'result': {}}), flush=True)\n"
+        "    elif method in ('model/list', 'account/rateLimits/read'):\n"
+        "        cmd = 'models' if method == 'model/list' else 'usage'\n"
+        "        with (gd / 'invocations.log').open('a', encoding='utf-8') as fh:\n"
+        "            fh.write(f'codex:{cmd}:{tag}\\n')\n"
+        "        (gd / f'started-codex-{cmd}-{tag}').touch()\n"
+        "        end = time.monotonic() + 8.0\n"
+        "        while not (gd / f'release-codex-{cmd}-{tag}').exists() and time.monotonic() < end:\n"
+        "            time.sleep(0.002)\n"
+        "        if cmd == 'models':\n"
+        "            print(json.dumps({'id': mid, 'result': {'data': [{'id': f'codex-model-{tag}', 'displayName': f'Codex {tag}', 'isDefault': True}]}}), flush=True)\n"
+        "        else:\n"
+        "            used = 9 if tag == 'A' else 58\n"
+        "            print(json.dumps({'id': mid, 'result': {'rateLimits': {'primary': {'usedPercent': used, 'resetsAt': 0}}}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o700)
+
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("R4_B3_DIR", str(gate_dir))
+    monkeypatch.setenv("R4_KEY_A", paths.key)
+    monkeypatch.setenv("R4_KEY_B", paths_b.key)
+    monkeypatch.setenv("R4_DIR_A", str(paths.project.resolve()))
+    monkeypatch.setenv("R4_DIR_B", str(proj_b.resolve()))
+
+    proc, port = start_test_serve(paths)
+    base = f"http://127.0.0.1:{port}"
+    token = (paths.data / "service.token").read_text(encoding="utf-8").strip()
+    try:
+        async with httpx.AsyncClient(base_url=base, trust_env=False, timeout=10.0) as http:
+            add = await http.post("/api/operator/project_add", json={"path": str(proj_b)})
+            assert add.status_code == 200, add.text
+            assert add.json()["key"] == paths_b.key
+
+            for backend in ("agy", "codex"):
+                for op in ("models", "usage"):
+                    # Fire A, A, B, B concurrently (including one /internal/mcp/ call to cover both routes).
+                    ha = {"X-Agent-Project": paths.key}
+                    hb = {"X-Agent-Project": paths_b.key}
+                    ta1 = asyncio.create_task(
+                        http.post(f"/api/hub/{op}", headers=ha, json={"backend": backend})
+                    )
+                    ta2 = asyncio.create_task(
+                        http.post(
+                            f"/internal/mcp/hub/{op}",
+                            headers={**ha, "X-Agent-Token": token},
+                            json={"backend": backend},
+                        )
+                    )
+                    tb1 = asyncio.create_task(
+                        http.post(f"/api/hub/{op}", headers=hb, json={"backend": backend})
+                    )
+                    tb2 = asyncio.create_task(
+                        http.post(f"/api/hub/{op}", headers=hb, json={"backend": backend})
+                    )
+                    await _r2_wait_until(
+                        lambda b=backend, o=op: (
+                            (gate_dir / f"started-{b}-{o}-A").exists()
+                            and (gate_dir / f"started-{b}-{o}-B").exists()
+                        ),
+                        timeout=4.0,
+                    )
+                    (gate_dir / f"release-{backend}-{op}-B").touch()
+                    rb1, rb2 = await asyncio.gather(tb1, tb2)
+                    (gate_dir / f"release-{backend}-{op}-A").touch()
+                    ra1, ra2 = await asyncio.gather(ta1, ta2)
+
+                    for r in (ra1, ra2, rb1, rb2):
+                        assert r.status_code == 200, r.text
+                    if op == "models":
+                        assert ra1.json()["models"][0]["id"] == f"{backend}-model-A"
+                        assert ra2.json()["models"][0]["id"] == f"{backend}-model-A"
+                        assert rb1.json()["models"][0]["id"] == f"{backend}-model-B"
+                        assert rb2.json()["models"][0]["id"] == f"{backend}-model-B"
+                    else:
+                        assert ra1.json()["buckets"][0]["windows"][0]["remaining_pct"] == 91
+                        assert ra2.json()["buckets"][0]["windows"][0]["remaining_pct"] == 91
+                        assert rb1.json()["buckets"][0]["windows"][0]["remaining_pct"] == 42
+                        assert rb2.json()["buckets"][0]["windows"][0]["remaining_pct"] == 42
+
+            lines = [ln.strip() for ln in inv_log.read_text(encoding="utf-8").splitlines() if ln]
+            for backend in ("agy", "codex"):
+                for op in ("models", "usage"):
+                    assert lines.count(f"{backend}:{op}:A") == 1, lines
+                    assert lines.count(f"{backend}:{op}:B") == 1, lines
+    finally:
+        for backend in ("agy", "codex"):
+            for op in ("models", "usage"):
+                for tag in ("A", "B"):
+                    (gate_dir / f"release-{backend}-{op}-{tag}").touch()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

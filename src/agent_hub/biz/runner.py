@@ -25,6 +25,7 @@ from ..logic.backends.base import (
     TraceSpliceOp,
     diff_trace_splice,
 )
+from ..logic.backends.rpc import drain_cleanups
 from ..logic.common import Engine, HubError, Object
 from ..logic.sessions import Sessions
 from ..logic.sessions import now as sessions_now
@@ -2116,3 +2117,4 @@ class Runner:
         await self.evict_all_idle()
         while self._bg_close_tasks:
             await asyncio.gather(*list(self._bg_close_tasks), return_exceptions=True)
+        await drain_cleanups()

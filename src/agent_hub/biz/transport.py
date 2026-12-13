@@ -16,6 +16,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from ..logic.backends.rpc import drain_cleanups
 from ..logic.common import HubError, Object
 from ..logic.projects import choose_directory
 from .projects import Projects
@@ -119,7 +120,7 @@ def http_app(
     auth_token = token if token is not None else secrets.token_hex(32)
     token_path = projects.start.data / "service.token"
     version = _package_version()
-    pending_shared: dict[tuple[str, str], asyncio.Task] = {}
+    pending_shared: dict[tuple[str, str, str], asyncio.Task] = {}
     pending_probes: set[asyncio.Task] = set()
     probes_shutting_down = False
 
@@ -151,19 +152,19 @@ def http_app(
             raise HubError("JSON", "请提供 JSON 对象")
         return body
 
-    async def run_shared_probe(kind: str, backend: str, factory):
-        # Changing projects reloads the console. Share only in-flight CLI catalog/quota queries,
-        # never a prior result, and always read fresh data after completion.
+    async def run_shared_probe(project_key: str, kind: str, backend: str, factory):
+        # Share only in-flight CLI catalog/quota queries within the same project (README CLI isolation),
+        # never across projects and never caching completed results.
         if probes_shutting_down:
             raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
-        key = (kind, backend)
+        key = (project_key, kind, backend)
         task = pending_shared.get(key)
         if not task or task.done():
             task = asyncio.create_task(factory())
             pending_shared[key] = task
             pending_probes.add(task)
 
-            def _done(t: asyncio.Task, k: tuple[str, str] = key) -> None:
+            def _done(t: asyncio.Task, k: tuple[str, str, str] = key) -> None:
                 pending_probes.discard(t)
                 if pending_shared.get(k) is t:
                     pending_shared.pop(k, None)
@@ -214,10 +215,14 @@ def http_app(
             yield
         finally:
             projects.runner.begin_shutdown()
-            pending = list(pending_probes)
             cancel_pending_probes()
-            await asyncio.gather(*pending, return_exceptions=True)
+            while True:
+                pending = list(pending_probes)
+                if not pending:
+                    break
+                await asyncio.gather(*pending, return_exceptions=True)
             await projects.runner.shutdown()
+            await drain_cleanups()
             projects.close()
 
     async def health(_request: Request):
@@ -269,6 +274,7 @@ def http_app(
             ):
                 backend = body["backend"]
                 result = await run_shared_probe(
+                    service.store.paths.key,
                     op,
                     backend,
                     lambda s=service, o=op, b=backend: s.call("hub", o, b, source="mcp"),
@@ -328,6 +334,7 @@ def http_app(
             ):
                 backend = body["backend"]
                 result = await run_shared_probe(
+                    service.store.paths.key,
                     op,
                     backend,
                     lambda s=service, o=op, b=backend: s.call("hub", o, b, source="console"),

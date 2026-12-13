@@ -867,6 +867,89 @@ async def test_stale_presets(page, paths, console):
     assert {"A": await presets(None), "P": await presets(race.other)} == before
 
 
+class Reply:
+    """Holds the reply to one request until released. Unless it fails, the request reaches
+    the server first."""
+
+    def __init__(self, fail=None):
+        self.fail, self.reached, self.release = fail, asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, route):
+        response = None if self.fail else await route.fetch()
+        self.reached.set()
+        await self.release.wait()
+        if self.fail:
+            await route.fulfill(json={"status": "error", "error": {"message": self.fail}})
+        else:
+            await route.fulfill(response=response)
+
+    async def arrived(self):
+        await asyncio.wait_for(self.reached.wait(), 10)
+
+
+async def test_late_drawer_reply(page, paths, console):
+    race = await Race().start(page, paths, console)
+    await race.api("hub/preset_create", project=race.other, profile={"name": "P role"})
+    drawer, heading, rows = (
+        page.locator("#drawer"),
+        page.locator("#heading"),
+        page.locator(".preset h3"),
+    )
+    await race.pick("Pb")
+    await expect(race.chatbar).to_contain_text("Pb")
+    await race.pick("A1")
+    await expect(page.locator("#folderName")).to_have_text("A")
+    # A create sent in A replies only after the page moved to P and opened P's presets.
+    created = Reply()
+    await page.route("**/api/agent/create", created)
+    await page.get_by_role("button", name="在 A 新建子代理").click()
+    await expect(heading).to_have_text("新建子代理 · A")
+    await page.fill("#name", "Late")
+    await page.locator("#actions .primary").click()
+    await created.arrived()
+    await page.evaluate("history.back()")
+    await expect(page.locator("#folderName")).to_have_text("P")
+    await expect(drawer).to_be_hidden()
+    await page.locator('.rail-head [data-action="presets"]').click()
+    await expect(rows).to_have_text(["P role本项目"])
+    async with page.expect_response("**/api/agent/create"):
+        created.release.set()
+    await page.evaluate("fetch('/app.css').then((r) => r.ok)")
+    # P's drawer, list, view and selection are untouched. The agent exists in A only.
+    await expect(drawer).to_be_visible()
+    await expect(heading).to_have_text("角色预设")
+    await expect(rows).to_have_text(["P role本项目"])
+    await expect(page.locator("#problem")).to_be_hidden()
+    await expect(page.locator("#folderName")).to_have_text("P")
+    await expect(race.chatbar).to_contain_text("Pb")
+    assert race.other in page.url
+    for project, expected in ((None, True), (race.other, False)):
+        names = [
+            a["name"] for a in (await race.api("agent/list", "agy", project=project))["agents"]
+        ]
+        assert ("Late" in names) is expected
+    # A failed save whose drawer was closed and replaced in the same project stays out of the
+    # new drawer.
+    saved = Reply(fail="保存失败")
+    await page.route("**/api/hub/preset_update", saved)
+    await page.locator("#panel .preset").locator('[data-action="edit"]').click()
+    await page.fill("#description", "never saved")
+    await page.locator("#actions .primary").click()
+    await saved.arrived()
+    await page.keyboard.press("Escape")
+    await expect(drawer).to_be_hidden()
+    await page.locator('.rail-head [data-action="settings"]').click()
+    await expect(heading).to_have_text("全局设置")
+    async with page.expect_response("**/api/hub/preset_update"):
+        saved.release.set()
+    await page.evaluate("fetch('/app.css').then((r) => r.ok)")
+    await expect(drawer).to_be_visible()
+    await expect(heading).to_have_text("全局设置")
+    await expect(page.locator("#problem")).to_be_hidden()
+    listed = await race.api("hub/preset_list", project=race.other)
+    assert [(p["name"], p["description"]) for p in listed["presets"]] == [("P role", "")]
+
+
 async def test_native_directory_drop(page, paths, console):
     folder = paths.project.parent / "示例 项目"
     folder.mkdir()

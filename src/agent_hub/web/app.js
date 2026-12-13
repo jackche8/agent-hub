@@ -419,11 +419,14 @@ async function select({ id, project }) {
   setRail(false, false)
   return navigate(project, id, { mode: 'pick' })
 }
-async function addAndOpen(path) {
+// `still` tells whether the add drawer that asked is still current. A late reply only
+// refreshes the project list; it closes no newer drawer and opens nothing.
+async function addAndOpen(path, still = () => true) {
   const added = await addProject(path)
   const registry = await post('operator/projects', {})
   state.projects = registry.projects
   tree.setProjects(registry.projects)
+  if (!still()) return
   if ($('#drawer').open) $('#drawer').close()
   await go(added.key)
 }
@@ -600,11 +603,13 @@ const actions = {
     go,
     addAndOpen,
     rail: setRail,
-    created: (id) => {
+    // Drawers report the project they acted in. Only that project's view follows up.
+    created: (key, id) => {
+      if (key !== state.key) return false
       tree.clearSearch()
-      return navigate(state.key, id, { mode: 'pick' })
+      return navigate(key, id, { mode: 'pick' })
     },
-    closed: () => navigate(state.key, null, { mode: 'list' }),
+    closed: (key) => key === state.key && navigate(key, null, { mode: 'list' }),
     // Drawers may act only in the project and navigation they were opened for.
     token: () => nav,
     fresh: (key, token) => token === nav && !navigating && key === state.key,

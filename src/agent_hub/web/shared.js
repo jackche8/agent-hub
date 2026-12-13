@@ -94,13 +94,15 @@ export function notice(message, bad = false) {
   toast.classList.toggle('bad', bad)
   timer = setTimeout(() => (toast.hidden = true), bad ? 9000 : 3500)
 }
+// Thrown for a late reply that belongs to a drawer no longer shown. It is dropped on purpose.
+export const dropped = Error('drawer reply dropped')
 export async function guarded(fn, control) {
   if (control) control.disabled = true
   $('#problem').hidden = true
   try {
     await fn()
   } catch (e) {
-    notice(e.message, true)
+    if (e !== dropped) notice(e.message, true)
   } finally {
     if (control) control.disabled = false
   }

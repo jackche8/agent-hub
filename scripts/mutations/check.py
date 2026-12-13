@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CASES = {
     "test_global_role_console": (
         "web/drawers.js",
-        "if (shared) await post('operator/preset_update', data, s.key)",
+        "if (shared) await ask(t, post('operator/preset_update', data, t.key))",
         "if (shared) await Promise.resolve()",
     ),
     "test_global_role_service": (
@@ -81,18 +81,23 @@ CASES = {
     ),
     "test_stale_create": (
         "web/drawers.js",
-        "if (!fresh(key, at)) return stale(",
-        "if (false) return stale(",
+        "if (!current(t)) return stale(t)\n        const a = await ask(",
+        "if (false) return stale(t)\n        const a = await ask(",
     ),
     "test_stale_presets": (
         "web/app.js",
         "if (entering) closeDrawers()",
         "if (false) closeDrawers()",
     ),
+    "test_late_drawer_reply": (
+        "web/drawers.js",
+        "    !!t &&\n    t === shown &&\n",
+        "    !!t &&\n",
+    ),
     "test_stale_details": (
         "web/drawers.js",
-        "if (!same(key, at, a)) return",
-        "if (false) return",
+        "    if (!current(t)) throw dropped\n    return reply",
+        "    if (false) throw dropped\n    return reply",
     ),
     "test_drawers_and_mobile": (
         "biz/service.py",

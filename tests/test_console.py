@@ -673,6 +673,50 @@ async def test_agent_conflict(page, paths, console):
     await expect(page.locator("#panel")).not_to_contain_text("已加载 MCP")
 
 
+async def test_policy_follows_settings(page, paths, console):
+    """Settings changed on another page reach the policy button: the server sends the shown
+    agent's summary again and the page loads the settings. Of two loads in flight, the older
+    reply returning first is dropped; the newer one lands."""
+    api = await api_for(page, console)
+    await api("agent/create", name="Keeper")
+
+    async def elsewhere(only):
+        saved = await page.request.post(
+            console + "/api/operator/settings", data={"settings": {"mcp_only": only}}
+        )
+        assert saved.ok and (await saved.json()).get("status") != "error"
+
+    await page.goto(console)
+    await expect(page.locator("#chatbar")).to_contain_text("Keeper")
+    await expect(page.locator("main")).to_have_attribute("aria-busy", "false")
+    policy = page.locator("#policy")
+    only = "工具权限：只用 MCP 工具"
+    await expect(policy).to_have_attribute("title", "工具权限")
+    await elsewhere(True)
+    await expect(policy).to_have_attribute("title", only)
+    holds = [Reply(), Reply()]
+    waiting = list(holds)
+
+    async def settings(route):
+        if waiting:
+            return await waiting.pop(0)(route)
+        await route.continue_()
+
+    await page.route("**/api/operator/settings", settings)
+    await elsewhere(False)
+    await holds[0].arrived()
+    await elsewhere(True)
+    await holds[1].arrived()
+    for held in holds:
+        async with page.expect_response("**/api/operator/settings") as reply:
+            held.release.set()
+        await (await reply.value).finished()
+        await painted(page)
+        await expect(policy).to_have_attribute("title", only)
+    await elsewhere(False)
+    await expect(policy).to_have_attribute("title", "工具权限")
+
+
 async def test_add_button_visibility(page, paths, console):
     folder = paths.project.parent / "B"
     folder.mkdir()
@@ -1567,6 +1611,8 @@ async def test_streaming_turn(page, paths, console, relay):
         await page.route("**/api/agent/send", fake_send)
         await page.fill("#draft", "核对结果")
         await page.locator("#send").click()
+        # Nothing arrived while the send was pending: its reply shows the running state.
+        await expect(page.locator("#send")).to_have_attribute("data-action", "stop")
         reply = page.locator(".turn.live .a.md")
         await work.progress(turns[-1], "A", [])
         await expect(reply).to_have_text("A")
@@ -1595,6 +1641,8 @@ async def test_streaming_turn(page, paths, console, relay):
         await expect(page.locator("#send")).to_have_attribute("data-action", "send")
 
         # A change that arrives while the send is pending does not delay showing the message.
+        # The summary it brought is newer than the reply, so the running state comes with the
+        # summary the server publishes for the turn.
         send_open.clear()
         await page.fill("#draft", "再看一眼")
         async with page.expect_request("**/api/agent/send"):
@@ -1604,6 +1652,7 @@ async def test_streaming_turn(page, paths, console, relay):
         await expect(rows.locator(".name").first).to_have_text("Streamer 2")
         send_open.set()
         await expect(page.locator(".turn.live .q.user")).to_have_text("再看一眼")
+        await work.agent(aid)
         await expect(page.locator("#send")).to_have_attribute("data-action", "stop")
         await expect(rows.first.locator(".dot")).to_have_class(re.compile("running"))
         await expect(clocks.first).to_have_text(re.compile(r"^0:0\d$"))
@@ -1688,6 +1737,136 @@ async def test_whole_trace_keeps_newer_events(page, paths, console, relay):
         await expect(rows).to_have_count(2)
         await expect(rows.first).to_have_attribute("data-status", "completed")
         await expect(rows.nth(1).locator(".tl-arg")).to_have_text("pwd")
+    finally:
+        store.close()
+
+
+async def test_late_whole_trace(page, paths, console, relay):
+    """A whole trace loaded while the first call ran returns after the stream finished both
+    calls and the turn. It is older than the trace shown and is dropped: both calls stay. The
+    card opened later loads the trace again."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Tracer"))["agent_id"]
+    work = Worker(store := Sessions(paths), await relay.start(script=True))
+    try:
+        first = {**TOOL, "id": "c1", "status": "running", "arguments": "ls", "output": ""}
+        with store.write():
+            live = store.reserve(aid, "看看", "send", source="mcp")
+        store.progress(live, answer="", trace=[first])
+        held = Reply()
+
+        async def messages(route):
+            if kind_of(route.request) == live and not held.reached.is_set():
+                return await held(route)
+            await route.continue_()
+
+        await page.route("**/api/agent/messages", messages)
+        await page.goto(console)
+        await held.arrived()
+        done = {**first, "status": "completed", "output": "a.txt"}
+        second = {**TOOL, "id": "c2", "status": "running", "arguments": "pwd", "output": ""}
+        await work.progress(live, "", [done, second])
+        ended = [done, {**second, "status": "completed", "output": "/"}]
+        await work.finish(live, answer="好了", trace=ended)
+        turn = page.locator(f'.turn[data-turn="{live}"]')
+        head = turn.locator(".proc-head")
+        await expect(turn.locator(".a.md")).to_have_text("好了")
+        await expect(head).to_contain_text("工具 2")
+        async with page.expect_response(lambda r: kind_of(r.request) == live) as late:
+            held.release.set()
+        await (await late.value).finished()
+        await painted(page)
+        await expect(head).to_contain_text("工具 2")
+        async with page.expect_response(lambda r: kind_of(r.request) == live):
+            await head.click()
+        rows = turn.locator(".tl-row")
+        await expect(rows).to_have_count(2)
+        for row in await rows.all():
+            await expect(row).to_have_attribute("data-status", "completed")
+    finally:
+        store.close()
+
+
+async def test_whole_trace_ahead_of_events(page, paths, console, relay):
+    """A whole trace can be newer than the stream: an event it already holds arrives after it
+    and changes nothing, while later events apply on top."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Ahead"))["agent_id"]
+    work = Worker(store := Sessions(paths), await relay.start(script=True))
+    try:
+        first = {**TOOL, "id": "c1", "status": "completed", "arguments": "ls", "output": "a"}
+        second = {**TOOL, "id": "c2", "status": "running", "arguments": "pwd", "output": ""}
+        with store.write():
+            live = store.reserve(aid, "看看", "send", source="mcp")
+        store.progress(live, answer="", trace=[first])
+        whole = {}
+
+        async def messages(route):
+            if kind_of(route.request) != live or whole:
+                return await route.continue_()
+            # The second call starts, and the console publishes something else, before the
+            # trace loads: the reply's place is past the conversation's.
+            store.progress(live, answer="", trace=[first, second])
+            await api("agent/create", name="Meanwhile")
+            response = await route.fetch()
+            whole["seq"] = (await response.json())["sync_seq"]
+            await route.fulfill(response=response)
+
+        await page.route("**/api/agent/messages", messages)
+        await page.goto(console)
+        turn = page.locator(f'.turn[data-turn="{live}"]')
+        rows = turn.locator(".tl-row")
+        await expect(rows.nth(1).locator(".tl-arg")).to_have_text("pwd")
+        # The event that started the second call, at the reply's place, then a later one.
+        await work.turn(
+            "turn.trace", live, seq=whole["seq"], index=1, deleteCount=0, entries=[second]
+        )
+        await work.turn("turn.delta", live, delta="继续")
+        await expect(turn.locator(".a.md")).to_have_text("继续")
+        await painted(page)
+        await expect(turn.locator(".proc-head")).to_contain_text("工具 2")
+        await expect(rows).to_have_count(2)
+    finally:
+        store.close()
+
+
+async def test_late_send_reply(page, paths, console, relay):
+    """A send reply that returns after the stream started and finished its turn is older than
+    both the list and the conversation: the agent stays idle, ready for the next message."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Sender"))["agent_id"]
+    work = Worker(store := Sessions(paths), await relay.start(script=True))
+    try:
+        await page.goto(console)
+        send = page.locator("#send")
+        await expect(send).to_have_attribute("data-action", "send")
+        release = asyncio.Event()
+        turns = []
+
+        async def late_send(route):
+            prompt = json.loads(route.request.post_data)["params"]["prompt"]
+            turns.append(await work.start(aid, prompt, source="console"))
+            await work.finish(turns[-1], answer="已完成")
+            await release.wait()
+            reply = {"agent_id": aid, "turn_id": turns[-1], "status": "running"}
+            await route.fulfill(json={**reply, "source": "console"})
+
+        await page.route("**/api/agent/send", late_send)
+        await page.fill("#draft", "跑一轮")
+        await send.click()
+        turn = page.locator(".turn")
+        dot = page.locator("#agents .agent .dot")
+        await expect(turn.locator(".a.md")).to_have_text("已完成")
+        await expect(dot).not_to_have_class(re.compile("running"))
+        release.set()
+        # The reply clears the draft, then shows what it knows in the same step.
+        await expect(page.locator("#draft")).to_have_value("")
+        await painted(page)
+        await expect(send).to_have_attribute("data-action", "send")
+        await expect(page.locator("#chatbar .st")).to_have_text("待命")
+        await expect(dot).not_to_have_class(re.compile("running"))
+        await expect(turn).to_have_count(1)
+        await expect(page.locator(".turn.live")).to_have_count(0)
     finally:
         store.close()
 
@@ -2998,6 +3177,56 @@ async def test_reconnect_catches_up(page, paths, console, relay):
         store.close()
 
 
+async def test_late_branch_list(page, paths, console):
+    """A branch of another project loads while the page switches agents here. The new stream
+    loads the open branch's lists again, with the agent added meanwhile; the first load's
+    reply, or its failure, returns after that and leaves the newer branch as it is."""
+    api = await api_for(page, console)
+    await api("agent/create", name="A1")
+    await api("agent/create", name="A2")
+    folder = paths.project.parent / "B"
+    folder.mkdir()
+    added = await page.request.post(
+        console + "/api/operator/project_add", data={"path": str(folder)}
+    )
+    other = (await added.json())["key"]
+    await api("agent/create", project=other, name="B1")
+    armed = {}
+
+    async def lists(route):
+        r = route.request
+        theirs = r.headers.get("x-agent-project") == other
+        if theirs and json.loads(r.post_data)["backend"] == "codex" and "late" in armed:
+            return await armed.pop("late")(route)
+        await route.continue_()
+
+    await page.route("**/api/agent/list", lists)
+    await page.goto(console)
+    await expect(page.locator("#chatbar")).to_contain_text("A2")
+    await expect(page.locator("main")).to_have_attribute("aria-busy", "false")
+    branch = node(page, "B")
+    agents = branch.locator(".agent")
+    rounds = [(Reply(), "B2", "A1"), (Reply(fail="列表暂时不可用"), "B3", "A2")]
+    for count, (late, name, pick) in enumerate(rounds, 2):
+        armed["late"] = late
+        await branch.locator(".project-row").click()
+        await late.arrived()
+        await api("agent/create", project=other, name=name)
+        await page.locator("#tree .agent").filter(has_text=pick).click()
+        await expect(page.locator("#chatbar")).to_contain_text(pick)
+        await expect(agents).to_have_count(count)
+        async with page.expect_response(lambda r: r.url.endswith("/api/agent/list")) as reply:
+            late.release.set()
+        await (await reply.value).finished()
+        await painted(page)
+        await expect(agents).to_have_count(count)
+        await expect(agents.filter(has_text=name)).to_have_count(1)
+        await expect(branch.locator(".branch-state")).to_have_count(0)
+        # Closed, the branch loads again when it opens.
+        await branch.locator(".project-row").click()
+        await expect(agents).to_have_count(0)
+
+
 async def test_restart_backs_off(page, paths, console, relay):
     """Snapshots from another server instance than the stream: the page opens a new stream,
     waiting longer each time while they differ (1 s, then 2 s). Once they match it loads as
@@ -3042,6 +3271,24 @@ async def test_restart_backs_off(page, paths, console, relay):
         assert 0.9 <= opened[1] - opened[0] < 1.9, opened
     finally:
         store.close()
+
+
+async def test_first_visit_backs_off(page, paths, console, relay):
+    """A first visit whose stream comes from another server instance than the lists waits as a
+    restart does, 1 s and then 2 s, before each new stream; then it loads as usual."""
+    api = await api_for(page, console)
+    await api("agent/create", name="Steady")
+    await relay.start(script=True)
+    relay.boots = ["旧实例"] * 2
+    opened = []
+    page.on("request", lambda r: "/api/events" in r.url and opened.append(time.monotonic()))
+    await page.goto(console)
+    await expect(page.locator("#chatbar")).to_contain_text("Steady", timeout=15000)
+    await expect(page.locator("main")).to_have_attribute("aria-busy", "false")
+    await expect(page.locator("#banner")).to_be_empty()
+    # Two streams of the other instance, then the summary stream and the agent's.
+    gaps = [b - a for a, b in zip(opened, opened[1:], strict=False)]
+    assert len(opened) == 4 and gaps[0] >= 0.9 and gaps[1] >= 1.9, gaps
 
 
 async def test_first_visit_lists(page, paths, console, relay):

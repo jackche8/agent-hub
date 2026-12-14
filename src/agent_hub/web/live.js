@@ -21,6 +21,21 @@ const TYPES = [
   'agent.commands',
 ]
 
+// One rule for every reply that lands after an await: it writes only if its data is at least as
+// new as what the page shows. The lists, the conversation and each turn's trace know the place
+// in the event stream of what they show (a snapshot's sync_seq, or the seq of the last event
+// applied); a branch of the project tree, fed from two lists, counts its writes instead. A reply
+// with a sync_seq sits at that place. One without (agent/send, any failure) sits where the page
+// was when it was asked, so it writes only if nothing was written since. A reply behind what is
+// shown is dropped, success or failure, and the caller asks again if it still needs the data.
+// `land` answers, and moves the place to the reply's when it writes. An event is newer than
+// what is shown only if its seq is past the place (`e.seq > place`).
+export function land(slot, field, at) {
+  if (!(at >= slot[field])) return false
+  slot[field] = at
+  return true
+}
+
 // One snapshot and the events after it. 'syncing' while its snapshot loads, 'unsynced' after
 // a load failed, 'synced' once the snapshot is shown. Until it is synced, events wait in
 // `buffer`; past LIMIT they are dropped and the snapshot loads again once it arrives.

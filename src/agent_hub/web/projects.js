@@ -11,6 +11,7 @@ import {
   sourceOf,
   title,
 } from './shared.js'
+import { land } from './live.js'
 
 export const addProject = (path) => post('operator/project_add', { path })
 
@@ -98,29 +99,31 @@ export function projectTree({ load, labels }) {
   let painted = ''
   const nodes = new Map()
   const node = (key) => {
-    if (!nodes.has(key)) nodes.set(key, { open: false, status: 'idle', agents: [], error: '' })
+    if (!nodes.has(key)) nodes.set(key, { open: false, status: 'idle', agents: [], error: '', writes: 0 })
     return nodes.get(key)
   }
   const pending = new Map()
 
-  // A quiet refresh keeps the loaded list on screen until the new one arrives.
+  // A quiet refresh keeps the loaded list on screen until the new one arrives. A branch counts
+  // its writes (update): a reply, or its failure, lands only if none came after it was asked
+  // (live.js land), since the page keeps the lists of open branches current meanwhile.
   function fetch(key, quiet = false) {
     if (pending.has(key)) return pending.get(key)
-    const n = node(key)
+    const n = node(key),
+      asked = n.writes
     if (!quiet) {
       n.status = 'loading'
       render()
     }
     const job = load(key)
-      .then((agents) => {
-        n.agents = [...agents].sort(newestFirst)
-        n.status = 'ok'
-        n.error = ''
-      })
-      .catch((e) => {
-        n.status = 'error'
-        n.error = e.message
-      })
+      .then(
+        (agents) => {
+          if (land(n, 'writes', asked)) Object.assign(n, { agents: [...agents].sort(newestFirst), status: 'ok', error: '' })
+        },
+        (e) => {
+          if (land(n, 'writes', asked)) Object.assign(n, { status: 'error', error: e.message })
+        },
+      )
       .finally(() => {
         pending.delete(key)
         render()
@@ -254,6 +257,7 @@ export function projectTree({ load, labels }) {
     isOpen: (key) => !!nodes.get(key)?.open,
     update(key, agents) {
       const n = node(key)
+      n.writes++
       n.agents = [...agents].sort(newestFirst)
       n.status = 'ok'
       n.error = ''

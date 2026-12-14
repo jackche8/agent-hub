@@ -398,7 +398,7 @@ class Sessions(Store):
                 raise HubError("AGENT_CLOSED", "Reopen this agent before forking a session.")
             src = self.session(agent_id, source_sid)
             new_sid = ident("ses")
-            final_title = (title or f"Fork: {src['title']}")[:72]
+            final_title = title if title else f"Fork: {src['title']}"
             self.db.execute(
                 "INSERT INTO sessions(session_id, agent_id, title, thread_id, created_at) "
                 "VALUES(?,?,?,?,?)",
@@ -453,8 +453,7 @@ class Sessions(Store):
 
     def rename_session(self, agent_id: str, sid: str, title: str) -> Record:
         """Update session title in SQLite; verifies agent is idle/open and session exists."""
-        cleaned = " ".join(title.split())[:72]
-        if not cleaned:
+        if not title.strip():
             raise HubError("INVALID_PARAMS", "请提供非空标题")
         with self.write():
             agent = self.agent(agent_id, idle=True)
@@ -463,7 +462,7 @@ class Sessions(Store):
             self.session(agent_id, sid)
             self.db.execute(
                 "UPDATE sessions SET title=? WHERE agent_id=? AND session_id=?",
-                (cleaned, agent_id, sid),
+                (title, agent_id, sid),
             )
             return self.session(agent_id, sid)
 

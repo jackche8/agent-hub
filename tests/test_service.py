@@ -5330,7 +5330,9 @@ def _write_l3_fake_agy(script_path: Path, state_dir: Path) -> Path:
                 "    elif m in ('session/new', 'session/resume'):",
                 "        sid = p.get('sessionId') or 'agy-sid-1'",
                 "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid}})",
-                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'available_commands_update', 'availableCommands': [{'name': 'plan', 'description': 'Plan'}, {'name': 'learn', 'description': 'Learn'}]}}})",
+                "        cf = state / 'agy_commands.json'",
+                "        cmds = json.loads(cf.read_text(encoding='utf-8')) if cf.exists() else [{'name': 'plan', 'description': 'Plan'}, {'name': 'learn', 'description': 'Learn'}]",
+                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'available_commands_update', 'availableCommands': cmds}}})",
                 "    elif m == 'session/prompt':",
                 "        sid = p['sessionId']",
                 "        txt = p['prompt'][0]['text']",
@@ -6146,6 +6148,304 @@ async def test_l3_c2_undo_first_turn_preserves_session_title_http_and_mcp(paths)
                     )
                 ).json()["items"]
                 assert msgs == []
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()
+
+
+async def test_l3_f1_verbatim_review_metadata_and_manual_titles_http_and_mcp(paths, tmp_path):
+    """F1 byte-for-byte passthrough regression across HTTP and MCP for /review, metadata, and manual titles."""
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    state_dir = tmp_path / "l3_f1_state"
+    state_dir.mkdir()
+    codex_script = _write_l3_fake_codex(tmp_path / "fake_codex_f1.py", state_dir)
+    agy_script = _write_l3_fake_agy(tmp_path / "fake_agy_f1.py", state_dir)
+
+    raw_skill_iface_desc = '  Deploy  --label "a  b"\n  line2  '
+    raw_skill_plain_desc = '  Audit  --flag "x  y"  '
+    (state_dir / "skills.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "deploy",
+                    "interface": {"shortDescription": raw_skill_iface_desc},
+                    "path": "/repo/deploy/SKILL.md",
+                    "scope": "repo",
+                    "enabled": True,
+                },
+                {
+                    "name": "audit",
+                    "description": raw_skill_plain_desc,
+                    "path": "/repo/audit/SKILL.md",
+                    "scope": "repo",
+                    "enabled": True,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    raw_agy_desc = '  Plan  step 1\n  --label "a  b"  '
+    raw_agy_hint = '--label "a  b"  <goal>'
+    (state_dir / "agy_commands.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "plan",
+                    "description": raw_agy_desc,
+                    "input": {"hint": raw_agy_hint},
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    store = Sessions(paths)
+    bus = EventBus()
+    runner = Runner(bus, backend_factory=_bind_l3_fakes(codex_script, agy_script))
+    svc = Service(
+        store, confirm=lambda _m: asyncio.sleep(0, result=True), runner=runner, events=bus
+    )
+    app = http_app(svc, token="tok-f1", write_token=False)
+    h_http = {"X-Agent-Project": paths.key}
+    h_mcp = {"X-Agent-Project": paths.key, "X-Agent-Token": "tok-f1"}
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+            codex_id = (
+                await http.post(
+                    "/api/agent/create",
+                    json={"backend": "codex", "params": {"name": "F1Codex"}},
+                    headers=h_http,
+                )
+            ).json()["agent_id"]
+            agy_id = (
+                await http.post(
+                    "/api/agent/create",
+                    json={"backend": "agy", "params": {"name": "F1Agy"}},
+                    headers=h_http,
+                )
+            ).json()["agent_id"]
+
+            # Warm AGY session once so available_commands_update is received.
+            warm_agy = await http.post(
+                "/api/agent/send",
+                json={"backend": "agy", "params": {"agent_id": agy_id, "prompt": "hi"}},
+                headers=h_http,
+            )
+            assert warm_agy.status_code == 200 and warm_agy.json()["status"] == "completed"
+
+            def _read_codex_log(kind: str) -> list[dict]:
+                f = state_dir / f"{kind}.log"
+                if not f.exists():
+                    return []
+                return [json.loads(ln) for ln in f.read_text(encoding="utf-8").splitlines() if ln]
+
+            async def _active_title(prefix: str, hdrs: dict[str, str]) -> str:
+                lst = (
+                    await http.post(
+                        f"{prefix}/session/list",
+                        json={"backend": "codex", "params": {"agent_id": codex_id}},
+                        headers=hdrs,
+                    )
+                ).json()
+                sid = lst["active_session_id"]
+                return next(s["title"] for s in lst["items"] if s["session_id"] == sid)
+
+            shared_prefix = "workspace-session-title-" + ("a" * 52)  # 76 chars (>72)
+
+            for label, prefix, hdrs in (
+                ("HTTP", "/api", h_http),
+                ("MCP", "/internal/mcp", h_mcp),
+            ):
+                # 1. /review custom instructions (36 bytes with leading indent + internal spaces + trailing newline)
+                # and --commit title arrive at Codex CLI byte-for-byte untouched.
+                raw_instr = "  check  auth\n  and  edge cases  \n\n"
+                assert len(raw_instr.encode("utf-8")) == 35
+                before_rev = len(_read_codex_log("review"))
+                rev_res = await http.post(
+                    f"{prefix}/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": codex_id, "prompt": f"/review {raw_instr}"},
+                    },
+                    headers=hdrs,
+                )
+                assert rev_res.status_code == 200 and rev_res.json()["status"] == "completed"
+                rev_logs = _read_codex_log("review")
+                assert len(rev_logs) == before_rev + 1
+                assert rev_logs[-1]["target"] == {"type": "custom", "instructions": raw_instr}
+
+                raw_commit_title = "  fix  commit  title  \n"
+                rev_commit = await http.post(
+                    f"{prefix}/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {
+                            "agent_id": codex_id,
+                            "prompt": f"/review --commit deadbeef {raw_commit_title}",
+                        },
+                    },
+                    headers=hdrs,
+                )
+                assert rev_commit.status_code == 200 and rev_commit.json()["status"] == "completed"
+                assert _read_codex_log("review")[-1]["target"] == {
+                    "type": "commit",
+                    "sha": "deadbeef",
+                    "title": raw_commit_title,
+                }
+
+                # 2. AGY command description/hint and Codex skill descriptions are passed through verbatim.
+                agy_cmds_res = (
+                    await http.post(
+                        f"{prefix}/agent/commands",
+                        json={"backend": "agy", "params": {"agent_id": agy_id}},
+                        headers=hdrs,
+                    )
+                ).json()
+                assert agy_cmds_res["commands"][0]["description"] == raw_agy_desc
+                assert agy_cmds_res["commands"][0]["argument_hint"] == raw_agy_hint
+
+                agy_get_res = (
+                    await http.post(
+                        f"{prefix}/agent/get",
+                        json={"backend": "agy", "params": {"agent_id": agy_id}},
+                        headers=hdrs,
+                    )
+                ).json()
+                assert agy_get_res["commands"][0]["description"] == raw_agy_desc
+                assert agy_get_res["commands"][0]["argument_hint"] == raw_agy_hint
+
+                codex_cmds_res = (
+                    await http.post(
+                        f"{prefix}/agent/commands",
+                        json={"backend": "codex", "params": {"agent_id": codex_id}},
+                        headers=hdrs,
+                    )
+                ).json()
+                skills_by_name = {
+                    c["name"]: c for c in codex_cmds_res["commands"] if c["kind"] == "skill"
+                }
+                assert skills_by_name["deploy"]["description"] == raw_skill_iface_desc
+                assert skills_by_name["audit"]["description"] == raw_skill_plain_desc
+
+                # 3. Manual titles (/new, /rename, /fork) >72 chars + raw whitespace are preserved verbatim.
+                new_title = f"  {shared_prefix}  {label}-new-env-01  "
+                rename_title = f"  {shared_prefix}  {label}-rename-env-02  "
+                fork_title = f"  {shared_prefix}  {label}-fork-env-03  "
+                assert len(new_title) > 90 and len(rename_title) > 90 and len(fork_title) > 90
+
+                new_res = (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={
+                            "backend": "codex",
+                            "params": {"agent_id": codex_id, "prompt": f"/new {new_title}"},
+                        },
+                        headers=hdrs,
+                    )
+                ).json()
+                assert new_res["data"]["title"] == new_title
+                assert new_res["args"] == new_title
+                assert await _active_title(prefix, hdrs) == new_title
+
+                # Establish thread_id before /rename and /fork.
+                seed = await http.post(
+                    f"{prefix}/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": codex_id, "prompt": "seed"}},
+                    headers=hdrs,
+                )
+                assert seed.status_code == 200 and seed.json()["status"] == "completed"
+
+                before_ren = len(_read_codex_log("rename"))
+                ren_res = (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={
+                            "backend": "codex",
+                            "params": {"agent_id": codex_id, "prompt": f"/rename {rename_title}"},
+                        },
+                        headers=hdrs,
+                    )
+                ).json()
+                assert ren_res["data"]["title"] == rename_title
+                assert ren_res["args"] == rename_title
+                assert await _active_title(prefix, hdrs) == rename_title
+                ren_logs = _read_codex_log("rename")
+                assert len(ren_logs) == before_ren + 1
+                assert ren_logs[-1]["name"] == rename_title
+
+                # /fork with explicit >72-char title preserves full title.
+                fork_res = (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={
+                            "backend": "codex",
+                            "params": {"agent_id": codex_id, "prompt": f"/fork {fork_title}"},
+                        },
+                        headers=hdrs,
+                    )
+                ).json()
+                assert fork_res["data"]["title"] == fork_title
+                assert await _active_title(prefix, hdrs) == fork_title
+
+                # /fork without title preserves full parent title (no silent 72-char truncation).
+                fork_default = (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={
+                            "backend": "codex",
+                            "params": {"agent_id": codex_id, "prompt": "/fork"},
+                        },
+                        headers=hdrs,
+                    )
+                ).json()
+                assert fork_default["data"]["title"] == f"Fork: {fork_title}"
+                assert await _active_title(prefix, hdrs) == f"Fork: {fork_title}"
+
+            # Also cover MCP agent.run with verbatim /review custom instructions.
+            run_instr = "  mcp-run  review\n  keep  tail  \n"
+            run_rev = await http.post(
+                "/internal/mcp/agent/run",
+                json={"backend": "codex", "params": {"prompt": f"/review {run_instr}"}},
+                headers=h_mcp,
+            )
+            assert run_rev.status_code == 200 and run_rev.json()["status"] == "completed"
+            assert _read_codex_log("review")[-1]["target"] == {
+                "type": "custom",
+                "instructions": run_instr,
+            }
+
+            # Auto-title from first prompt on unnamed session still keeps its existing 72-char cap.
+            auto_prompt = "auto-" + ("z" * 95)
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": codex_id, "prompt": "/new"}},
+                    headers=h_http,
+                )
+            ).status_code == 200
+            auto_turn = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": codex_id, "prompt": auto_prompt}},
+                headers=h_http,
+            )
+            assert auto_turn.status_code == 200 and auto_turn.json()["status"] == "completed"
+            assert await _active_title("/api", h_http) == auto_prompt[:72]
     finally:
         await runner.shutdown(grace_sec=0.2)
         app.state.projects.close()

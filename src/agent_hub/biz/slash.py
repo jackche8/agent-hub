@@ -101,7 +101,6 @@ UNSUPPORTED_CODEX_COMMANDS_LIST: tuple[str, ...] = tuple(sorted(UNSUPPORTED_CODE
 _SCOPE_PRIORITY: dict[str, int] = {"repo": 0, "user": 1, "system": 2, "admin": 3}
 _SINGLE_SLASH_RE = re.compile(r"^/([^\s/]+)(?:$|\s)")
 _ESCAPED_SLASH_RE = re.compile(r"^\\/([^\s/]+)(?:$|\s)")
-_TITLE_MAX_LEN = 72
 
 _BUILTIN_META: dict[str, tuple[str, str | None]] = {
     "compact": ("压缩当前会话的上下文", None),
@@ -207,15 +206,17 @@ def parse_codex_prompt(prompt: str) -> SlashResult:
     return SkillCandidate(prefix=prefix, name=token, raw_args=raw_args, raw_prompt=prompt)
 
 
-def _single_line(value: object) -> str:
-    return " ".join(value.split()) if isinstance(value, str) else ""
-
-
 def _skill_description(raw: Object) -> str:
     iface = raw.get("interface")
-    if isinstance(iface, dict) and (desc := _single_line(iface.get("shortDescription"))):
-        return desc
-    return _single_line(raw.get("shortDescription")) or _single_line(raw.get("description"))
+    if isinstance(iface, dict):
+        val = iface.get("shortDescription")
+        if isinstance(val, str) and val:
+            return val
+    for key in ("shortDescription", "description"):
+        val = raw.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
 
 
 def _skill_scope(raw: Object) -> str | None:
@@ -383,7 +384,7 @@ def codex_builtin_commands(
 
 
 def normalize_agy_commands(raw_commands: Sequence[Object]) -> list[Object]:
-    """Normalize ACP available_commands_update entries into the unified CommandItem shape."""
+    """Map ACP available_commands_update entries into CommandItem without modifying text."""
     items: list[Object] = []
     for entry in raw_commands:
         if not isinstance(entry, dict):
@@ -392,14 +393,17 @@ def normalize_agy_commands(raw_commands: Sequence[Object]) -> list[Object]:
         if not isinstance(name, str) or not name:
             continue
         inp = entry.get("input")
-        hint = _single_line(inp.get("hint")) if isinstance(inp, dict) else ""
+        raw_hint = inp.get("hint") if isinstance(inp, dict) else None
+        hint = raw_hint if isinstance(raw_hint, str) and raw_hint else None
+        raw_desc = entry.get("description")
+        desc = raw_desc if isinstance(raw_desc, str) else ""
         items.append(
             _command_item(
                 name,
                 "cli",
                 "agy_acp",
-                _single_line(entry.get("description")),
-                hint or None,
+                desc,
+                hint,
             )
         )
     return items
@@ -421,23 +425,22 @@ def parse_review_args(raw_args: str) -> Object:
             raise HubError("INVALID_PARAMS", "用法：/review --base <分支名>")
         return {"type": "baseBranch", "branch": parts[1]}
     if head == "--commit":
-        parts = text.split(None, 2)
-        if len(parts) < 2:
+        m = re.match(r"^\s*--commit\s+(\S+)(?:\s(.*))?$", raw_args, re.DOTALL)
+        if m is None:
             raise HubError("INVALID_PARAMS", "用法：/review --commit <sha> [标题]")
-        target: Object = {"type": "commit", "sha": parts[1]}
-        if len(parts) == 3 and (title := parts[2].strip()):
+        target: Object = {"type": "commit", "sha": m.group(1)}
+        if (title := m.group(2)) and title.strip():
             target["title"] = title
         return target
-    return {"type": "custom", "instructions": text}
+    return {"type": "custom", "instructions": raw_args}
 
 
 def parse_title_args(raw_args: str, *, required: bool = False) -> str | None:
-    cleaned = " ".join(raw_args.split())[:_TITLE_MAX_LEN]
-    if not cleaned:
+    if not raw_args.strip():
         if required:
             raise HubError("INVALID_PARAMS", "请提供非空标题")
         return None
-    return cleaned
+    return raw_args
 
 
 def parse_undo_args(raw_args: str) -> int:

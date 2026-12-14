@@ -579,7 +579,7 @@ class Service:
         return {
             "kind": "command",
             "command": command,
-            "args": raw_args.strip(),
+            "args": raw_args if raw_args.strip() else "",
             "status": "ok",
             "summary": summary,
             "data": data,

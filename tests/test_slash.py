@@ -233,7 +233,7 @@ def test_builtin_items_agy_normalization_and_arg_parsers():
     with pytest.raises(HubError):
         parse_review_args("--base")
 
-    assert parse_title_args("  a\n  b  ") == "a b"
+    assert parse_title_args("  a\n  b  ") == "  a\n  b  "
     with pytest.raises(HubError):
         parse_title_args("   ", required=True)
 
@@ -252,3 +252,52 @@ def test_builtin_items_agy_normalization_and_arg_parsers():
     assert parse_mcp_args("myai_tools") == "myai_tools"
     with pytest.raises(HubError):
         parse_mcp_args("a b")
+
+
+def test_f1_verbatim_passthrough_review_metadata_and_titles():
+    # 1. /review custom instructions and --commit title preserve leading/trailing whitespace & newlines byte-for-byte.
+    raw_instructions = "  check  auth\n  and edge  cases  \n"
+    parsed_rev = parse_codex_prompt(f"/review {raw_instructions}")
+    assert isinstance(parsed_rev, BuiltinCommand) and parsed_rev.name == "review"
+    assert parse_review_args(parsed_rev.raw_args) == {
+        "type": "custom",
+        "instructions": raw_instructions,
+    }
+    assert parse_review_args("  \n\t ") == {"type": "uncommittedChanges"}
+
+    raw_commit_title = "  keep  commit  title \n"
+    parsed_commit = parse_codex_prompt(f"/review --commit deadbeef {raw_commit_title}")
+    assert isinstance(parsed_commit, BuiltinCommand)
+    assert parse_review_args(parsed_commit.raw_args) == {
+        "type": "commit",
+        "sha": "deadbeef",
+        "title": raw_commit_title,
+    }
+    assert parse_review_args("--commit deadbeef   \n") == {"type": "commit", "sha": "deadbeef"}
+
+    # 2. AGY command description/hint and Codex skill description preserve whitespace verbatim.
+    raw_agy_desc = '  Plan  step 1\n  --label "a  b"  '
+    raw_agy_hint = '--label "a  b"  <goal>'
+    agy = normalize_agy_commands(
+        [{"name": "plan", "description": raw_agy_desc, "input": {"hint": raw_agy_hint}}]
+    )
+    assert agy[0]["description"] == raw_agy_desc
+    assert agy[0]["argument_hint"] == raw_agy_hint
+
+    raw_iface_desc = '  Deploy  --label "a  b"\n  line2  '
+    raw_plain_desc = '  Run  --flag "x  y"  '
+    resolved = resolve_codex_skills(
+        [
+            _raw_skill("deploy", interface={"shortDescription": raw_iface_desc}),
+            _raw_skill("audit", description=raw_plain_desc),
+        ]
+    )
+    by_name = {c["name"]: c for c in resolved.display_items}
+    assert by_name["deploy"]["description"] == raw_iface_desc
+    assert by_name["audit"]["description"] == raw_plain_desc
+
+    # 3. Manual titles (/new, /rename, /fork) preserve full length (>72) and raw whitespace verbatim.
+    long_title = "env-prefix-" + ("x" * 70) + "  tail-prod-01\n"
+    assert len(long_title) > 90
+    assert parse_title_args(long_title, required=True) == long_title
+    assert parse_title_args("   \t\n ", required=False) is None

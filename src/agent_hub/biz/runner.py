@@ -490,8 +490,6 @@ class PooledCli:
     native_session_id: str | None
     last_used: float
     seen_turn_ids: set[str] = field(default_factory=set)
-    commands: list[Object] | None = None
-    commands_ready: asyncio.Event = field(default_factory=asyncio.Event)
     dirty: bool = False
     close_task: asyncio.Task[None] | None = None
     runtime_model: str | None = None
@@ -706,8 +704,6 @@ class Runner:
             if pooled.native_session_id and hasattr(pooled.rpc, "commands_for")
             else None
         )
-        if cmds is None:
-            cmds = pooled.commands
         return normalize_agy_commands(cmds) if cmds is not None else None
 
     def check_compact_fast_reject(self, key: SlotKey) -> None:
@@ -1210,7 +1206,6 @@ class Runner:
     ) -> asyncio.Task[None]:
         """Single process-close owner: confirms exit before clearing slot.pooled or releasing handle."""
         target.dirty = True
-        target.commands = None
         base = target.close_task
         if base is None:
 
@@ -1268,7 +1263,6 @@ class Runner:
         if target is None:
             return
         target.dirty = True
-        target.commands = None
         slot = self._slots.get(key)
         if slot is None or slot.pooled is not target:
             return
@@ -1277,18 +1271,6 @@ class Runner:
             handle = OpHandle(kind="evict", state="EXCLUSIVE")
             slot.owner = handle
             self._start_close_pooled(slot, target, release_handle=handle)
-
-    def _on_cli_commands(
-        self,
-        box: list[PooledCli | None],
-        session_id: str,
-        commands: list[Object],
-    ) -> None:
-        target = box[0]
-        if target is None or target.native_session_id != session_id or target.dirty:
-            return
-        target.commands = [dict(c) for c in commands]
-        target.commands_ready.set()
 
     async def ensure_process(
         self,
@@ -1328,7 +1310,6 @@ class Runner:
         if backend_name == "agy":
             cli = backend.connect_resident(
                 plan,
-                on_commands=lambda sid, cmds: self._on_cli_commands(box, sid, cmds),
                 on_exit=lambda err: self._on_cli_exit(slot.key, box, err),
             )
         else:
@@ -1394,10 +1375,6 @@ class Runner:
                 must_close = True
             else:
                 slot.pooled = pooled
-                if backend_name == "agy" and hasattr(cli, "commands_for"):
-                    if (cached := cli.commands_for(native_sid)) is not None:
-                        pooled.commands = [dict(c) for c in cached]
-                        pooled.commands_ready.set()
                 must_close = False
         if must_close:
             pooled.dirty = True

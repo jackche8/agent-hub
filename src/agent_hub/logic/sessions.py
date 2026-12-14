@@ -569,8 +569,8 @@ class Sessions(Store):
                 (row["session_id"], row["rowid"]),
             )
             self.db.execute(
-                "UPDATE sessions SET thread_id=?, title=CASE WHEN ? IS NULL THEN 'New session' ELSE title END WHERE session_id=?",
-                (branch, branch, row["session_id"]),
+                "UPDATE sessions SET thread_id=? WHERE session_id=?",
+                (branch, row["session_id"]),
             )
             return int(cur.rowcount)
 

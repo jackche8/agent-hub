@@ -5600,6 +5600,16 @@ async def test_l3_codex_all_eight_commands_undo_consistency_and_agent_run_zero_o
             assert all(m["inherited"] is True and m["rollbackable"] is False for m in msgs_fk)
             assert (
                 await http.post(
+                    "/api/session/rollback",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "turn_id": msgs_fk[0]["turn_id"]},
+                    },
+                    headers=h_console,
+                )
+            ).json()["error"]["code"] == "ROLLBACK_UNAVAILABLE"
+            assert (
+                await http.post(
                     "/api/agent/send",
                     json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo"}},
                     headers=h_console,
@@ -5984,6 +5994,158 @@ async def test_l3_verbatim_prompts_skills_dispatch_and_agy_passthrough(paths):
             ).json()
             assert [c["name"] for c in agy_cmds["commands"]] == ["plan", "learn"]
             assert agy_cmds["unsupported_commands"] == []
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()
+
+
+async def test_l3_c2_undo_first_turn_preserves_session_title_http_and_mcp(paths):
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    state_dir = paths.directory / "fake_l3_c2_title"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    script = _write_l3_fake_codex(paths.project / "fake_codex_c2.py", state_dir)
+
+    bus = EventBus()
+    runner = Runner(bus, backend_factory=_bind_l3_fakes(script))
+    store = Sessions(paths)
+    svc = Service(
+        store, confirm=lambda _m: asyncio.sleep(0, result=True), runner=runner, events=bus
+    )
+    app = http_app(svc, token="tok-c2", write_token=False)
+    h_http = {"X-Agent-Project": paths.key}
+    h_mcp = {"X-Agent-Project": paths.key, "X-Agent-Token": "tok-c2"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+            aid = (
+                await http.post(
+                    "/api/agent/create",
+                    json={"backend": "codex", "params": {"name": "TitleAgent"}},
+                    headers=h_http,
+                )
+            ).json()["agent_id"]
+
+            async def _cur_title(prefix: str, hdrs: dict[str, str]) -> str:
+                lst = (
+                    await http.post(
+                        f"{prefix}/session/list",
+                        json={"backend": "codex", "params": {"agent_id": aid}},
+                        headers=hdrs,
+                    )
+                ).json()
+                sid = lst["active_session_id"]
+                return next(s["title"] for s in lst["items"] if s["session_id"] == sid)
+
+            for label, prefix, hdrs in (
+                ("HTTP", "/api", h_http),
+                ("MCP", "/internal/mcp", h_mcp),
+            ):
+                # 1. /new <title> -> first turn -> /undo -> title preserved -> next turn still keeps title.
+                named = f"{label}明确命名"
+                assert (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={
+                            "backend": "codex",
+                            "params": {"agent_id": aid, "prompt": f"/new {named}"},
+                        },
+                        headers=hdrs,
+                    )
+                ).status_code == 200
+                t1 = (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={
+                            "backend": "codex",
+                            "params": {"agent_id": aid, "prompt": "first-msg"},
+                        },
+                        headers=hdrs,
+                    )
+                ).json()
+                assert t1["status"] == "completed" and await _cur_title(prefix, hdrs) == named
+                u1 = (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo"}},
+                        headers=hdrs,
+                    )
+                ).json()
+                assert u1["kind"] == "command" and u1["data"]["draft"] == "first-msg"
+                assert await _cur_title(prefix, hdrs) == named
+                t2 = (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={
+                            "backend": "codex",
+                            "params": {"agent_id": aid, "prompt": "second-msg"},
+                        },
+                        headers=hdrs,
+                    )
+                ).json()
+                assert t2["status"] == "completed" and await _cur_title(prefix, hdrs) == named
+
+                # 2. /rename <title> -> /undo on first turn -> title preserved.
+                renamed = f"{label}显式改名"
+                assert (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={
+                            "backend": "codex",
+                            "params": {"agent_id": aid, "prompt": f"/rename {renamed}"},
+                        },
+                        headers=hdrs,
+                    )
+                ).status_code == 200
+                assert (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo"}},
+                        headers=hdrs,
+                    )
+                ).status_code == 200
+                assert await _cur_title(prefix, hdrs) == renamed
+
+                # 3. L2 rollback button path (session/rollback on first turn) preserves title and returns draft.
+                t3 = (
+                    await http.post(
+                        f"{prefix}/agent/send",
+                        json={"backend": "codex", "params": {"agent_id": aid, "prompt": "l2-msg"}},
+                        headers=hdrs,
+                    )
+                ).json()
+                rb = await http.post(
+                    f"{prefix}/session/rollback",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "turn_id": t3["turn_id"]},
+                    },
+                    headers=hdrs,
+                )
+                assert rb.status_code == 200 and rb.json()["draft"] == "l2-msg"
+                assert await _cur_title(prefix, hdrs) == renamed
+                msgs = (
+                    await http.post(
+                        f"{prefix}/agent/messages",
+                        json={"backend": "codex", "params": {"agent_id": aid}},
+                        headers=hdrs,
+                    )
+                ).json()["items"]
+                assert msgs == []
     finally:
         await runner.shutdown(grace_sec=0.2)
         app.state.projects.close()

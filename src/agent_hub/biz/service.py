@@ -790,14 +790,6 @@ class Service:
 
     async def _cmd_undo(self, agent_id: Label, raw_args: str) -> Object:
         n = parse_undo_args(raw_args)
-        key = self._slot_key(agent_id)
-        if self.runner.slot(key).owner is not None:
-            raise HubError("AGENT_BUSY", "该 Agent 正在执行操作，请稍候或先取消当前回合")
-        agent = self.store.agent(agent_id, idle=True)
-        sid = agent["active_session_id"]
-        target_tid = self.store.nth_last_rollback_turn(agent_id, sid, n)
-        self.store.rollback_target(agent_id, target_tid)
-
         res = await self._rollback_codex(agent_id, nth_last=n)
         return self._command_result(
             "undo",

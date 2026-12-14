@@ -187,10 +187,9 @@ def test_resolve_codex_skills_and_escaping():
     assert isinstance(esc_dis, SkillCandidate)
     assert resolve_skill_candidate(esc_dis, raw) is None
 
-    # Empty args fall back to defaultPrompt.
+    # Empty args send ONLY the skill item (never inject defaultPrompt; CLI decides).
     assert build_skill_input_items(resolved.dispatchable["deploy"], "") == [
         {"type": "skill", "name": "deploy", "path": "/user/deploy/SKILL.md"},
-        {"type": "text", "text": "Run default deploy"},
     ]
 
 

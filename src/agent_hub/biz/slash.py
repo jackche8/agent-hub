@@ -125,7 +125,6 @@ class SkillMetadata:
     description: str
     scope: str | None
     enabled: bool
-    default_prompt: str | None = None
 
 
 @dataclass(frozen=True)
@@ -219,15 +218,6 @@ def _skill_description(raw: Object) -> str:
     return _single_line(raw.get("shortDescription")) or _single_line(raw.get("description"))
 
 
-def _skill_default_prompt(raw: Object) -> str | None:
-    iface = raw.get("interface")
-    if isinstance(iface, dict):
-        dp = iface.get("defaultPrompt")
-        if isinstance(dp, str) and dp.strip():
-            return dp
-    return None
-
-
 def _skill_scope(raw: Object) -> str | None:
     scope = raw.get("scope")
     return scope if isinstance(scope, str) and scope in _SCOPE_PRIORITY else None
@@ -307,7 +297,6 @@ def resolve_codex_skills(raw_skills: Sequence[Object]) -> ResolvedSkills:
                     description=_skill_description(enabled_with_path),
                     scope=_skill_scope(enabled_with_path),
                     enabled=True,
-                    default_prompt=_skill_default_prompt(enabled_with_path),
                 )
                 dispatchable[name] = meta
                 display_items.append(
@@ -485,6 +474,4 @@ def build_skill_input_items(skill: SkillMetadata, raw_args: str) -> list[Object]
     items: list[Object] = [{"type": "skill", "name": skill.name, "path": skill.path}]
     if raw_args:
         items.append({"type": "text", "text": raw_args})
-    elif skill.default_prompt:
-        items.append({"type": "text", "text": skill.default_prompt})
     return items

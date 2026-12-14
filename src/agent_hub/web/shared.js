@@ -89,6 +89,10 @@ export function notice(message, bad = false) {
   }
   clearTimeout(timer)
   const toast = $('#toast')
+  // It shows under the conversation's top bar, centred on the conversation: clear of the draft
+  // and its send button on every screen.
+  const bar = $('#chatbar')?.getBoundingClientRect()
+  if (bar?.width) Object.assign(toast.style, { top: bar.bottom + 8 + 'px', left: bar.left + bar.width / 2 + 'px' })
   toast.hidden = false
   toast.textContent = message
   toast.classList.toggle('bad', bad)

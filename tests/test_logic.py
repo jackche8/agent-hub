@@ -6293,13 +6293,12 @@ async def test_l3_1a_thread_info_unpacking_and_rewind(paths, monkeypatch):
     monkeypatch.setattr(
         codex,
         "connect_resident",
-        lambda *, on_exit=None, on_skills_changed=None: Rpc(
+        lambda *, on_exit=None: Rpc(
             [sys.executable, str(driver)],
             str(paths.project),
             env,
             resident=True,
             on_exit=on_exit,
-            on_skills_changed=on_skills_changed,
         ),
     )
     store = Sessions(paths)
@@ -6433,14 +6432,12 @@ async def test_l3_1a_codex_models_default_effort_skills_and_notifications(paths,
     meta = json.loads(cold_skills[0]["description"])
     assert meta == {"roots": list(roots), "force": True}
 
-    # 3. Resident Rpc receives skills/changed notification synchronously without breaking requests or sink.
-    changed_events: list[int] = []
+    # 3. Resident Rpc reuses existing connection cleanly for skills_list.
     async with Rpc(
         [sys.executable, str(driver)],
         str(paths.project),
         env,
         resident=True,
-        on_skills_changed=lambda: changed_events.append(1),
     ) as cli:
         with cli.turn_sink() as sink:
             warm_skills = await codex.skills_list(
@@ -6449,13 +6446,7 @@ async def test_l3_1a_codex_models_default_effort_skills_and_notifications(paths,
             assert len(warm_skills) == 1
             meta2 = json.loads(warm_skills[0]["description"])
             assert meta2 == {"roots": [], "force": False}
-            assert changed_events == [1]
             assert sink.empty()
-
-    # 4. Codex.connect_resident forwards on_skills_changed to Rpc.
-    cb = lambda: None  # noqa: E731
-    res_rpc = codex.connect_resident(on_skills_changed=cb)
-    assert res_rpc.on_skills_changed is cb
 
 
 async def test_l3_1a_op_kind_is_turn_and_dispatch_payload():
@@ -6480,18 +6471,17 @@ async def test_l3_1a_op_kind_is_turn_and_dispatch_payload():
     ):
         assert OpHandle(kind=ek, state="EXCLUSIVE").is_turn is False
 
+    from agent_hub.biz.slash import SkillCandidate
+
+    cand = SkillCandidate("slash", "s", "arg", "/s arg")
     payload = TurnDispatchPayload(
         input_items=[{"type": "skill", "name": "s", "path": "/p/SKILL.md"}],
         review_target={"type": "uncommittedChanges"},
-        skill_gen=3,
-        skill_name="s",
-        skill_path="/p/SKILL.md",
+        skill_candidate=cand,
     )
-    assert (
-        payload.skill_gen == 3 and payload.skill_name == "s" and payload.skill_path == "/p/SKILL.md"
-    )
+    assert payload.skill_candidate == cand
     with pytest.raises(FrozenInstanceError):
-        payload.skill_gen = 4  # type: ignore[misc]
+        payload.skill_candidate = None  # type: ignore[misc]
 
     runner = Runner()
     try:
@@ -6632,6 +6622,24 @@ def test_l3_2_legacy_db_typed_migration_fork_and_undo_boundaries(paths):
         t_agy = store.reserve(agy["agent_id"], "hi", "send")
         store.finish(t_agy, "completed", answer="ok", trace=[])
         assert store.turn(agy["agent_id"], t_agy)["rollbackable"] is False
+
+        # Targeted set_model updates only models.<backend> & effort without touching permissions.
+        store.set_profile(
+            "agt-legacy",
+            {
+                "name": "Legacy",
+                "models": {"codex": "gpt-5.5"},
+                "effort": "ultra",
+                "permissions": {"builtins": {"codex": ["web_search"]}},
+            },
+        )
+        prev_m, prev_e, new_e, reset = store.set_model(
+            "agt-legacy", "codex", "gpt-lite", None, supported_efforts=["low", "medium"]
+        )
+        assert (prev_m, prev_e, new_e, reset) == ("gpt-5.5", "ultra", None, True)
+        prof = store.agent("agt-legacy")["profile"]
+        assert prof["models"]["codex"] == "gpt-lite" and prof["effort"] is None
+        assert prof["permissions"] == {"builtins": {"codex": ["web_search"]}}
     finally:
         store.close()
 

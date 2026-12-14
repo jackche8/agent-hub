@@ -74,7 +74,6 @@ def _error_status(exc: Exception) -> int:
             "SERVICE_DRAINING",
             "CANCEL_TIMEOUT",
             "STORAGE_UNAVAILABLE",
-            "SKILLS_UNAVAILABLE",
         ):
             return 503
         if exc.code in ("INVALID_TOKEN", "PROJECT_NOT_REGISTERED"):

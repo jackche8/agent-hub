@@ -173,6 +173,5 @@ class Projects:
 
     def close(self):
         for key, service in self.services.items():
-            self.runner.clear_codex_skill_cache(key)
             if key != self.start.key:
                 service.store.close()

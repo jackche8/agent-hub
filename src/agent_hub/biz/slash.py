@@ -1,9 +1,9 @@
-"""Pure Codex/AGY slash-command parser, frozen whitelist, and skill resolver (L3)."""
+"""Pure Codex/AGY slash-command parser, frozen whitelist, and skill resolver (L3, #32)."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -98,19 +98,6 @@ UNSUPPORTED_CODEX_COMMANDS: frozenset[str] = CODEX_UNSUPPORTED_PRIMARY_COMMANDS 
 )
 UNSUPPORTED_CODEX_COMMANDS_LIST: tuple[str, ...] = tuple(sorted(UNSUPPORTED_CODEX_COMMANDS))
 
-# Allowlist of discovery-only failures that may degrade under D4-1.
-# Shutdown (SERVICE_DRAINING) and permission/auth/policy/config errors MUST NEVER degrade.
-DEGRADABLE_SKILL_DISCOVERY_ERRORS: frozenset[str] = frozenset(
-    {
-        "RPC_TIMEOUT",
-        "CLI_EXITED",
-        "CLI_RPC_ERROR",
-        "CLI_START_FAILED",
-        "PROTOCOL_ERROR",
-        "SKILLS_UNAVAILABLE",
-    }
-)
-
 _SCOPE_PRIORITY: dict[str, int] = {"repo": 0, "user": 1, "system": 2, "admin": 3}
 _SINGLE_SLASH_RE = re.compile(r"^/([^\s/]+)(?:$|\s)")
 _ESCAPED_SLASH_RE = re.compile(r"^\\/([^\s/]+)(?:$|\s)")
@@ -146,13 +133,11 @@ class ResolvedSkills:
     display_items: tuple[Object, ...]
     dispatchable: dict[str, SkillMetadata]
     ascii_index: dict[str, SkillMetadata]
-    available_names: frozenset[str]
 
 
 @dataclass(frozen=True)
 class PlainPrompt:
     prompt: str
-    notice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -169,8 +154,9 @@ class BuiltinCommand:
 
 
 @dataclass(frozen=True)
-class SkillCommand:
-    skill: SkillMetadata
+class SkillCandidate:
+    prefix: Literal["slash", "escaped"]
+    name: str
     raw_args: str
     raw_prompt: str
 
@@ -181,7 +167,9 @@ class UnsupportedCommand:
     raw_prompt: str
 
 
-type SlashResult = PlainPrompt | EscapedPrompt | BuiltinCommand | SkillCommand | UnsupportedCommand
+type SlashResult = (
+    PlainPrompt | EscapedPrompt | BuiltinCommand | SkillCandidate | UnsupportedCommand
+)
 
 
 def ascii_lower(token: str) -> str | None:
@@ -198,20 +186,37 @@ def extract_candidate_token(prompt: str) -> tuple[Literal["slash", "escaped"], s
     return None
 
 
+def parse_codex_prompt(prompt: str) -> SlashResult:
+    """Pure synchronous parser for Codex prompts; never strips plain text or skill arguments."""
+    cand = extract_candidate_token(prompt)
+    if cand is None:
+        return PlainPrompt(prompt)
+    prefix, token, end = cand
+    ascii_name = ascii_lower(token)
+    raw_args = prompt[end:]
+
+    if ascii_name is not None and ascii_name in SUPPORTED_CODEX_COMMANDS:
+        if prefix == "escaped":
+            return EscapedPrompt(unescaped=prompt[1:], raw=prompt)
+        return BuiltinCommand(name=ascii_name, raw_args=raw_args, raw_prompt=prompt)
+
+    if ascii_name is not None and ascii_name in UNSUPPORTED_CODEX_COMMANDS:
+        if prefix == "escaped":
+            return EscapedPrompt(unescaped=prompt[1:], raw=prompt)
+        return UnsupportedCommand(name=ascii_name, raw_prompt=prompt)
+
+    return SkillCandidate(prefix=prefix, name=token, raw_args=raw_args, raw_prompt=prompt)
+
+
 def _single_line(value: object) -> str:
-    if not isinstance(value, str):
-        return ""
-    return " ".join(value.split())
+    return " ".join(value.split()) if isinstance(value, str) else ""
 
 
 def _skill_description(raw: Object) -> str:
     iface = raw.get("interface")
-    if isinstance(iface, dict):
-        if desc := _single_line(iface.get("shortDescription")):
-            return desc
-    if desc := _single_line(raw.get("shortDescription")):
+    if isinstance(iface, dict) and (desc := _single_line(iface.get("shortDescription"))):
         return desc
-    return _single_line(raw.get("description"))
+    return _single_line(raw.get("shortDescription")) or _single_line(raw.get("description"))
 
 
 def _skill_default_prompt(raw: Object) -> str | None:
@@ -252,7 +257,7 @@ def _command_item(
 
 
 def resolve_codex_skills(raw_skills: Sequence[Object]) -> ResolvedSkills:
-    """Single source of truth turning Codex skills/list output into display + dispatch views."""
+    """Turn Codex skills/list output into display items and dispatchable skill lookup tables."""
     indexed: list[tuple[int, int, str, Object]] = []
     for idx, entry in enumerate(raw_skills):
         if not isinstance(entry, dict):
@@ -263,7 +268,6 @@ def resolve_codex_skills(raw_skills: Sequence[Object]) -> ResolvedSkills:
         scope = entry.get("scope")
         rank = _SCOPE_PRIORITY.get(scope, 4) if isinstance(scope, str) else 4
         indexed.append((rank, idx, name, entry))
-    # Stable sort by scope priority (repo > user > system > admin), keeping original order within scope.
     indexed.sort(key=lambda row: (row[0], row[1]))
 
     groups: dict[str, list[Object]] = {}
@@ -280,102 +284,62 @@ def resolve_codex_skills(raw_skills: Sequence[Object]) -> ResolvedSkills:
         scope = _skill_scope(chosen)
 
         if any(ch.isspace() for ch in name) or "/" in name:
-            display_items.append(
-                _command_item(
-                    name,
-                    "skill",
-                    "codex_skill",
-                    desc,
-                    None,
-                    available=False,
-                    unavailable_reason="技能名包含空白或 '/'，无法通过单段 /命令 触发，请改名或以普通文本 $skill 引用",
-                    scope=scope,
-                )
+            reason = "技能名包含空白或 '/'，无法通过单段 /命令 触发"
+        elif (low := ascii_lower(name)) is not None and low in SUPPORTED_CODEX_COMMANDS:
+            reason = f"与内置命令 /{low} 同名，已保留内置命令"
+        elif (low := ascii_lower(name)) is not None and low in UNSUPPORTED_CODEX_COMMANDS:
+            reason = f"与 Codex 原生命令 /{low} 同名，无法通过 /命令 触发"
+        else:
+            enabled_with_path = next(
+                (
+                    e
+                    for e in entries
+                    if bool(e.get("enabled"))
+                    and isinstance(e.get("path"), str)
+                    and bool(e["path"].strip())
+                ),
+                None,
             )
-            continue
-
-        ascii_name = ascii_lower(name)
-        if ascii_name is not None and ascii_name in SUPPORTED_CODEX_COMMANDS:
-            display_items.append(
-                _command_item(
-                    name,
-                    "skill",
-                    "codex_skill",
-                    desc,
-                    None,
-                    available=False,
-                    unavailable_reason=f"与内置命令 /{ascii_name} 同名，已保留内置命令",
-                    scope=scope,
+            if enabled_with_path is not None:
+                meta = SkillMetadata(
+                    name=name,
+                    path=enabled_with_path["path"],
+                    description=_skill_description(enabled_with_path),
+                    scope=_skill_scope(enabled_with_path),
+                    enabled=True,
+                    default_prompt=_skill_default_prompt(enabled_with_path),
                 )
-            )
-            continue
-
-        enabled_with_path = next(
-            (
-                e
-                for e in entries
-                if bool(e.get("enabled"))
-                and isinstance(e.get("path"), str)
-                and bool(e["path"].strip())
-            ),
-            None,
-        )
-        if enabled_with_path is None:
+                dispatchable[name] = meta
+                display_items.append(
+                    _command_item(
+                        name, "skill", "codex_skill", meta.description, None, scope=meta.scope
+                    )
+                )
+                continue
             reason = (
                 "该 skill 已在 Codex 配置中禁用"
                 if first_enabled is None
                 else "该 skill 缺少有效路径，无法调用"
             )
-            display_items.append(
-                _command_item(
-                    name,
-                    "skill",
-                    "codex_skill",
-                    desc,
-                    None,
-                    available=False,
-                    unavailable_reason=reason,
-                    scope=scope,
-                )
-            )
-            continue
-
-        meta = SkillMetadata(
-            name=name,
-            path=enabled_with_path["path"],
-            description=_skill_description(enabled_with_path),
-            scope=_skill_scope(enabled_with_path),
-            enabled=True,
-            default_prompt=_skill_default_prompt(enabled_with_path),
-        )
-        dispatchable[name] = meta
         display_items.append(
             _command_item(
                 name,
                 "skill",
                 "codex_skill",
-                meta.description,
+                desc,
                 None,
-                available=True,
-                scope=meta.scope,
+                available=False,
+                unavailable_reason=reason,
+                scope=scope,
             )
         )
 
     ascii_buckets: dict[str, list[SkillMetadata]] = {}
-    available_names: set[str] = set()
     for exact_name, meta in dispatchable.items():
-        available_names.add(exact_name)
         if (low := ascii_lower(exact_name)) is not None:
-            available_names.add(low)
             ascii_buckets.setdefault(low, []).append(meta)
     ascii_index = {low: items[0] for low, items in ascii_buckets.items() if len(items) == 1}
-
-    return ResolvedSkills(
-        display_items=tuple(display_items),
-        dispatchable=dispatchable,
-        ascii_index=ascii_index,
-        available_names=frozenset(available_names),
-    )
+    return ResolvedSkills(tuple(display_items), dispatchable, ascii_index)
 
 
 def lookup_dispatchable_skill(resolved: ResolvedSkills, token: str) -> SkillMetadata | None:
@@ -387,111 +351,16 @@ def lookup_dispatchable_skill(resolved: ResolvedSkills, token: str) -> SkillMeta
     return None
 
 
-def matches_available_name(token: str, available_names: frozenset[str]) -> bool:
-    """Check whether token matches any exact or pure-ASCII lowercase name in available_names."""
-    if token in available_names:
-        return True
-    low = ascii_lower(token)
-    return low is not None and low in available_names
-
-
-def classify_codex_prompt_sync(prompt: str, resolved: ResolvedSkills) -> SlashResult:
-    """Classify a Codex prompt given an already-resolved skill snapshot (zero I/O)."""
-    cand = extract_candidate_token(prompt)
-    if cand is None:
-        return PlainPrompt(prompt)
-    prefix, token, end = cand
-    ascii_name = ascii_lower(token)
-
-    # Category 1: 8 built-in commands (highest priority, pure ASCII).
-    if ascii_name is not None and ascii_name in SUPPORTED_CODEX_COMMANDS:
-        if prefix == "escaped":
-            return EscapedPrompt(unescaped=prompt[1:], raw=prompt)
-        return BuiltinCommand(name=ascii_name, raw_args=prompt[end:].strip(), raw_prompt=prompt)
-
-    # Category 3: currently available single-segment skills (higher priority than Category 2).
-    if (matched_skill := lookup_dispatchable_skill(resolved, token)) is not None:
-        if prefix == "escaped":
-            return EscapedPrompt(unescaped=prompt[1:], raw=prompt)
-        return SkillCommand(skill=matched_skill, raw_args=prompt[end:].strip(), raw_prompt=prompt)
-
-    # Category 2: frozen 0.177.3 unsupported native Codex commands (pure ASCII).
-    if ascii_name is not None and ascii_name in UNSUPPORTED_CODEX_COMMANDS:
-        if prefix == "escaped":
-            return EscapedPrompt(unescaped=prompt[1:], raw=prompt)
-        return UnsupportedCommand(name=ascii_name, raw_prompt=prompt)
-
-    return PlainPrompt(prompt)
-
-
-def classify_on_discovery_failure(
-    prompt: str,
-    *,
-    last_known_available_names: frozenset[str],
-    reason: str,
-) -> SlashResult:
-    """D4-1 degraded classification when Codex skill discovery fails (never for shutdown/auth/policy)."""
-    cand = extract_candidate_token(prompt)
-    if cand is None:
-        return PlainPrompt(prompt)
-    prefix, token, end = cand
-    ascii_name = ascii_lower(token)
-
-    if ascii_name is not None and ascii_name in SUPPORTED_CODEX_COMMANDS:
-        if prefix == "escaped":
-            return EscapedPrompt(unescaped=prompt[1:], raw=prompt)
-        return BuiltinCommand(name=ascii_name, raw_args=prompt[end:].strip(), raw_prompt=prompt)
-
-    if matches_available_name(token, last_known_available_names):
-        raise HubError(
-            "SKILLS_UNAVAILABLE",
-            f"Codex skills 发现失败（{reason}），无法确认 /{token} 是否仍可用，请稍后重试",
-        )
-
-    if ascii_name is not None and ascii_name in UNSUPPORTED_CODEX_COMMANDS:
-        if prefix == "escaped":
-            return EscapedPrompt(unescaped=prompt[1:], raw=prompt)
-        return UnsupportedCommand(name=ascii_name, raw_prompt=prompt)
-
-    return PlainPrompt(
-        prompt,
-        notice=f"Codex skills 发现失败（{reason}），已按普通文本发送",
-    )
-
-
-async def classify_codex_prompt(
-    prompt: str,
-    *,
-    load_skills: Callable[[], Awaitable[ResolvedSkills | Sequence[Object]]],
-    last_known_available_names: frozenset[str] = frozenset(),
-) -> SlashResult:
-    """Unified async classifier for / and \\/ candidates with zero-probe fast paths and D4-1 failure handling."""
-    cand = extract_candidate_token(prompt)
-    if cand is None:
-        return PlainPrompt(prompt)
-    prefix, token, end = cand
-    ascii_name = ascii_lower(token)
-
-    # Category 1: zero-probe fast path for both / and \/.
-    if ascii_name is not None and ascii_name in SUPPORTED_CODEX_COMMANDS:
-        if prefix == "escaped":
-            return EscapedPrompt(unescaped=prompt[1:], raw=prompt)
-        return BuiltinCommand(name=ascii_name, raw_args=prompt[end:].strip(), raw_prompt=prompt)
-
-    # Non-Category-1 candidates (/ and \/) share the exact same skill discovery path (D2-2).
-    try:
-        loaded = await load_skills()
-    except HubError as exc:
-        if exc.code in DEGRADABLE_SKILL_DISCOVERY_ERRORS:
-            return classify_on_discovery_failure(
-                prompt,
-                last_known_available_names=last_known_available_names,
-                reason=str(exc),
-            )
-        raise
-
-    resolved = loaded if isinstance(loaded, ResolvedSkills) else resolve_codex_skills(loaded)
-    return classify_codex_prompt_sync(prompt, resolved)
+def resolve_skill_candidate(
+    cand: SkillCandidate, raw_skills: Sequence[Object]
+) -> list[Object] | None:
+    """Resolve a SkillCandidate against live skills/list output; return None to send raw_prompt verbatim."""
+    skill = lookup_dispatchable_skill(resolve_codex_skills(raw_skills), cand.name)
+    if skill is None:
+        return None
+    if cand.prefix == "escaped":
+        return [{"type": "text", "text": cand.raw_prompt[1:]}]
+    return build_skill_input_items(skill, cand.raw_args)
 
 
 def codex_builtin_commands(
@@ -507,11 +376,9 @@ def codex_builtin_commands(
         available = True
         reason: str | None = None
         if name in ("compact", "fork") and not has_thread:
-            available = False
-            reason = "请先发送至少一轮对话"
+            available, reason = False, "请先发送至少一轮对话"
         elif name == "undo" and not undo_available:
-            available = False
-            reason = undo_reason or "当前会话没有可撤销的回合"
+            available, reason = False, undo_reason or "当前会话没有可撤销的回合"
         items.append(
             _command_item(
                 name,
@@ -544,7 +411,6 @@ def normalize_agy_commands(raw_commands: Sequence[Object]) -> list[Object]:
                 "agy_acp",
                 _single_line(entry.get("description")),
                 hint or None,
-                available=True,
             )
         )
     return items
@@ -589,15 +455,9 @@ def parse_undo_args(raw_args: str) -> int:
     parts = raw_args.split()
     if not parts:
         return 1
-    if len(parts) > 1:
-        raise HubError("INVALID_PARAMS", "用法：/undo [正整数 N]")
-    tok = parts[0]
-    if not (tok.isascii() and tok.isdigit()):
-        raise HubError("INVALID_PARAMS", "用法：/undo [正整数 N]")
-    n = int(tok)
-    if n < 1:
-        raise HubError("INVALID_PARAMS", "用法：/undo [正整数 N]")
-    return n
+    if len(parts) == 1 and parts[0].isascii() and parts[0].isdigit() and (n := int(parts[0])) >= 1:
+        return n
+    raise HubError("INVALID_PARAMS", "用法：/undo [正整数 N]")
 
 
 def parse_model_args(raw_args: str) -> tuple[str | None, str | None]:

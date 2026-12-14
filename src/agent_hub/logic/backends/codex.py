@@ -3,7 +3,7 @@
 import asyncio
 import json
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -130,6 +130,7 @@ class Turn:
     _candidate: _Message | None = None
     _emitted_answer: str = ""
     _emitted_trace: list[Object] = field(default_factory=list)
+    _review_text: str = ""
     _failure: str = ""
 
     def _next_seq(self) -> int:
@@ -324,10 +325,18 @@ class Turn:
             self._tools.append((self._next_seq(), entry))
             self._trace_dirty = True
             return True
+        if kind == "exitedReviewMode":
+            review = item.get("review")
+            if isinstance(review, str) and review:
+                self._review_text = review
+                return True
+            return False
         return False
 
     def answer(self) -> str:
-        return self._candidate.text if self._candidate is not None else ""
+        if self._candidate is not None and self._candidate.text:
+            return self._candidate.text
+        return self._review_text
 
     def _emit_ops(self) -> list[ProjectionOp]:
         """Compute minimal incremental ops since last emission; bundle trace+answer atomically."""
@@ -414,7 +423,7 @@ class Turn:
                 and self._candidate.completed
             ):
                 for item in turn_obj.get("items", []):
-                    if item.get("type") == "agentMessage":
+                    if item.get("type") in ("agentMessage", "exitedReviewMode"):
                         iid = item.get("id")
                         if iid and iid in self._completed_ids:
                             continue
@@ -562,7 +571,6 @@ class Codex(Backend):
         self,
         *,
         on_exit: Callable[[HubError], None] | None = None,
-        on_skills_changed: Callable[[], None] | None = None,
     ) -> Rpc:
         profile, version = self.prepare_home()
         rpc = Rpc(
@@ -570,7 +578,6 @@ class Codex(Backend):
             str(self.paths.project),
             self._env_for(profile),
             resident=True,
-            on_skills_changed=on_skills_changed,
             on_exit=on_exit,
         )
         rpc.spawn_auth_version = version  # type: ignore[attr-defined]
@@ -677,48 +684,28 @@ class Codex(Backend):
             response, sandbox=params["sandbox"], previous=previous, before=before
         )
 
-    def start_fork_thread(self, cli: Rpc, plan: Plan, previous: str) -> Awaitable[Object]:
-        """Synchronously send full thread/fork (excludeTurns=True) in the current event-loop tick."""
+    async def fork_thread(self, cli: Rpc, plan: Plan, previous: str) -> ThreadInfo:
+        """Fork an entire Codex thread with excludeTurns=True and validate sandbox/cwd/new ID."""
         params = plan.codex_params()
         params["cwd"] = str(self.paths.project)
         params.update(threadId=previous, excludeTurns=True)
-        return cli.start_request("thread/fork", params, timeout=30)
-
-    def parse_fork_response(self, plan: Plan, previous: str, response: Object) -> ThreadInfo:
-        sandbox = plan.codex_params()["sandbox"]
+        response = await cli.request("thread/fork", params, timeout=30)
         return self._parse_thread_response(
-            response, sandbox=sandbox, previous=previous, expect_new_id=True
-        )
-
-    async def fork_thread(self, cli: Rpc, plan: Plan, previous: str) -> ThreadInfo:
-        """Fork an entire Codex thread with excludeTurns=True and validate sandbox/cwd/new ID."""
-        pending = self.start_fork_thread(cli, plan, previous)
-        return self.parse_fork_response(plan, previous, await pending)
-
-    def start_rename_thread(self, cli: Rpc, thread_id: str, name: str) -> Awaitable[Object]:
-        """Synchronously send thread/name/set in the current event-loop tick."""
-        return cli.start_request(
-            "thread/name/set", {"threadId": thread_id, "name": name}, timeout=30
+            response, sandbox=params["sandbox"], previous=previous, expect_new_id=True
         )
 
     async def rename_thread(self, cli: Rpc, thread_id: str, name: str) -> None:
-        await self.start_rename_thread(cli, thread_id, name)
-
-    def start_mcp_status_page(
-        self, cli: Rpc, thread_id: str, cursor: str | None = None
-    ) -> Awaitable[Object]:
-        """Synchronously send one page of mcpServerStatus/list in the current event-loop tick."""
-        params: Object = {"threadId": thread_id}
-        if cursor:
-            params["cursor"] = cursor
-        return cli.start_request("mcpServerStatus/list", params, timeout=30)
+        await cli.request("thread/name/set", {"threadId": thread_id, "name": name}, timeout=30)
 
     async def mcp_status(self, cli: Rpc, thread_id: str) -> list[Object]:
         """Paginate mcpServerStatus/list over an existing Rpc and return raw server status entries."""
         cursor: str | None = None
         entries: list[Object] = []
         while True:
-            page = await self.start_mcp_status_page(cli, thread_id, cursor)
+            params: Object = {"threadId": thread_id}
+            if cursor:
+                params["cursor"] = cursor
+            page = await cli.request("mcpServerStatus/list", params, timeout=30)
             entries.extend(item for item in page.get("data", []) if isinstance(item, dict))
             cursor = page.get("nextCursor")
             if not cursor:
@@ -751,13 +738,15 @@ class Codex(Backend):
         prompt: str,
         *,
         compact: bool = False,
+        input_items: Sequence[Object] | None = None,
+        review_target: Object | None = None,
         seen_turn_ids: set[str] | None = None,
         bind_turn: Callable[[str], None] | None = None,
         progress: Callable[[str, list[Object]], None] | None = None,
         on_ops: Callable[[list[ProjectionOp]], None] | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> Result:
-        """Run one Codex turn or compact on a resident thread; binds native_turn per turn."""
+        """Run one Codex turn, review, or compact on a resident thread; binds native_turn per turn."""
         if before_send is not None:
             before_send()
         has_sink = hasattr(cli, "turn_sink")
@@ -766,8 +755,29 @@ class Codex(Backend):
             turn = Turn(tid, seen_turn_ids=seen_turn_ids, on_turn_claimed=bind_turn)
             if compact:
                 await cli.request("thread/compact/start", {"threadId": tid})
+            elif review_target is not None:
+                response = await cli.request(
+                    "review/start",
+                    {"threadId": tid, "target": review_target, "delivery": "inline"},
+                )
+                review_tid = response.get("reviewThreadId")
+                if review_tid and review_tid != tid:
+                    raise HubError("THREAD_MISMATCH", "Codex review 返回不符预期的会话")
+                claimed = response["turn"]["id"]
+                turn.turn_id = claimed
+                if seen_turn_ids is not None:
+                    seen_turn_ids.add(claimed)
+                if bind_turn is not None:
+                    bind_turn(claimed)
             else:
-                params: Object = {"threadId": tid, "input": [{"type": "text", "text": prompt}]}
+                items = (
+                    list(input_items)
+                    if input_items is not None
+                    else [{"type": "text", "text": prompt}]
+                )
+                params: Object = {"threadId": tid, "input": items}
+                if plan.model:
+                    params["model"] = plan.model
                 if plan.effort:
                     params["effort"] = plan.effort
                 response = await cli.request("turn/start", params)

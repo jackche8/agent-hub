@@ -82,13 +82,11 @@ class Rpc:
         acp: bool = False,
         resident: bool = False,
         on_commands: Callable[[str, list[Object]], None] | None = None,
-        on_skills_changed: Callable[[], None] | None = None,
         on_exit: Callable[[HubError], None] | None = None,
     ) -> None:
         self.argv, self.cwd, self.env, self.acp = argv, cwd, env, acp
         self.resident = resident
         self.on_commands = on_commands
-        self.on_skills_changed = on_skills_changed
         self.on_exit = on_exit
         self._seq = 0
         self._pending: dict[int, asyncio.Future[Object]] = {}
@@ -467,10 +465,6 @@ class Rpc:
                     if "id" in msg:
                         await self._respond(msg)
                     elif self._handle_commands(msg):
-                        continue
-                    elif msg["method"] == "skills/changed":
-                        if self.on_skills_changed is not None:
-                            self.on_skills_changed()
                         continue
                     elif msg["method"] in _TURN_METHODS:
                         if self._active_sink is not None:

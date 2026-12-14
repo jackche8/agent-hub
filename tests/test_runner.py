@@ -855,15 +855,10 @@ async def test_runner_no_turn_timeout_and_events_commands_bridge():
     task = asyncio.create_task(runner.prepare_and_run_turn(key, h, store, "a1", "s1", long_turn))
     await asyncio.wait_for(send_started.wait(), timeout=1.0)
 
-    # Also confirm on_commands callback publishes agent.commands to EventBus for matching session.
-    gen = bus.stream(project_key="p1", agent_id="a1")
-    try:
-        assert "connected" in await anext(gen)
-        rpcs[0].set_commands("s1", [{"name": "plan"}])
-        frame = await asyncio.wait_for(anext(gen), timeout=1.0)
-        assert "event: agent.commands" in frame
-    finally:
-        await gen.aclose()
+    # Confirm on_commands caches the latest available_commands_update for agy_commands_for().
+    rpcs[0].set_commands("s1", [{"name": "plan"}])
+    cmds = runner.agy_commands_for(key)
+    assert cmds is not None and [c["name"] for c in cmds] == ["plan"]
 
     clock.advance(10_000.0)  # Far beyond old 1800s timeout.
     send_gate.set()
@@ -2091,10 +2086,10 @@ async def test_runner_real_chain_agy_compact_empty_ack_and_nonblocking_fixes(
                 break
         await stream.aclose()
 
-        # Non-blocking #1: agent.updated carries resolved model AND early agent.commands is published.
+        # Non-blocking #1: agent.updated carries resolved model AND early AGY commands are cached.
         updated_models = [d.get("model") for n, d in seen if n == "agent.updated"]
         assert updated_models and all(m == "chosen-model" for m in updated_models)
-        assert any(n == "agent.commands" for n, _ in seen)
+        assert runner.agy_commands_for(key)
 
         # Blocker #8: structured compact with empty {} ack -> PROTOCOL_ERROR, no fake success note.
         d2 = await runner.dispatch_turn(key, store, aid, "/compact", "compact")
@@ -2416,494 +2411,6 @@ async def test_l3_1b_shared_probe_on_runner_and_entry_shutdown_check():
         await runner.shutdown(grace_sec=0.2)
 
 
-async def test_l3_1b_codex_skill_cache_d4_2_cold_probe_and_debounce_invariants(paths):
-    import json
-
-    from agent_hub.biz.slash import PlainPrompt, UnsupportedCommand
-    from agent_hub.logic.sessions import Sessions
-
-    bus = EventBus()
-    store = Sessions(paths)
-    cold_started = asyncio.Event()
-    cold_release = asyncio.Event()
-    refresh_calls: list[tuple[str, bool]] = []
-    skill_state: dict[str, list[Object]] = {
-        "cold": [
-            {
-                "name": "tmp",
-                "path": "/proj/tmp/SKILL.md",
-                "scope": "repo",
-                "enabled": True,
-                "description": "temp skill",
-            }
-        ],
-        "live": [
-            {
-                "name": "tmp",
-                "path": "/proj/tmp/SKILL.md",
-                "scope": "repo",
-                "enabled": False,
-                "description": "temp skill",
-            },
-            {
-                "name": "deploy",
-                "path": "/proj/deploy/SKILL.md",
-                "scope": "repo",
-                "enabled": True,
-                "description": "deploy app",
-            },
-        ],
-    }
-    fail_with: list[HubError | None] = [None]
-    rpcs: list[FakeRpc] = []
-
-    class SkillsFakeCodex(FakeBackend):
-        def extra_skill_roots(self) -> tuple[str, ...]:
-            return ("/host/.codex/skills",)
-
-        async def skills_list(
-            self,
-            cli=None,
-            *,
-            force_reload: bool = False,
-            extra_roots=None,
-            configure_extra_roots: bool = True,
-        ) -> list[Object]:
-            if fail_with[0] is not None:
-                raise fail_with[0]
-            if cli is None:
-                refresh_calls.append(("cold", force_reload))
-                cold_started.set()
-                await cold_release.wait()
-                return [dict(s) for s in skill_state["cold"]]
-            refresh_calls.append(("warm", force_reload))
-            return [dict(s) for s in skill_state["live"]]
-
-    backend = SkillsFakeCodex(
-        "codex",
-        rpc_factory=lambda name, **kw: rpcs.append(FakeRpc(name=name, **kw)) or rpcs[-1],
-    )
-    runner = Runner(
-        events=bus,
-        skills_debounce_sec=0.02,
-        backend_factory=lambda _s, _b, _a: backend,
-        plan_compiler=lambda _s, _a: _make_plan("codex"),
-    )
-    try:
-        agent = store.create("Codex-Skills", {"backend": "codex"})
-        aid = agent["agent_id"]
-        key = (paths.key, aid)
-
-        # --- D4-2: Cold probe starts with stale tmp=enabled, then 0->1 watcher installs with tmp=disabled ---
-        cold_task = asyncio.create_task(runner.load_codex_skills(paths.key, store))
-        await asyncio.wait_for(cold_started.wait(), timeout=1.0)
-
-        h = await runner.acquire_turn(key, "send")
-        try:
-            await runner.ensure_process(
-                runner.slot(key), h, store, agent, _make_plan("codex"), None
-            )
-        finally:
-            await runner.release_op(key, h)
-
-        # Wait until resident watcher's gen=2 refresh commits tmp=disabled, deploy=enabled.
-        cache = runner._skill_cache(paths.key)
-        await _wait_until(lambda: cache.committed_gen >= 2 and cache.gen == cache.committed_gen)
-        assert "tmp" not in cache.resolved.dispatchable
-        assert "deploy" in cache.resolved.dispatchable
-
-        # Unblock stale gen=1 cold probe: MUST NOT pollute cache or return stale tmp=enabled!
-        cold_release.set()
-        cold_res, cold_gen = await asyncio.wait_for(cold_task, timeout=1.0)
-        assert cold_gen == cache.committed_gen and "tmp" not in cold_res.dispatchable
-        assert "tmp" not in cache.resolved.dispatchable
-        assert "tmp" not in cache.last_known_available_names
-        assert "deploy" in cache.last_known_available_names
-
-        # Subsequent /tmp 请看 classifies as PlainPrompt, and cached ResolvedSkills is reused by identity (§6.2 #5).
-        res_plain, _ = await runner.classify_codex_prompt(paths.key, store, "/tmp 请看")
-        assert res_plain == PlainPrompt("/tmp 请看")
-        res_cached, _ = await runner.load_codex_skills(paths.key, store)
-        assert res_cached is cache.resolved
-
-        # --- Immediate invalidation + debounce self-clear (§6.2 #4) ---
-        stream = bus.stream(project_key=paths.key, agent_id=aid)
-        assert "connected" in await anext(stream)
-
-        skill_state["live"].append(
-            {
-                "name": "audit",
-                "path": "/proj/audit/SKILL.md",
-                "scope": "repo",
-                "enabled": True,
-                "description": "audit code",
-            }
-        )
-        gen_before_change = cache.gen
-        assert rpcs[0].on_skills_changed is not None
-        rpcs[0].on_skills_changed()
-        # Revoked synchronously in the exact same step (zero window before debounce fires).
-        assert cache.gen == gen_before_change + 1
-        assert not cache.valid(has_watcher=True, extra_roots_sig=("/host/.codex/skills",))
-        assert cache.resolved.dispatchable == {}
-        assert cache.debounce_task is not None
-
-        # Debounce wakes, clears self-reference BEFORE load_codex_skills (never self-cancels!), commits new gen.
-        await _wait_until(lambda: cache.committed_gen == gen_before_change + 1)
-        assert cache.debounce_task is None
-        assert "audit" in cache.resolved.dispatchable
-        frame = await asyncio.wait_for(anext(stream), timeout=1.0)
-        assert "event: agent.commands" in frame
-        ev_data = json.loads(frame.split("data: ")[1])
-        assert ev_data["skills_loaded"] is True
-        assert any(c["name"] == "audit" for c in ev_data["commands"])
-
-        # --- 1 -> 0 last watcher eviction invalidates cache and broadcasts skills_loaded=False ---
-        assert await runner.evict_slot(key) is True
-        assert not runner.has_live_codex_watcher(paths.key)
-        assert not cache.valid(has_watcher=False, extra_roots_sig=("/host/.codex/skills",))
-        assert (
-            "deploy" in cache.last_known_available_names
-        )  # Retained strictly for D4-1 failure guard.
-        drop_frame = await asyncio.wait_for(anext(stream), timeout=1.0)
-        drop_data = json.loads(drop_frame.split("data: ")[1])
-        assert drop_data["skills_loaded"] is False
-        assert not any(c["kind"] == "skill" for c in drop_data["commands"])
-        await stream.aclose()
-
-        # --- D4-1 discovery failure handling through real Runner.classify_codex_prompt ---
-        fail_with[0] = HubError("RPC_TIMEOUT", "skills/list timed out")
-        with pytest.raises(HubError) as exc_hit:
-            await runner.classify_codex_prompt(paths.key, store, "/deploy prod")
-        assert exc_hit.value.code == "SKILLS_UNAVAILABLE"
-
-        res_fallback, _ = await runner.classify_codex_prompt(paths.key, store, "/tmp 请看")
-        assert isinstance(res_fallback, PlainPrompt) and res_fallback.prompt == "/tmp 请看"
-        assert res_fallback.notice and "发现失败" in res_fallback.notice
-
-        res_unsup, _ = await runner.classify_codex_prompt(paths.key, store, "/status")
-        assert res_unsup == UnsupportedCommand(name="status", raw_prompt="/status")
-
-        # Shutdown / permission errors MUST NEVER degrade.
-        for fatal_code in ("SERVICE_DRAINING", "MYAI_REQUIRED"):
-            fail_with[0] = HubError(fatal_code, "hard failure")
-            with pytest.raises(HubError) as exc_fatal:
-                await runner.classify_codex_prompt(paths.key, store, "/tmp 请看")
-            assert exc_fatal.value.code == fatal_code
-    finally:
-        await runner.shutdown(grace_sec=0.2)
-        store.close()
-
-
-async def test_l3_1b_payload_pre_dispatch_recheck_d4_3(paths):
-    from agent_hub.biz.runner import TurnDispatchPayload
-    from agent_hub.logic.backends.codex import ThreadInfo
-    from agent_hub.logic.sessions import Sessions
-
-    store = Sessions(paths)
-    open_started = asyncio.Event()
-    open_release = asyncio.Event()
-    rpcs: list[FakeRpc] = []
-    send_calls = 0
-
-    skills_box: dict[str, list[Object]] = {
-        "items": [
-            {
-                "name": "tmp",
-                "path": "/proj/tmp/SKILL.md",
-                "scope": "repo",
-                "enabled": True,
-                "description": "tmp skill",
-            },
-            {
-                "name": "deploy",
-                "path": "/proj/deploy/SKILL.md",
-                "scope": "repo",
-                "enabled": True,
-                "description": "deploy skill",
-            },
-        ]
-    }
-    gate_next_open = [True]
-
-    class RecheckBackend(FakeBackend):
-        def extra_skill_roots(self) -> tuple[str, ...]:
-            return ("/host/.codex/skills",)
-
-        async def skills_list(
-            self,
-            cli=None,
-            *,
-            force_reload: bool = False,
-            extra_roots=None,
-            configure_extra_roots: bool = True,
-        ) -> list[Object]:
-            return [dict(s) for s in skills_box["items"]]
-
-        async def open_thread(self, cli, plan, previous, *, bind_session=None):
-            if gate_next_open[0]:
-                gate_next_open[0] = False
-                open_started.set()
-                await open_release.wait()
-            sid = previous or f"thr-{self.seq}"
-            if not previous and bind_session is not None:
-                bind_session(sid)
-            return ThreadInfo(thread_id=sid, model="gpt-5.5", reasoning_effort="medium")
-
-    backend = RecheckBackend(
-        "codex",
-        rpc_factory=lambda name, **kw: rpcs.append(FakeRpc(name=name, **kw)) or rpcs[-1],
-    )
-    runner = Runner(
-        skills_debounce_sec=0.02,
-        backend_factory=lambda _s, _b, _a: backend,
-        plan_compiler=lambda _s, _a: _make_plan("codex"),
-    )
-    try:
-        agent = store.create("Codex-D43", {"backend": "codex"})
-        aid = agent["agent_id"]
-        key = (paths.key, aid)
-
-        # Warm parse of /tmp 请看 at gen=1.
-        _res, gen1 = await runner.classify_codex_prompt(paths.key, store, "/tmp 请看")
-        assert gen1 is not None
-        payload_tmp = TurnDispatchPayload(
-            input_items=[
-                {"type": "skill", "name": "tmp", "path": "/proj/tmp/SKILL.md"},
-                {"type": "text", "text": "请看"},
-            ],
-            skill_gen=gen1,
-            skill_name="tmp",
-            skill_path="/proj/tmp/SKILL.md",
-        )
-
-        async def send_turn(_b, _p, _plan, boundary):
-            nonlocal send_calls
-            send_calls += 1
-            boundary["confirmed"] = True
-            return "sent"
-
-        # Case 1 (D4-3 exact repro): disable tmp while open_thread is blocked -> SKILL_CHANGED, 0 sends!
-        h1 = await runner.acquire_turn(key, "send")
-        t1 = asyncio.create_task(
-            runner.prepare_and_run_turn(key, h1, store, aid, None, send_turn, payload=payload_tmp)
-        )
-        await asyncio.wait_for(open_started.wait(), timeout=1.0)
-        skills_box["items"][0]["enabled"] = False
-        open_release.set()
-        with pytest.raises(HubError) as exc1:
-            await asyncio.wait_for(t1, timeout=1.0)
-        assert exc1.value.code == "SKILL_CHANGED"
-        assert send_calls == 0
-        await runner.release_op(key, h1)
-        # Healthy pooled process was NOT needlessly killed on SKILL_CHANGED.
-        assert runner.pooled_for(key) is not None and runner.pooled_for(key).rpc.is_alive  # type: ignore[union-attr]
-
-        # Case 2: skill path changed while already warm -> SKILL_CHANGED, 0 sends!
-        skills_box["items"][1]["path"] = "/proj/deploy-v2/SKILL.md"
-        await runner.load_codex_skills(paths.key, store, force_reload=True)
-        payload_old_path = TurnDispatchPayload(
-            input_items=[{"type": "skill", "name": "deploy", "path": "/proj/deploy/SKILL.md"}],
-            skill_gen=gen1,
-            skill_name="deploy",
-            skill_path="/proj/deploy/SKILL.md",
-        )
-        h2 = await runner.acquire_turn(key, "send")
-        with pytest.raises(HubError) as exc2:
-            await runner.prepare_and_run_turn(
-                key,
-                h2,
-                store,
-                aid,
-                runner.pooled_for(key).native_session_id,  # type: ignore[union-attr]
-                send_turn,
-                payload=payload_old_path,
-            )
-        assert exc2.value.code == "SKILL_CHANGED"
-        assert send_calls == 0
-        await runner.release_op(key, h2)
-
-        # Case 3: cache invalidated before dispatch, bounded reload re-confirms unchanged path -> succeeds!
-        runner.invalidate_codex_skills(paths.key)
-        payload_v2 = TurnDispatchPayload(
-            input_items=[{"type": "skill", "name": "deploy", "path": "/proj/deploy-v2/SKILL.md"}],
-            skill_gen=gen1,
-            skill_name="deploy",
-            skill_path="/proj/deploy-v2/SKILL.md",
-        )
-        h3 = await runner.acquire_turn(key, "send")
-        out = await runner.prepare_and_run_turn(
-            key,
-            h3,
-            store,
-            aid,
-            runner.pooled_for(key).native_session_id,  # type: ignore[union-attr]
-            send_turn,
-            payload=payload_v2,
-        )
-        assert out == "sent" and send_calls == 1
-        await runner.release_op(key, h3)
-    finally:
-        await runner.shutdown(grace_sec=0.2)
-        store.close()
-
-
-async def test_l3_1b_with_session_rename_lock_retry_and_b4_eviction(paths):
-    import sqlite3
-
-    from agent_hub.logic.backends.codex import ThreadInfo
-    from agent_hub.logic.sessions import Sessions
-
-    store = Sessions(paths)
-    rpcs: list[FakeRpc] = []
-    rpc_log: list[str] = []
-    commit_locked_started = asyncio.Event()
-    commit_allow_succeed = asyncio.Event()
-
-    class RenameBackend(FakeBackend):
-        async def open_thread(self, cli, plan, previous, *, bind_session=None):
-            return ThreadInfo(thread_id=previous or f"thr-{self.seq}", model="gpt-5.5")
-
-    backend = RenameBackend(
-        "codex",
-        rpc_factory=lambda name, **kw: rpcs.append(FakeRpc(name=name, **kw)) or rpcs[-1],
-    )
-    plan_box = [_make_plan("codex", model="m1")]
-    runner = Runner(
-        lock_retry_delays=(0.01, 0.01, 0.01),
-        backend_factory=lambda _s, _b, _a: backend,
-        plan_compiler=lambda _s, _a: plan_box[0],
-    )
-    try:
-        agent = store.create("Rename-A", {"backend": "codex"})
-        aid = agent["agent_id"]
-        sid = agent["active_session_id"]
-        tid = store.reserve(aid, "hi", "send")
-        store.bind_session(tid, "thr-rename-1")
-        store.finish(tid, "completed", answer="ok", trace=[])
-        key = (paths.key, aid)
-
-        def make_start(new_title: str, *, mode: str = "ok"):
-            def _start(_b, pooled, _plan):
-                rpc_log.append(new_title)
-
-                async def _reply():
-                    if mode == "rpc_error":
-                        raise HubError("CLI_RPC_ERROR", "invalid title")
-                    if mode == "timeout":
-                        raise HubError("RPC_TIMEOUT", "rename timed out")
-                    return {"title": new_title}
-
-                return _reply()
-
-            return _start
-
-        # 1. D3-3: /rename A hits SQLite lock in Stage 3; concurrent /rename B gets 409 AGENT_BUSY!
-        a_attempts = 0
-
-        def commit_a(parsed: Object) -> str:
-            nonlocal a_attempts
-            a_attempts += 1
-            if not commit_allow_succeed.is_set():
-                commit_locked_started.set()
-                raise sqlite3.OperationalError("database is locked")
-            with store.write():
-                store.db.execute(
-                    "UPDATE sessions SET title=? WHERE session_id=?", (parsed["title"], sid)
-                )
-            return parsed["title"]
-
-        task_a = asyncio.create_task(
-            runner.with_session(
-                key,
-                store,
-                aid,
-                "rename",
-                make_start("A"),
-                lambda _b, _p, _pl, raw: raw,
-                commit_local=commit_a,
-            )
-        )
-        await asyncio.wait_for(commit_locked_started.wait(), timeout=1.0)
-        # While A is retrying SQLite inside EXCLUSIVE, B MUST be rejected with AGENT_BUSY and 0 RPC!
-        with pytest.raises(HubError) as exc_b:
-            await runner.with_session(
-                key,
-                store,
-                aid,
-                "rename",
-                make_start("B"),
-                lambda _b, _p, _pl, raw: raw,
-            )
-        assert exc_b.value.code == "AGENT_BUSY"
-        assert rpc_log == ["A"]
-
-        # Unblock SQLite lock -> A commits cleanly -> retry B succeeds -> strict A -> B order!
-        commit_allow_succeed.set()
-        assert await asyncio.wait_for(task_a, timeout=1.0) == "A"
-        assert store.session(aid, sid)["title"] == "A"
-
-        def commit_b(parsed: Object) -> str:
-            with store.write():
-                store.db.execute(
-                    "UPDATE sessions SET title=? WHERE session_id=?", (parsed["title"], sid)
-                )
-            return parsed["title"]
-
-        assert (
-            await runner.with_session(
-                key,
-                store,
-                aid,
-                "rename",
-                make_start("B"),
-                lambda _b, _p, _pl, raw: raw,
-                commit_local=commit_b,
-            )
-            == "B"
-        )
-        assert rpc_log == ["A", "B"]
-        assert store.session(aid, sid)["title"] == "B"
-
-        # 2. Exhausted SQLite lock retries -> 503 STORAGE_UNAVAILABLE, NEVER replays native RPC!
-        def always_locked(_parsed: Object) -> str:
-            raise sqlite3.OperationalError("database is locked")
-
-        with pytest.raises(HubError) as exc_c:
-            await runner.with_session(
-                key,
-                store,
-                aid,
-                "rename",
-                make_start("C"),
-                lambda _b, _p, _pl, raw: raw,
-                commit_local=always_locked,
-            )
-        assert exc_c.value.code == "STORAGE_UNAVAILABLE"
-        assert rpc_log == ["A", "B", "C"]  # Exactly 1 RPC for C, zero replay!
-        assert store.session(aid, sid)["title"] == "B"
-
-        # 3. Clean CLI_RPC_ERROR preserves warm process; RPC_TIMEOUT evicts process (B4).
-        warm_before = runner.pooled_for(key)
-        assert warm_before is not None and warm_before.rpc.is_alive
-        with pytest.raises(HubError) as exc_rpc:
-            await runner.with_session(
-                key, store, aid, "rename", make_start("E1", mode="rpc_error"), lambda *_a: None
-            )
-        assert exc_rpc.value.code == "CLI_RPC_ERROR"
-        assert runner.pooled_for(key) is warm_before and warm_before.rpc.is_alive
-
-        with pytest.raises(HubError) as exc_to:
-            await runner.with_session(
-                key, store, aid, "rename", make_start("E2", mode="timeout"), lambda *_a: None
-            )
-        assert exc_to.value.code == "RPC_TIMEOUT"
-        assert runner.pooled_for(key) is None and warm_before.rpc.closed
-    finally:
-        await runner.shutdown(grace_sec=0.2)
-        store.close()
-
-
 async def test_l3_1b_exclusive_prepare_shutdown_aborts_ensure_process(paths, monkeypatch):
     import sys
     import time
@@ -2948,7 +2455,7 @@ async def test_l3_1b_exclusive_prepare_shutdown_aborts_ensure_process(paths, mon
         store.finish(tid, "completed", answer="ok", trace=[])
         key = (paths.key, aid)
 
-        # Part A: entry drain check rejects with_session immediately with 0 CLI spawns.
+        # Part A: drain rejects run_with_session immediately with 0 CLI spawns.
         runner_drain = Runner(plan_compiler=lambda _s, _a: _make_plan("codex"))
         spawned = 0
 
@@ -2960,8 +2467,8 @@ async def test_l3_1b_exclusive_prepare_shutdown_aborts_ensure_process(paths, mon
         runner_drain._backend_factory = count_factory
         runner_drain.start_drain()
         with pytest.raises(HubError) as exc_d:
-            await runner_drain.with_session(
-                key, store, aid, "fork", lambda *_a: asyncio.sleep(0), lambda *_a: None
+            await runner_drain.run_with_session(
+                key, store, aid, "fork", lambda *_a: asyncio.sleep(0)
             )
         assert exc_d.value.code == "SERVICE_DRAINING"
         assert spawned == 0
@@ -2976,13 +2483,12 @@ async def test_l3_1b_exclusive_prepare_shutdown_aborts_ensure_process(paths, mon
             monkeypatch.setattr(
                 codex,
                 "connect_resident",
-                lambda *, on_exit=None, on_skills_changed=None, m=mode, mk=marker, e=env: Rpc(
+                lambda *, on_exit=None, m=mode, mk=marker, e=env: Rpc(
                     [sys.executable, str(hang_script), m, str(mk)],
                     str(paths.project),
                     e,
                     resident=True,
                     on_exit=on_exit,
-                    on_skills_changed=on_skills_changed,
                 ),
             )
             runner = Runner(
@@ -2991,14 +2497,7 @@ async def test_l3_1b_exclusive_prepare_shutdown_aborts_ensure_process(paths, mon
             )
             t0 = time.monotonic()
             task = asyncio.create_task(
-                runner.with_session(
-                    key,
-                    store,
-                    aid,
-                    "fork",
-                    lambda *_a: asyncio.sleep(0),
-                    lambda *_a: None,
-                )
+                runner.run_with_session(key, store, aid, "fork", lambda *_a: asyncio.sleep(0))
             )
             try:
                 await _wait_until(lambda mk=marker: mk.exists(), timeout=2.0)
@@ -3020,106 +2519,4 @@ async def test_l3_1b_exclusive_prepare_shutdown_aborts_ensure_process(paths, mon
             with pytest.raises(ProcessLookupError):
                 os.kill(child_pid, 0)
     finally:
-        store.close()
-
-
-async def test_l3_1b_agy_sync_command_invalidation_blocks_late_update(paths):
-    import json
-
-    from agent_hub.biz.service import Service
-    from agent_hub.logic.sessions import Sessions
-
-    bus = EventBus()
-    store = Sessions(paths)
-    rpcs: list[FakeRpc] = []
-    close_gate = asyncio.Event()
-    close_gate2 = asyncio.Event()
-
-    def make_rpc(name: str, **kw):
-        rpc = FakeRpc(name=name, close_gate=close_gate, **kw)
-        rpcs.append(rpc)
-        return rpc
-
-    backend = FakeBackend("agy", rpc_factory=make_rpc, session_prefix="agy-ses")
-    runner = Runner(
-        events=bus,
-        backend_factory=lambda _s, _b, _a: backend,
-        plan_compiler=lambda _s, _a: _make_plan("agy"),
-    )
-    svc = Service(store, runner=runner, events=bus)
-    try:
-        agent = store.create("Agy-Cmd", {"backend": "agy"})
-        aid = agent["agent_id"]
-        key = (paths.key, aid)
-
-        stream = bus.stream(project_key=paths.key, agent_id=aid)
-        assert "connected" in await anext(stream)
-
-        # Install AGY process and deliver normal@1 commands.
-        h = await runner.acquire_turn(key, "send")
-        try:
-            await runner.ensure_process(runner.slot(key), h, store, agent, _make_plan("agy"), None)
-        finally:
-            await runner.release_op(key, h)
-
-        rpc1 = rpcs[0]
-        rpc1.set_commands("agy-ses-1", [{"name": "plan", "description": "Plan step"}])
-        f1 = await asyncio.wait_for(anext(stream), timeout=1.0)
-        d1 = json.loads(f1.split("data: ")[1])
-        assert d1["commands"][0]["name"] == "plan"
-        assert d1["commands"][0]["kind"] == "cli"
-        assert svc._commands_for(aid) is not None and svc._commands_for(aid)[0]["name"] == "plan"  # type: ignore[index]
-
-        # Begin eviction (paused in rpc.close() via close_gate): null@2 emits synchronously!
-        evict_task = asyncio.create_task(runner.evict_slot(key))
-        await asyncio.wait_for(rpc1.close_started.wait(), timeout=1.0)
-
-        f2 = await asyncio.wait_for(anext(stream), timeout=1.0)
-        d2 = json.loads(f2.split("data: ")[1])
-        assert d2["commands"] is None
-        assert svc._commands_for(aid) is None
-        assert runner.agy_commands_for(key) is None
-
-        # Late available_commands_update arrives while process is still closing -> MUST BE DROPPED!
-        seq_after_null = bus.seq
-        rpc1.set_commands("agy-ses-1", [{"name": "late-ghost"}])
-        assert bus.seq == seq_after_null
-        assert svc._commands_for(aid) is None
-        assert runner.agy_commands_for(key) is None
-
-        # Finish closing -> no duplicate null either.
-        close_gate.set()
-        assert await asyncio.wait_for(evict_task, timeout=1.0) is True
-        assert bus.seq == seq_after_null
-
-        # Also verify _on_cli_exit path revokes synchronously and ignores late updates without duplicate null.
-        backend._rpc_factory = lambda name, **kw: (
-            rpcs.append(FakeRpc(name=name, close_gate=close_gate2, **kw)) or rpcs[-1]
-        )
-        h2 = await runner.acquire_turn(key, "send")
-        try:
-            await runner.ensure_process(runner.slot(key), h2, store, agent, _make_plan("agy"), None)
-        finally:
-            await runner.release_op(key, h2)
-        rpc2 = rpcs[1]
-        rpc2.set_commands("agy-ses-2", [{"name": "learn"}])
-        f3 = await asyncio.wait_for(anext(stream), timeout=1.0)
-        assert json.loads(f3.split("data: ")[1])["commands"][0]["name"] == "learn"
-
-        rpc2.on_exit(HubError("CLI_EXITED", "boom"))
-        f4 = await asyncio.wait_for(anext(stream), timeout=1.0)
-        assert json.loads(f4.split("data: ")[1])["commands"] is None
-        seq_after_crash = bus.seq
-        rpc2.set_commands("agy-ses-2", [{"name": "ghost-after-exit"}])
-        assert bus.seq == seq_after_crash
-        assert svc._commands_for(aid) is None
-        close_gate2.set()
-        await _wait_until(lambda: runner.slot(key).state == "IDLE")
-        assert bus.seq == seq_after_crash
-
-        await stream.aclose()
-    finally:
-        close_gate.set()
-        close_gate2.set()
-        await runner.shutdown(grace_sec=0.2)
         store.close()

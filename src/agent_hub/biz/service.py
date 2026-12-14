@@ -54,25 +54,26 @@ from .runtime import (
 )
 from .slash import (
     BUILTIN_CODEX_ORDER,
+    UNSUPPORTED_CODEX_COMMANDS_LIST,
     BuiltinCommand,
     EscapedPrompt,
-    PlainPrompt,
-    SkillCommand,
-    SlashResult,
+    SkillCandidate,
     UnsupportedCommand,
-    build_skill_input_items,
     codex_builtin_commands,
+    parse_codex_prompt,
     parse_compact_args,
     parse_mcp_args,
     parse_model_args,
     parse_review_args,
     parse_title_args,
     parse_undo_args,
+    resolve_codex_skills,
 )
 
 AgentOp = Literal[
     "list",
     "get",
+    "commands",
     "create",
     "run",
     "send",
@@ -108,6 +109,7 @@ _DRAIN_ALLOWED: frozenset[tuple[str, str]] = frozenset(
     {
         ("agent", "list"),
         ("agent", "get"),
+        ("agent", "commands"),
         ("agent", "messages"),
         ("agent", "wait"),
         ("agent", "cancel"),
@@ -303,7 +305,7 @@ class Service:
             if aid := args.get("agent_id"):
                 if not isinstance(aid, str) or self.store.agent(aid)["backend"] != backend:
                     raise HubError("AGENT_SCOPE", "Agent 不属于所选后端")
-                if (domain == "agent" and op in ("get", "messages")) or (
+                if (domain == "agent" and op in ("get", "commands", "messages")) or (
                     domain == "mcp" and op == "status"
                 ):
                     await self.runner.flush_dirty_finish(self._slot_key(aid), force=True)
@@ -365,8 +367,14 @@ class Service:
             result["warnings"] = [catalog_error["message"]]
         return result
 
-    def _commands_for(self, agent_id: str) -> list[Object] | None:
-        return self.runner.agy_commands_for(self._slot_key(agent_id))
+    def _codex_builtins(self, agent_id: str, sid: str) -> list[Object]:
+        sess = self.store.session(agent_id, sid)
+        undo_ok, undo_reason = self.store.default_undo_state(agent_id, sid)
+        return codex_builtin_commands(
+            has_thread=bool(sess["thread_id"]),
+            undo_available=undo_ok,
+            undo_reason=undo_reason,
+        )
 
     def agent_get(self, backend: Engine, agent_id: Label):
         """Return agent details, effective permissions, conflict, file_tools, last_turn, commands, and sync_meta."""
@@ -390,11 +398,42 @@ class Service:
             )
             last = overlaid_last["items"][0]
             last.pop("prompt", None)
+        if backend == "codex":
+            commands: list[Object] | None = self._codex_builtins(agent_id, a["active_session_id"])
+            skills_loaded = False
+            unsupported: list[str] = list(UNSUPPORTED_CODEX_COMMANDS_LIST)
+        else:
+            commands = self.runner.agy_commands_for(key)
+            skills_loaded = True
+            unsupported = []
         return {
             **merged_agent,
             "last_turn": last,
-            "commands": self._commands_for(agent_id),
+            "commands": commands,
+            "skills_loaded": skills_loaded,
+            "unsupported_commands": unsupported,
             **self.events.sync_meta(),
+        }
+
+    async def agent_commands(
+        self, backend: Engine, agent_id: Label, force_reload: bool = False
+    ) -> Object:
+        """Query slash commands for display (AGY latest update; Codex builtins + live skills/list)."""
+        _ = force_reload
+        a = self.store.agent(agent_id)
+        if backend == "agy":
+            return {
+                "commands": self.runner.agy_commands_for(self._slot_key(agent_id)),
+                "skills_loaded": True,
+                "unsupported_commands": [],
+            }
+        builtins = self._codex_builtins(agent_id, a["active_session_id"])
+        raw_skills = await self.runner.list_codex_skills(self.store.paths.key, self.store, agent_id)
+        skills = [dict(c) for c in resolve_codex_skills(raw_skills).display_items]
+        return {
+            "commands": [*builtins, *skills],
+            "skills_loaded": True,
+            "unsupported_commands": list(UNSUPPORTED_CODEX_COMMANDS_LIST),
         }
 
     async def _verify_stable_plan(
@@ -530,46 +569,11 @@ class Service:
         return {
             "kind": "command",
             "command": command,
-            "args": raw_args,
+            "args": raw_args.strip(),
             "status": "ok",
             "summary": summary,
             "data": data,
         }
-
-    def _publish_codex_commands_for_agent(self, agent_id: str) -> None:
-        agent = self.store.agent(agent_id)
-        if agent["backend"] != "codex":
-            return
-        sid = agent["active_session_id"]
-        sess = self.store.session(agent_id, sid)
-        undo_ok, undo_reason = self.store.default_undo_state(agent_id, sid)
-        builtins = codex_builtin_commands(
-            has_thread=bool(sess["thread_id"]),
-            undo_available=undo_ok,
-            undo_reason=undo_reason,
-        )
-        resolved, skills_loaded = self.runner.codex_skill_cache_snapshot(
-            self.store.paths.key, self.store
-        )
-        cmds = [*builtins, *([dict(c) for c in resolved.display_items] if skills_loaded else [])]
-        self.events.publish(
-            "agent.commands",
-            {
-                "project_key": self.store.paths.key,
-                "agent_id": agent_id,
-                "backend": "codex",
-                "commands": cmds,
-                "skills_loaded": skills_loaded,
-            },
-        )
-
-    async def _classify_prompt(
-        self, backend: Engine, prompt: str
-    ) -> tuple[SlashResult | None, int | None]:
-        # Decision #27: AGY prompts pass through verbatim with zero parsing or unescaping.
-        if backend != "codex":
-            return None, None
-        return await self.runner.classify_codex_prompt(self.store.paths.key, self.store, prompt)
 
     async def _dispatch_send(
         self,
@@ -582,7 +586,6 @@ class Service:
         action: TurnOpKind = "send",
         payload: TurnDispatchPayload | None = None,
         verified_myai_digest: str | None = None,
-        notice: str | None = None,
     ):
         with self.runner.track_mutation():
             _, _, verified_myai_digest = await self._verify_stable_plan(
@@ -604,20 +607,16 @@ class Service:
             payload=payload,
         )
         if not wait:
-            resp: Object = {
+            return {
                 "agent_id": agent_id,
                 "turn_id": dispatched["turn_id"],
                 "action": action,
                 "status": "running",
                 "source": _SOURCE.get(),
             }
-            if notice:
-                resp["notice"] = notice
-            return resp
-        turn = await self.runner.wait_turn(
+        return await self.runner.wait_turn(
             key, self.store, agent_id, dispatched["turn_id"], timeout_sec
         )
-        return {**turn, "notice": notice} if notice else turn
 
     async def agent_run(
         self,
@@ -633,51 +632,41 @@ class Service:
         wait: bool = True,
         timeout_sec: Timeout = 120,
     ):
-        # Classify BEFORE _create_agent() so rejected slash commands never leave orphan agents.
+        # Parse BEFORE _create_agent() so rejected slash commands never leave orphan agents.
         action: TurnOpKind = "send"
         payload: TurnDispatchPayload | None = None
-        notice: str | None = None
-        db_prompt = prompt
-        classified, skill_gen = await self._classify_prompt(backend, prompt)
-        if isinstance(classified, UnsupportedCommand):
-            raise self._unsupported_command_error(classified.name)
-        if isinstance(classified, BuiltinCommand):
-            if classified.name == "review":
-                action = "review"
-                payload = TurnDispatchPayload(review_target=parse_review_args(classified.raw_args))
-            else:
-                raise HubError(
-                    "INVALID_PARAMS",
-                    f"agent.run 不支持 /{classified.name}，请先创建 Agent 后通过 agent.send 使用",
+        if backend == "codex":
+            parsed = parse_codex_prompt(prompt)
+            if isinstance(parsed, UnsupportedCommand):
+                raise self._unsupported_command_error(parsed.name)
+            if isinstance(parsed, BuiltinCommand):
+                if parsed.name == "review":
+                    action = "review"
+                    payload = TurnDispatchPayload(review_target=parse_review_args(parsed.raw_args))
+                else:
+                    raise HubError(
+                        "INVALID_PARAMS",
+                        f"agent.run 不支持 /{parsed.name}，请先创建 Agent 后通过 agent.send 使用",
+                    )
+            elif isinstance(parsed, EscapedPrompt):
+                payload = TurnDispatchPayload(
+                    input_items=[{"type": "text", "text": parsed.unescaped}]
                 )
-        elif isinstance(classified, SkillCommand):
-            payload = TurnDispatchPayload(
-                input_items=build_skill_input_items(classified.skill, classified.raw_args),
-                skill_gen=skill_gen,
-                skill_name=classified.skill.name,
-                skill_path=classified.skill.path,
-            )
-        elif isinstance(classified, EscapedPrompt):
-            db_prompt = classified.raw
-            payload = TurnDispatchPayload(
-                input_items=[{"type": "text", "text": classified.unescaped}]
-            )
-        elif isinstance(classified, PlainPrompt):
-            notice = classified.notice
+            elif isinstance(parsed, SkillCandidate):
+                payload = TurnDispatchPayload(skill_candidate=parsed)
 
         a, verified_digest = await self._create_agent(
             backend, name, preset_id, model, effort, system_prompt, mode, permissions
         )
         turn = await self._dispatch_send(
             a["agent_id"],
-            db_prompt,
+            prompt,
             wait,
             timeout_sec,
             False,
             action=action,
             payload=payload,
             verified_myai_digest=verified_digest,
-            notice=notice,
         )
         return {**turn, "warnings": a["warnings"], "file_tools": a["file_tools"]}
 
@@ -690,24 +679,25 @@ class Service:
         timeout_sec: Timeout = 120,
         interrupt: bool = False,
     ):
+        # Decision #27: AGY prompts pass through verbatim with zero parsing or unescaping.
         if backend != "codex":
             return await self._dispatch_send(agent_id, prompt, wait, timeout_sec, interrupt)
         self.store.agent(agent_id)
-        classified, skill_gen = await self._classify_prompt(backend, prompt)
-        if isinstance(classified, UnsupportedCommand):
-            raise self._unsupported_command_error(classified.name)
-        if isinstance(classified, BuiltinCommand):
-            name = classified.name
+        parsed = parse_codex_prompt(prompt)
+        if isinstance(parsed, UnsupportedCommand):
+            raise self._unsupported_command_error(parsed.name)
+        if isinstance(parsed, BuiltinCommand):
+            name = parsed.name
             if name == "compact":
-                parse_compact_args(classified.raw_args)
+                parse_compact_args(parsed.raw_args)
                 return await self.session_compact(
                     "codex", agent_id, wait=wait, timeout_sec=timeout_sec
                 )
             if name == "review":
-                target = parse_review_args(classified.raw_args)
+                target = parse_review_args(parsed.raw_args)
                 return await self._dispatch_send(
                     agent_id,
-                    classified.raw_prompt,
+                    parsed.raw_prompt,
                     wait,
                     timeout_sec,
                     interrupt,
@@ -715,47 +705,38 @@ class Service:
                     payload=TurnDispatchPayload(review_target=target),
                 )
             if name == "new":
-                return await self._cmd_new(agent_id, classified.raw_args)
+                return await self._cmd_new(agent_id, parsed.raw_args)
             if name == "fork":
-                return await self._cmd_fork(agent_id, classified.raw_args)
+                return await self._cmd_fork(agent_id, parsed.raw_args)
             if name == "undo":
-                return await self._cmd_undo(agent_id, classified.raw_args)
+                return await self._cmd_undo(agent_id, parsed.raw_args)
             if name == "model":
-                return await self._cmd_model(agent_id, classified.raw_args)
+                return await self._cmd_model(agent_id, parsed.raw_args)
             if name == "mcp":
-                return await self._cmd_mcp(agent_id, classified.raw_args)
+                return await self._cmd_mcp(agent_id, parsed.raw_args)
             if name == "rename":
-                return await self._cmd_rename(agent_id, classified.raw_args)
-        if isinstance(classified, SkillCommand):
-            payload = TurnDispatchPayload(
-                input_items=build_skill_input_items(classified.skill, classified.raw_args),
-                skill_gen=skill_gen,
-                skill_name=classified.skill.name,
-                skill_path=classified.skill.path,
-            )
+                return await self._cmd_rename(agent_id, parsed.raw_args)
+        if isinstance(parsed, EscapedPrompt):
             return await self._dispatch_send(
                 agent_id,
-                classified.raw_prompt,
-                wait,
-                timeout_sec,
-                interrupt,
-                payload=payload,
-            )
-        if isinstance(classified, EscapedPrompt):
-            return await self._dispatch_send(
-                agent_id,
-                classified.raw,
+                parsed.raw,
                 wait,
                 timeout_sec,
                 interrupt,
                 payload=TurnDispatchPayload(
-                    input_items=[{"type": "text", "text": classified.unescaped}]
+                    input_items=[{"type": "text", "text": parsed.unescaped}]
                 ),
             )
-        notice = classified.notice if isinstance(classified, PlainPrompt) else None
-        return await self._dispatch_send(
-            agent_id, prompt, wait, timeout_sec, interrupt, notice=notice
-        )
+        if isinstance(parsed, SkillCandidate):
+            return await self._dispatch_send(
+                agent_id,
+                parsed.raw_prompt,
+                wait,
+                timeout_sec,
+                interrupt,
+                payload=TurnDispatchPayload(skill_candidate=parsed),
+            )
+        return await self._dispatch_send(agent_id, prompt, wait, timeout_sec, interrupt)
 
     async def _cmd_new(self, agent_id: Label, raw_args: str) -> Object:
         title = parse_title_args(raw_args, required=False) or ""
@@ -769,42 +750,32 @@ class Service:
 
     async def _cmd_fork(self, agent_id: Label, raw_args: str) -> Object:
         title = parse_title_args(raw_args, required=False)
-        agent = self.store.agent(agent_id)
-        if agent["status"] == "closed":
+        if self.store.agent(agent_id)["status"] == "closed":
             raise HubError("AGENT_CLOSED", "Reopen this agent before forking a session.")
 
-        def _start(backend, pooled, final_plan):
-            if self.store.agent(agent_id)["status"] == "closed":
+        async def _do_fork(backend, pooled, plan):
+            agent = self.store.agent(agent_id, idle=True)
+            if agent["status"] == "closed":
                 raise HubError("AGENT_CLOSED", "Reopen this agent before forking a session.")
-            return backend.start_fork_thread(pooled.rpc, final_plan, pooled.native_session_id)
+            info = await backend.fork_thread(pooled.rpc, plan, pooled.native_session_id)
+            return self.store.fork_session(
+                agent_id, agent["active_session_id"], info.thread_id, title=title
+            )
 
-        def _parse(backend, pooled, final_plan, raw_reply):
-            info = backend.parse_fork_response(final_plan, pooled.native_session_id, raw_reply)
-            source_sid = self.store.agent(agent_id)["active_session_id"]
-            return info, source_sid
-
-        def _commit(parsed):
-            info, source_sid = parsed
-            return self.store.fork_session(agent_id, source_sid, info.thread_id, title=title)
-
-        forked = await self.runner.with_session(
+        forked = await self.runner.run_with_session(
             self._slot_key(agent_id),
             self.store,
             agent_id,
             "fork",
-            _start,
-            _parse,
-            commit_local=_commit,
+            _do_fork,
             require_native_session=True,
             verify_file_tools=True,
             evict_after=True,
-            allow_during_drain=False,
         )
         self.events.publish_session_changed(
             self.store.paths.key, agent_id, forked["session_id"], "created"
         )
         self._publish_agent_updated(self.store.agent(agent_id))
-        self._publish_codex_commands_for_agent(agent_id)
         return self._command_result(
             "fork",
             raw_args,
@@ -824,7 +795,6 @@ class Service:
             raise HubError("AGENT_BUSY", "该 Agent 正在执行操作，请稍候或先取消当前回合")
         agent = self.store.agent(agent_id, idle=True)
         sid = agent["active_session_id"]
-        # Pre-validate before evicting any healthy warm process.
         target_tid = self.store.nth_last_rollback_turn(agent_id, sid, n)
         self.store.rollback_target(agent_id, target_tid)
 
@@ -853,16 +823,14 @@ class Service:
         renamed: Object | None = None
         if not sess["thread_id"]:
 
-            async def _rename_empty() -> Object | None:
-                fresh_agent = self.store.agent(agent_id, idle=True)
-                if fresh_agent["status"] == "closed":
+            def _rename_empty() -> Object | None:
+                fresh = self.store.agent(agent_id, idle=True)
+                if fresh["status"] == "closed":
                     raise HubError("AGENT_CLOSED", "Reopen this agent before renaming a session.")
-                fresh_sess = self.store.session(agent_id, fresh_agent["active_session_id"])
+                fresh_sess = self.store.session(agent_id, fresh["active_session_id"])
                 if fresh_sess["thread_id"]:
                     return None
-                return await self.runner.commit_sqlite_with_lock_retry(
-                    lambda: self.store.rename_session(agent_id, fresh_sess["session_id"], title)
-                )
+                return self.store.rename_session(agent_id, fresh_sess["session_id"], title)
 
             renamed = await self.runner.run_exclusive(
                 key, "rename", _rename_empty, evict_process=False
@@ -870,29 +838,21 @@ class Service:
 
         if renamed is None:
 
-            def _start(backend, pooled, _plan):
-                if self.store.agent(agent_id)["status"] == "closed":
+            async def _do_rename(backend, pooled, _plan):
+                fresh = self.store.agent(agent_id, idle=True)
+                if fresh["status"] == "closed":
                     raise HubError("AGENT_CLOSED", "Reopen this agent before renaming a session.")
-                return backend.start_rename_thread(pooled.rpc, pooled.native_session_id, title)
+                await backend.rename_thread(pooled.rpc, pooled.native_session_id, title)
+                return self.store.rename_session(agent_id, fresh["active_session_id"], title)
 
-            def _parse(_backend, _pooled, _plan, _raw_reply):
-                return self.store.agent(agent_id)["active_session_id"]
-
-            def _commit(sid: str):
-                return self.store.rename_session(agent_id, sid, title)
-
-            renamed = await self.runner.with_session(
+            renamed = await self.runner.run_with_session(
                 key,
                 self.store,
                 agent_id,
                 "rename",
-                _start,
-                _parse,
-                commit_local=_commit,
+                _do_rename,
                 require_native_session=True,
-                verify_file_tools=False,
                 evict_after=False,
-                allow_during_drain=False,
             )
 
         self.events.publish_session_changed(
@@ -904,24 +864,6 @@ class Service:
             f"已将会话重命名为「{renamed['title']}」",
             {"session_id": renamed["session_id"], "title": renamed["title"]},
         )
-
-    def _codex_effective_runtime(
-        self, agent_id: str, agent: Object, plan: Plan
-    ) -> tuple[str | None, str | None, Literal["thread_response", "unknown"]]:
-        """D2-6: report runtime model/effort ONLY when verified by a matching warm thread response."""
-        pooled = self.runner.pooled_for(self._slot_key(agent_id))
-        sid = self.store.session(agent_id, agent["active_session_id"])["thread_id"]
-        if (
-            pooled is not None
-            and pooled.backend == "codex"
-            and pooled.installed
-            and sid is not None
-            and pooled.runtime_model is not None
-        ):
-            backend = self.runner._backend_factory(self.store, "codex", agent_id)
-            if pooled.is_reusable(backend.launch_config(plan, sid), sid):
-                return pooled.runtime_model, pooled.runtime_effort, "thread_response"
-        return None, None, "unknown"
 
     async def _cmd_model(self, agent_id: Label, raw_args: str) -> Object:
         model_id, req_effort = parse_model_args(raw_args)
@@ -939,10 +881,11 @@ class Service:
         if model_id is None:
             agent = self.store.agent(agent_id)
             profile = Profile.model_validate(agent["profile"])
-            plan = plan_for(self.store, agent, enforce=False)
             cfg_model = profile.models.get("codex")
             cfg_effort = profile.effort
-            eff_model, eff_effort, eff_source = self._codex_effective_runtime(agent_id, agent, plan)
+            pooled = self.runner.pooled_for(self._slot_key(agent_id))
+            runtime_model = pooled.runtime_model if pooled is not None else None
+            runtime_effort = pooled.runtime_effort if pooled is not None else None
             target_entry = (
                 next((m for m in models if m["id"] == cfg_model), None)
                 if cfg_model
@@ -951,14 +894,11 @@ class Service:
             ref_effort = (
                 target_entry.get("default_effort") if target_entry else catalog_default_effort
             )
-            if eff_source == "thread_response":
-                eff_desc = f"{eff_model} / {eff_effort or '未知（由 Codex 默认决定）'}"
-            else:
-                eff_desc = "未知（将在下一回合启动/恢复线程后由 Codex 响应确认）"
-            summary = (
-                f"配置：{cfg_model or '跟随目录默认'} / {cfg_effort or '模型默认'}；"
-                f"实际生效：{eff_desc}"
-            )
+            summary = f"配置：{cfg_model or '跟随目录默认'} / {cfg_effort or '模型默认'}"
+            if runtime_model:
+                summary += f"；当前线程：{runtime_model}" + (
+                    f" / {runtime_effort}" if runtime_effort else ""
+                )
             return self._command_result(
                 "model",
                 raw_args,
@@ -967,16 +907,14 @@ class Service:
                     "mode": "get",
                     "configured_model": cfg_model,
                     "configured_effort": cfg_effort,
-                    "effective_model": eff_model,
-                    "effective_effort": eff_effort,
-                    "effective_source": eff_source,
+                    "runtime_model": runtime_model,
+                    "runtime_effort": runtime_effort,
                     "catalog_default_model": catalog_default_model,
                     "catalog_default_effort": ref_effort,
                     "models": models,
                 },
             )
 
-        # Validate BEFORE acquiring EXCLUSIVE: invalid args never occupy slot or evict warm CLI.
         entry = next((m for m in models if m["id"] == model_id), None)
         if entry is None:
             raise HubError("MODEL_NOT_FOUND", f"未找到模型 {model_id}，请先执行 /model 查看列表")
@@ -988,54 +926,16 @@ class Service:
                 f"{', '.join(supported_efforts) or '无'}",
             )
 
-        key = self._slot_key(agent_id)
-
-        async def _apply_model():
-            def _commit():
-                with self.store.write():
-                    fresh_agent = self.store.agent(agent_id, idle=True)
-                    if fresh_agent["status"] == "closed":
-                        raise HubError("AGENT_CLOSED", "Reopen this agent before changing model.")
-                    p = Profile.model_validate(fresh_agent["profile"])
-                    prev_m = p.models.get("codex")
-                    prev_e = p.effort
-                    effort_reset = False
-                    if req_effort is not None:
-                        new_e: str | None = req_effort
-                    elif prev_e is not None and prev_e not in supported_efforts:
-                        new_e = None
-                        effort_reset = True
-                    else:
-                        new_e = prev_e
-                    changed = (prev_m != model_id) or (prev_e != new_e)
-                    if changed:
-                        p.models["codex"] = model_id
-                        p.effort = new_e
-                        fresh_agent["profile"] = p.model_dump()
-                        self.store.set_profile(agent_id, fresh_agent["profile"])
-                    return fresh_agent, changed, effort_reset, prev_m, prev_e, new_e
-
-            res = await self.runner.commit_sqlite_with_lock_retry(_commit)
-            if res[1]:
-                slot = self.runner.slot(key)
-                if slot.pooled is not None and slot.owner is not None:
-                    await self.runner._close_pooled_while_owned(slot, slot.owner)
-            return res
-
-        (
-            updated_agent,
-            changed,
-            effort_reset,
-            prev_m,
-            prev_e,
-            new_e,
-        ) = await self.runner.run_exclusive(key, "model", _apply_model, evict_process=False)
-        if changed:
-            self._publish_agent_updated(updated_agent)
-        plan_after = plan_for(self.store, updated_agent, enforce=False)
-        eff_m, eff_e, eff_source = self._codex_effective_runtime(
-            agent_id, updated_agent, plan_after
+        prev_m, prev_e, new_e, effort_reset = self.store.set_model(
+            agent_id,
+            "codex",
+            model_id,
+            req_effort,
+            supported_efforts=supported_efforts,
         )
+        changed = (prev_m != model_id) or (prev_e != new_e)
+        if changed:
+            self._publish_agent_updated(self.store.agent(agent_id))
         if not changed:
             summary = f"模型配置未变化：{model_id} / {new_e or '模型默认'}"
         elif effort_reset:
@@ -1050,9 +950,6 @@ class Service:
                 "mode": "set",
                 "configured_model": model_id,
                 "configured_effort": new_e,
-                "effective_model": eff_m,
-                "effective_effort": eff_e,
-                "effective_source": eff_source,
                 "catalog_default_effort": entry.get("default_effort"),
                 "effort_reset": effort_reset,
                 "changed": changed,
@@ -1063,57 +960,24 @@ class Service:
 
     async def _cmd_mcp(self, agent_id: Label, raw_args: str) -> Object:
         server_filter = parse_mcp_args(raw_args)
-        initial_agent = self.store.agent(agent_id)
-        initial_plan = plan_for(self.store, initial_agent, enforce=False)
+        initial_plan = plan_for(self.store, self.store.agent(agent_id), enforce=False)
         if server_filter is not None and server_filter not in initial_plan.servers:
             raise HubError("MCP_NOT_ALLOWED", f"{server_filter} 未挂载到当前 Agent")
 
-        async def _inspect_pages(
-            backend, pooled, _plan, recheck
-        ) -> tuple[Plan, list[Object]] | None:
-            cursor: str | None = None
-            collected: list[Object] = []
-            while True:
-                if recheck() is None:
-                    return None
-                pending = backend.start_mcp_status_page(
-                    pooled.rpc, pooled.native_session_id, cursor
-                )
-                try:
-                    page = await _await_cancellable(pending, self.runner.shutdown_event)
-                except asyncio.CancelledError:
-                    if self.runner.shutting_down:
-                        raise HubError("SERVICE_DRAINING", "服务正在停机，已中止查询") from None
-                    raise
-                except HubError as exc:
-                    if exc.code == "RPC_TIMEOUT":
-                        pooled.dirty = True
-                    return None
-                collected.extend(e for e in page.get("data", []) if isinstance(e, dict))
-                cursor = page.get("nextCursor")
-                if not cursor:
-                    break
-            final_plan = recheck()
-            if final_plan is None:
-                return None
-            return final_plan, collected
+        async def _inspect(backend, pooled, plan) -> tuple[Plan, list[Object]]:
+            entries = await backend.mcp_status(pooled.rpc, pooled.native_session_id)
+            return plan, entries
 
-        live_result = await self.runner.try_with_warm_session(
+        out_plan, live_entries = await self.runner.run_with_session(
             self._slot_key(agent_id),
             self.store,
             agent_id,
             "inspect",
-            _inspect_pages,
-            allow_during_drain=False,
+            _inspect,
+            require_native_session=False,
+            verify_file_tools=False,
+            evict_after=False,
         )
-        if live_result is not None:
-            out_plan, live_entries = live_result
-            live = True
-        else:
-            out_plan = plan_for(self.store, self.store.agent(agent_id), enforce=False)
-            live_entries = []
-            live = False
-
         if server_filter is not None and server_filter not in out_plan.servers:
             raise HubError("MCP_NOT_ALLOWED", f"{server_filter} 未挂载到当前 Agent")
 
@@ -1123,7 +987,7 @@ class Service:
         for name in target_names:
             spec = out_plan.servers[name]
             cfg_tools = spec.get("enabled_tools")
-            entry = live_by_name.get(name) if live else None
+            entry = live_by_name.get(name)
             if entry is not None:
                 raw_tools = entry.get("tools")
                 live_tools: list[str] | None = (
@@ -1149,15 +1013,12 @@ class Service:
                     "tools_error": tools_error,
                 }
             )
-        mode_note = "实时状态" if live else "静态配置"
-        summary = (
-            f"当前挂载 {len(servers)} 个 MCP 服务（{mode_note}，文件工具：{out_plan.file_tools}）"
-        )
+        summary = f"当前挂载 {len(servers)} 个 MCP 服务（文件工具：{out_plan.file_tools}）"
         return self._command_result(
             "mcp",
             raw_args,
             summary,
-            {"live": live, "file_tools": out_plan.file_tools, "servers": servers},
+            {"live": True, "file_tools": out_plan.file_tools, "servers": servers},
         )
 
     async def agent_wait(
@@ -1253,8 +1114,6 @@ class Service:
             self.store.paths.key, agent_id, result["session_id"], "created"
         )
         self._publish_agent_updated(self.store.agent(agent_id))
-        if backend == "codex":
-            self._publish_codex_commands_for_agent(agent_id)
         return result
 
     async def session_switch(self, backend: Engine, agent_id: Label, session_id: Label):
@@ -1268,8 +1127,6 @@ class Service:
             self.store.paths.key, agent_id, result["session_id"], "switched"
         )
         self._publish_agent_updated(self.store.agent(agent_id))
-        if backend == "codex":
-            self._publish_codex_commands_for_agent(agent_id)
         return result
 
     async def session_compact(
@@ -1360,7 +1217,6 @@ class Service:
             self.store.paths.key, agent_id, result["session_id"], "rolled_back"
         )
         self._publish_agent_updated(self.store.agent(agent_id))
-        self._publish_codex_commands_for_agent(agent_id)
         return result
 
     async def session_rollback(self, backend: Engine, agent_id: Label, turn_id: Label):

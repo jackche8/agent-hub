@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -768,6 +769,57 @@ class Sessions(Store):
             "UPDATE agents SET config=json_set(config,'$.profile',json(?)) WHERE agent_id=?",
             (json.dumps(profile), agent_id),
         )
+
+    def set_model(
+        self,
+        agent_id: str,
+        backend: str,
+        model: str,
+        effort: str | None,
+        *,
+        supported_efforts: Sequence[str] | None = None,
+    ) -> tuple[str | None, str | None, str | None, bool]:
+        """Update only profile.models.<backend> and profile.effort without touching permissions."""
+        with self.write():
+            row = self.db.execute(
+                "SELECT closed, "
+                "json_extract(config, '$.profile.models.' || ?) AS prev_model, "
+                "json_extract(config, '$.profile.effort') AS prev_effort "
+                "FROM agents WHERE agent_id=?",
+                (backend, agent_id),
+            ).fetchone()
+            if row is None:
+                raise HubError("AGENT_NOT_FOUND", "No such agent in this project.")
+            if row["closed"]:
+                raise HubError("AGENT_CLOSED", "Reopen this agent before changing model.")
+            prev_model: str | None = row["prev_model"]
+            prev_effort: str | None = row["prev_effort"]
+            effort_reset = False
+            if effort is not None:
+                new_effort: str | None = effort
+            elif (
+                prev_effort is not None
+                and supported_efforts is not None
+                and prev_effort not in supported_efforts
+            ):
+                new_effort = None
+                effort_reset = True
+            else:
+                new_effort = prev_effort
+            self.db.execute(
+                """UPDATE agents
+                   SET config=json_set(
+                       CASE WHEN json_type(config, '$.profile.models') = 'object'
+                            THEN config
+                            ELSE json_set(config, '$.profile.models', json('{}'))
+                       END,
+                       '$.profile.models.' || ?, ?,
+                       '$.profile.effort', ?
+                   )
+                   WHERE agent_id=?""",
+                (backend, model, new_effort, agent_id),
+            )
+        return prev_model, prev_effort, new_effort, effort_reset
 
     def probe_result(self, server: str, digest: str) -> bool | None:
         row = self.db.execute(

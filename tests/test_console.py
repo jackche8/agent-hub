@@ -3781,3 +3781,532 @@ async def test_resize_keeps_fold_bar_focus(page, paths, console):
         await expect(bar).to_be_focused()
     finally:
         store.close()
+
+
+# A `codex` app-server for the console (L3): a turn answers 「收到：」 and what it was given
+# (text, or 技能 and the skill's name), and waits for a file `go` next to it while its text
+# holds 等待; /review answers with a review; /compact compacts. thread/fork, skills/list,
+# model/list and mcpServerStatus/list answer from fixed data; a file `skills-fail` makes
+# skills/list fail.
+FAKE_CODEX = r"""
+import itertools, json, os, sys, threading, time
+from pathlib import Path
+
+home = Path(sys.argv[0]).parent
+count = itertools.count(1)
+lock = threading.Lock()
+SANDBOX = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}
+SKILLS = [
+    {"name": "release-notes", "description": "根据提交记录整理发版说明", "scope": "repo",
+     "path": "/skills/release-notes/SKILL.md", "enabled": True},
+    {"name": "ui-audit", "description": "按设计规范检查页面的间距与对齐", "scope": "user",
+     "path": "/skills/ui-audit/SKILL.md", "enabled": True},
+    {"name": "db-migrate", "description": "生成并核对数据库迁移脚本", "scope": "repo",
+     "path": "/skills/db-migrate/SKILL.md", "enabled": False},
+]
+EFFORTS = lambda *names: [{"reasoningEffort": n} for n in names]
+MODELS = [
+    {"id": "gpt-5.5", "model": "gpt-5.5", "displayName": "GPT-5.5", "isDefault": True,
+     "defaultReasoningEffort": "medium", "supportedReasoningEfforts": EFFORTS("low", "medium", "high")},
+    {"id": "gpt-5.5-mini", "model": "gpt-5.5-mini", "displayName": "GPT-5.5 mini", "isDefault": False,
+     "defaultReasoningEffort": "medium", "supportedReasoningEfforts": EFFORTS("low", "medium")},
+]
+
+def new(kind):
+    return f"{kind}-{os.getpid()}-{next(count)}"
+
+def emit(o):
+    with lock:
+        sys.stdout.write(json.dumps(o, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+def thread(p, tid):
+    effort = (p.get("config") or {}).get("model_reasoning_effort")
+    return {"thread": {"id": tid, "turns": []}, "model": p.get("model") or "gpt-5.5",
+            "reasoningEffort": effort, "sandbox": {"type": SANDBOX[p["sandbox"]]}, "cwd": p.get("cwd")}
+
+def finish(tid, turn, text=None):
+    if text is not None:
+        item = {"type": "agentMessage", "id": new("msg"), "text": text, "phase": "final_answer"}
+        emit({"method": "item/completed", "params": {"threadId": tid, "turnId": turn, "item": item}})
+    done = {"id": turn, "status": "completed", "items": []}
+    emit({"method": "turn/completed", "params": {"threadId": tid, "turn": done}})
+
+def later(tid, turn, text):
+    while not (home / "go").exists():
+        time.sleep(0.02)
+    finish(tid, turn, text)
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if mid is None:
+        continue
+    result = {}
+    if method == "thread/start" or method == "thread/fork":
+        result = thread(p, new("thr"))
+    elif method == "thread/resume":
+        result = thread(p, p["threadId"])
+    elif method == "skills/list":
+        if (home / "skills-fail").exists():
+            emit({"id": mid, "error": {"code": -32000, "message": "技能目录读取失败"}})
+            continue
+        result = {"data": [{"cwd": p["cwds"][0], "skills": SKILLS, "errors": []}]}
+    elif method == "model/list":
+        result = {"data": MODELS}
+    elif method == "mcpServerStatus/list":
+        docs = {"name": "docs", "tools": {"search": {}, "read": {}}, "runtimeStatus": "running",
+                "authStatus": "unsupported", "toolsError": None}
+        result = {"data": [docs]}
+    elif method == "turn/start":
+        tid, turn = p["threadId"], new("turn")
+        emit({"id": mid, "result": {"turn": {"id": turn}}})
+        said = " ".join(i.get("text") or "技能 " + i.get("name", "") for i in p["input"])
+        threading.Thread(target=later if "等待" in said else finish, args=(tid, turn, "收到：" + said), daemon=True).start()
+        continue
+    elif method == "review/start":
+        tid, turn = p["threadId"], new("turn")
+        emit({"id": mid, "result": {"reviewThreadId": tid, "turn": {"id": turn}}})
+        finish(tid, turn, "审查完成：没有发现问题")
+        continue
+    elif method == "thread/compact/start":
+        emit({"id": mid, "result": {}})
+        tid, turn = p["threadId"], new("turn")
+        emit({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": turn}}})
+        finish(tid, turn)
+        continue
+    emit({"id": mid, "result": result})
+"""
+
+# An `agy` that reports two commands for its session (available_commands_update) and answers
+# every prompt with 收到.
+FAKE_AGY_COMMANDS = r"""
+import json, sys
+if sys.argv[1:2] != ["acp"]:
+    print("gemini-test  Gemini Test")
+    sys.exit(0)
+LONG = "Plan the task step by step before making changes, then list the files to touch"
+COMMANDS = [{"name": "plan", "description": LONG, "input": {"hint": "<task>"}},
+            {"name": "learn", "description": "Save what was learned"}]
+def emit(o):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **o}) + "\n")
+    sys.stdout.flush()
+def update(sid, **u):
+    emit({"method": "session/update", "params": {"sessionId": sid, "update": u}})
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if m == "initialize":
+        emit({"id": mid, "result": {"agentCapabilities": {}}})
+    elif m in ("session/new", "session/resume"):
+        sid = params.get("sessionId", "s-fake")
+        emit({"id": mid, "result": {"sessionId": sid}})
+        update(sid, sessionUpdate="available_commands_update", availableCommands=COMMANDS)
+    elif m == "session/prompt":
+        sid = params["sessionId"]
+        update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": "收到"})
+        emit({"id": mid, "result": {"stopReason": "end_turn"}})
+    elif mid is not None:
+        emit({"id": mid, "result": {}})
+"""
+
+
+def install_cli(tmp_path, monkeypatch, name, script):
+    import sys
+
+    folder = tmp_path / f"fake-{name}"
+    folder.mkdir()
+    exe = folder / name
+    exe.write_text(f"#!{sys.executable} -B\n{script}", encoding="utf-8")
+    exe.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    return folder
+
+
+@pytest.fixture
+def fake_codex(tmp_path, monkeypatch):
+    return install_cli(tmp_path, monkeypatch, "codex", FAKE_CODEX)
+
+
+@pytest.fixture
+def agy_commands(tmp_path, monkeypatch):
+    return install_cli(tmp_path, monkeypatch, "agy", FAKE_AGY_COMMANDS)
+
+
+FIRST_TURN = "请先发送至少一轮对话"
+# On a phone the list stays on screen, each row puts its description under its name, and the
+# footer hint keeps to one line; nothing else runs off the screen.
+SLASH_FITS = """() => {
+    const pop = document.getElementById('slash').getBoundingClientRect()
+    const rows = [...document.querySelectorAll('#slash [role=option]')]
+    const tap = document.createRange()
+    tap.selectNodeContents(document.querySelector('#slash .sl-tap') || document.createElement('i'))
+    return document.documentElement.scrollWidth <= innerWidth && pop.left >= 0 &&
+        pop.right <= innerWidth && tap.getClientRects().length <= 1 &&
+        rows.every((r) => r.scrollWidth <= r.clientWidth &&
+            r.querySelector('.a-desc').getBoundingClientRect().top >=
+            r.querySelector('.sl-name').getBoundingClientRect().bottom - 1)
+}"""
+
+
+async def open_agent(page, console, name):
+    await page.goto(console)
+    await expect(page.locator("#chatbar")).to_contain_text(name)
+    await expect(page.locator("main")).to_have_attribute("aria-busy", "false")
+
+
+async def say(page, text):
+    """Send `text` with the send button: wait until the draft lets go of it and the agent is idle."""
+    draft = page.locator("#draft")
+    await draft.fill(text)
+    await page.locator("#send").click()
+    await expect(draft).not_to_have_value(text)
+    await expect(page.locator("#chatbar .st")).to_have_text("待命")
+
+
+async def test_slash_keyboard(fake_codex, page, paths, console):
+    """Typing / opens the agent's commands above the draft, those that run now first. ↑↓ pick,
+    Enter or Tab fill one in and show its usage, Esc closes until the draft leaves the command.
+    A built-in that cannot run now stays out of the draft; `\\/` is sent as text."""
+    api = await api_for(page, console)
+    await api("agent/create", name="Coder")
+    await open_agent(page, console, "Coder")
+    draft, pop = page.locator("#draft"), page.locator("#slash")
+    names, rows = pop.locator(".sl-name"), pop.get_by_role("option")
+    await draft.fill("/")
+    await expect(names).to_have_text(
+        [
+            *("/review", "/new", "/model", "/mcp", "/rename", "/release-notes", "/ui-audit"),
+            *("/compact", "/fork", "/undo", "/db-migrate"),
+        ]
+    )
+    # Built-ins carry no tag; skills name where they come from. Unavailable rows say why.
+    await expect(rows.filter(has_text="/review").locator(".sl-tag")).to_have_count(0)
+    await expect(rows.filter(has_text="/release-notes").locator(".sl-tag")).to_have_text(
+        "技能 · 项目"
+    )
+    await expect(rows.filter(has_text="/ui-audit").locator(".sl-tag")).to_have_text("技能 · 个人")
+    compact = rows.filter(has_text="/compact")
+    await expect(compact).to_have_attribute("aria-disabled", "true")
+    await expect(compact.locator(".sl-why")).to_have_text(FIRST_TURN)
+    review = "[--base <分支> | --commit <sha> [标题] | <说明>]"
+    await expect(rows.filter(has_text="/review")).to_contain_text(review)
+    await expect(pop.locator(".a-foot")).to_contain_text("Codex 内置命令与技能")
+    await shot(page, "slash-desktop-list")
+    # ↑↓ move the pick and wrap around; the draft points at the picked row.
+    selected = pop.locator('[aria-selected="true"]')
+    await expect(selected).to_contain_text("/review")
+    await page.keyboard.press("ArrowDown")
+    await expect(selected).to_contain_text("/new")
+    await expect(draft).to_have_attribute("aria-activedescendant", "slash-1")
+    await page.keyboard.press("ArrowUp")
+    await page.keyboard.press("ArrowUp")
+    await expect(selected).to_contain_text("/db-migrate")
+    # A built-in that cannot run now: Enter leaves the draft as it is.
+    await page.keyboard.press("ArrowUp")
+    await expect(selected).to_contain_text("/undo")
+    await page.keyboard.press("Enter")
+    await expect(rows.filter(has_text="/undo")).to_have_class(re.compile("sl-nope"))
+    await expect(draft).to_have_value("/")
+    # Typing filters: names starting with the text, in list order.
+    await page.keyboard.type("re")
+    await expect(names).to_have_text(["/review", "/rename", "/release-notes"])
+    # Tab fills the pick in; the list turns into its usage.
+    await page.keyboard.press("Tab")
+    await expect(draft).to_have_value("/review ")
+    await expect(draft).to_be_focused()
+    usage = pop.locator(".a-sig")
+    await expect(usage.locator("code")).to_have_text("/review " + review)
+    await expect(usage.locator(".sl-tag")).to_have_text("内置")
+    await expect(usage).to_contain_text("审查代码改动")
+    await expect(rows).to_have_count(0)
+    await shot(page, "slash-desktop-args")
+    # Esc closes until the draft leaves the command; a fresh / opens it again.
+    await page.keyboard.press("Escape")
+    await expect(pop).to_be_hidden()
+    await page.keyboard.type("main")
+    await expect(pop).to_be_hidden()
+    await draft.fill("")
+    await page.keyboard.type("/")
+    await expect(rows).to_have_count(11)
+    # A disabled skill fills in like text and says so; a click fills a row in too.
+    await page.keyboard.type("db")
+    await page.keyboard.press("Enter")
+    await expect(draft).to_have_value("/db-migrate ")
+    await expect(usage.locator(".a-sig-note.off")).to_have_text(
+        "该 skill 已在 Codex 配置中禁用，发送后按普通文字交给 Codex。"
+    )
+    await draft.fill("/mo")
+    await rows.filter(has_text="/model").click()
+    await expect(draft).to_have_value("/model ")
+    await expect(draft).to_be_focused()
+    await expect(usage.locator("code")).to_have_text("/model [<模型> [强度]]")
+    # \/ is text: no list, and Enter sends it; the server hands /status to Codex as text.
+    await draft.fill("\\/status")
+    await expect(pop.locator(".a-note")).to_contain_text("按普通文字发送")
+    await expect(rows).to_have_count(0)
+    await page.keyboard.press("Enter")
+    turn = page.locator("#thread .turn")
+    await expect(turn.locator(".q.user")).to_have_text("\\/status")
+    await expect(turn.locator(".a.md")).to_have_text("收到：/status")
+    await expect(turn).to_have_count(1)
+
+
+async def test_slash_refused_and_retry(fake_codex, page, paths, console):
+    """A list that failed to load says why and loads again on request; until it loads nothing
+    is called unsupported. A Codex command the console refuses is named so before sending, and
+    sent anyway the server refuses it and the draft stays."""
+    api = await api_for(page, console)
+    await api("agent/create", name="Coder")
+    (fake_codex / "skills-fail").touch()
+    await open_agent(page, console, "Coder")
+    draft, pop = page.locator("#draft"), page.locator("#slash")
+    rows, note = pop.get_by_role("option"), pop.locator(".a-note")
+    await draft.fill("/")
+    await expect(note).to_contain_text("命令列表读取失败")
+    await expect(note).to_contain_text("技能目录读取失败")
+    await draft.fill("/status")
+    await expect(note).to_contain_text("命令列表读取失败")
+    await expect(note).not_to_contain_text("不支持")
+    (fake_codex / "skills-fail").unlink()
+    await draft.fill("/")
+    await note.get_by_role("button", name="重新读取命令").click()
+    await expect(rows).to_have_count(11)
+    await draft.fill("/status")
+    await expect(note).to_contain_text("/status 是 Codex 原生命令，控制台暂不支持")
+    await expect(note.locator("code")).to_have_text("\\/status")
+    await shot(page, "slash-desktop-refused")
+    # A refresh that fails keeps the list it could not replace and says why under it.
+    (fake_codex / "skills-fail").touch()
+    await draft.fill("")
+    await draft.fill("/")
+    await expect(pop.locator(".a-load.bad")).to_contain_text("读取失败：")
+    await expect(rows).to_have_count(11)
+    (fake_codex / "skills-fail").unlink()
+    await draft.fill("/Status 现在")
+    await expect(note).to_contain_text("/Status 是 Codex 原生命令")
+    await page.keyboard.press("Enter")
+    await expect(page.locator("#toast")).to_contain_text("Hub 暂不支持")
+    await expect(draft).to_have_value("/Status 现在")
+    await expect(page.locator("#thread .turn")).to_have_count(0)
+    # The same list on a phone.
+    await page.set_viewport_size({"width": 390, "height": 760})
+    await draft.fill("/")
+    await expect(rows).to_have_count(11)
+    await expect(pop.locator(".sl-tap")).to_be_visible()
+    assert await page.evaluate(SLASH_FITS)
+    await shot(page, "slash-phone-codex")
+
+
+async def test_slash_agy_phone(agy_commands, page, paths, console):
+    """AGY lists the commands its running CLI reported; before it runs the list says when they
+    come. On a phone each row takes two lines and nothing runs off the screen. A list asked for
+    the agent shown before arrives late and is dropped."""
+    await page.set_viewport_size({"width": 390, "height": 760})
+    api = await api_for(page, console)
+    await api("agent/create", "agy", name="Cold")
+    hot = (await api("agent/create", "agy", name="Hot"))["agent_id"]
+    await open_agent(page, console, "Hot")
+    draft, pop = page.locator("#draft"), page.locator("#slash")
+    rows, note = pop.get_by_role("option"), pop.locator(".a-note")
+    await draft.fill("/")
+    await expect(note).to_contain_text("命令列表在 AGY 启动后提供")
+    await say(page, "你好")
+    await expect(page.locator("#thread .turn .a.md")).to_have_text("收到")
+    await draft.fill("/")
+    await expect(pop.locator(".sl-name")).to_have_text(["/plan", "/learn"])
+    await expect(rows.locator(".sl-tag")).to_have_text(["AGY", "AGY"])
+    await expect(pop.locator(".sl-tap")).to_be_visible()
+    await expect(pop.locator(".sl-keys")).to_be_hidden()
+    await expect(pop.locator(".a-src")).to_have_text(
+        "列表由 AGY CLI 提供，未列出的 /命令也会原样发送"
+    )
+    assert await page.evaluate(SLASH_FITS)
+    await shot(page, "slash-phone-list")
+    await rows.filter(has_text="/plan").click()
+    await expect(draft).to_have_value("/plan ")
+    await expect(pop.locator(".a-sig code")).to_have_text("/plan <task>")
+    assert await page.evaluate(SLASH_FITS)
+    await shot(page, "slash-phone-args")
+    # Hot's list is held on its way back while the cold agent shows: it is dropped.
+    late = Reply()
+
+    async def hold(route):
+        if json.loads(route.request.post_data)["params"]["agent_id"] == hot:
+            late.reached.set()
+            await late.release.wait()
+        await route.continue_()
+
+    await page.route("**/api/agent/commands", hold)
+    await draft.fill("")
+    await draft.fill("/")
+    await late.arrived()
+    await page.locator("#menu").click()
+    await page.locator("#agents .agent").filter(has_text="Cold").click()
+    await expect(page.locator("#chatbar")).to_contain_text("Cold")
+    await draft.fill("/")
+    await expect(note).to_contain_text("命令列表在 AGY 启动后提供")
+    async with page.expect_response("**/api/agent/commands") as reply:
+        late.release.set()
+    await (await reply.value).finished()
+    await painted(page)
+    await expect(note).to_contain_text("命令列表在 AGY 启动后提供")
+    await expect(rows).to_have_count(0)
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    await shot(page, "slash-phone-cold")
+
+
+async def test_slash_turn_commands(fake_codex, relay, page, paths, console):
+    """/compact shows a divider and /review a turn of its own. 回退 shows on turns the server
+    says can be undone, while the agent is idle. /undo removes the newest turn and puts its
+    prompt back, /fork opens a copy whose inherited turns cannot be undone, /new opens an empty
+    session."""
+    api = await api_for(page, console)
+    await api("agent/create", name="Other")
+    await api("agent/create", name="Coder")
+    await relay.start()
+    await open_agent(page, console, "Coder")
+    draft, turns = page.locator("#draft"), page.locator("#thread .turn")
+    rewind = page.locator('#thread [data-action="rollback"]')
+    await say(page, "第一轮")
+    await expect(turns.locator(".a.md")).to_have_text("收到：第一轮")
+    first = turns.first.locator('[data-action="rollback"]')
+    await expect(first).to_have_count(1)
+    # While a turn runs, nothing offers 回退.
+    await draft.fill("等待一下")
+    await page.locator("#send").click()
+    await expect(page.locator("#chatbar .st")).to_have_text("运行中")
+    await expect(turns).to_have_count(2)
+    await expect(rewind).to_have_count(0)
+    (fake_codex / "go").touch()
+    await expect(page.locator("#chatbar .st")).to_have_text("待命")
+    await expect(first).to_have_count(1)
+    await say(page, "/compact")
+    divider = page.locator("#thread .turn.compact .sl-compact")
+    await expect(divider).to_contain_text("上下文已压缩")
+    await expect(divider).to_contain_text("你（控制台）")
+    # Before any event, the reply to the send names the turn a review.
+    relay.pause()
+    await draft.fill("/review --base main")
+    await page.locator("#send").click()
+    review = turns.last
+    await expect(review).to_contain_text("代码审查 · 运行中")
+    await expect(review.locator(".q.user .sl-tok")).to_have_text("/review")
+    await relay.cut()
+    await expect(page.locator("#chatbar .st")).to_have_text("待命")
+    await expect(review.locator(".q.user .sl-tok")).to_have_text("/review")
+    await expect(review.locator(".q.user")).to_have_text("/review --base main")
+    await expect(review).to_contain_text("代码审查 · 完成")
+    await expect(review.locator(".a.md")).to_have_text("审查完成：没有发现问题")
+    await expect(review.locator('[data-action="rollback"]')).to_have_count(1)
+    await shot(page, "slash-desktop-turns")
+    # /undo takes the review back and puts its prompt in the draft.
+    await say(page, "/undo")
+    await expect(draft).to_have_value("/review --base main")
+    await expect(page.locator("#toast")).to_contain_text("已撤销 1 轮对话")
+    await expect(turns.locator(".sl-tok")).to_have_count(0)
+    await expect(turns.last).to_have_class(re.compile("compact"))
+    # A reply that arrives after the page moved to another agent still keeps the prompt for
+    # its session.
+    await say(page, "第二轮")
+    held = Reply()
+    await page.route("**/api/agent/send", held)
+    await draft.fill("/undo")
+    await page.locator("#send").click()
+    await held.arrived()
+    await page.locator("#agents .agent").filter(has_text="Other").click()
+    await expect(page.locator("#chatbar")).to_contain_text("Other")
+    async with page.expect_response("**/api/agent/send") as reply:
+        held.release.set()
+    await (await reply.value).finished()
+    await page.unroute("**/api/agent/send", held)
+    await page.locator("#agents .agent").filter(has_text="Coder").click()
+    await expect(page.locator("#chatbar")).to_contain_text("Coder")
+    await expect(draft).to_have_value("第二轮")
+    await expect(turns.filter(has_text="第二轮")).to_have_count(0)
+    await draft.fill("")
+    # /fork copies the turns, which cannot be undone in the copy. Its events move the view
+    # before its reply arrives; the reply still counts.
+    held = Reply()
+    await page.route("**/api/agent/send", held)
+    await draft.fill("/fork 分支")
+    await page.locator("#send").click()
+    await held.arrived()
+    await expect(page.locator("#session option:checked")).to_have_text("分支")
+    held.release.set()
+    await expect(page.locator("#toast")).to_contain_text("已分叉新会话「分支」")
+    await page.unroute("**/api/agent/send", held)
+    await expect(turns.locator(".a.md").first).to_have_text("收到：第一轮")
+    await expect(rewind).to_have_count(0)
+    await say(page, "/new 空白")
+    await expect(page.locator("#session option:checked")).to_have_text("空白")
+    await expect(turns).to_have_count(0)
+    await expect(page.locator("#thread .center")).to_contain_text("输入第一条消息")
+
+
+async def test_slash_result_cards(fake_codex, page, paths, console):
+    """/model and /mcp answer with a card shown once, after the turn that was last; /model
+    shows the configured model and a listed one fills /model in; /mcp lists the agent's servers
+    as Codex reports them. /rename renames the session. A card closes, and turns sent later
+    follow it."""
+    servers = {"docs": {"command": "unused"}, "tracker": {"command": "unused"}}
+    (paths.project / ".mcp.json").write_text(json.dumps({"mcpServers": servers}))
+    api = await api_for(page, console)
+    await api("agent/create", name="Coder", permissions={"mcp_servers": ["docs", "tracker"]})
+    await open_agent(page, console, "Coder")
+    draft, cards = page.locator("#draft"), page.locator("#thread .sl-fb")
+    await say(page, "/model")
+    card = cards.last
+    await expect(card.locator(".meta code")).to_have_text("/model")
+    await expect(card).to_be_in_viewport()
+    await expect(page.locator("#thread .center")).to_have_count(0)
+    await expect(card.locator(".sl-kv")).to_have_text("配置跟随目录默认 · 模型默认")
+    # A turn starts the thread on the catalog default; the card still shows what is configured,
+    # and it follows that turn.
+    await say(page, "第一轮")
+    await say(page, "/model")
+    card = cards.last
+    await expect(card.locator(".sl-kv")).to_have_text("配置跟随目录默认 · 模型默认")
+    await expect(page.locator("#thread > *").nth(1)).to_have_class(re.compile("turn"))
+    await expect(page.locator("#thread > *").nth(2)).to_have_class(re.compile("sl-fb"))
+    models = card.locator(".sl-models button")
+    await expect(models).to_have_count(2)
+    await expect(models.first).to_contain_text("GPT-5.5 · 默认")
+    await expect(models.first).to_contain_text("low / medium / high")
+    await shot(page, "slash-desktop-model")
+    await models.filter(has_text="gpt-5.5-mini").click()
+    await expect(draft).to_have_value("/model gpt-5.5-mini ")
+    await expect(draft).to_be_focused()
+    await page.locator("#send").click()
+    await expect(cards).to_have_count(3)
+    await expect(cards.last.locator(".sl-sum")).to_contain_text("已切换模型为 gpt-5.5-mini")
+    await expect(cards.last.locator(".sl-kv")).to_have_text("之前跟随目录默认 · 模型默认")
+    await expect(page.locator("#chatbar .md")).to_contain_text("gpt-5.5-mini")
+    await say(page, "/model")
+    await expect(cards.last.locator(".sl-models button.on")).to_contain_text("gpt-5.5-mini")
+    await say(page, "/mcp")
+    await expect(cards.last.locator(".meta code")).to_have_text("/mcp")
+    await expect(cards.last.locator(".sl-sum")).to_contain_text("当前挂载 2 个 MCP 服务")
+    await expect(cards.last.locator(".sl-mcp tr")).to_have_text(
+        [
+            re.compile(r"^docs\s*running\s*2 个工具\s*unsupported$"),
+            re.compile(r"^tracker\s*—\s*—\s*$"),
+        ]
+    )
+    # A card closes; a turn sent after the cards follows them.
+    await cards.first.get_by_role("button", name="关闭这条结果").click()
+    await expect(cards).to_have_count(4)
+    await say(page, "之后的消息")
+    await expect(page.locator("#thread > *").last).to_have_class(re.compile("turn"))
+    await say(page, "/rename 结算页复查")
+    await expect(page.locator("#session option:checked")).to_have_text("结算页复查")
+    await expect(page.locator("#toast")).to_contain_text("已将会话重命名为「结算页复查」")
+    await page.set_viewport_size({"width": 390, "height": 760})
+    await say(page, "/model")
+    await expect(cards).to_have_count(5)
+    await expect(cards.last).to_be_in_viewport()
+    # On a phone a model row keeps to its name and efforts, one line each.
+    for row in await cards.last.locator(".sl-models button").all():
+        assert await row.evaluate("b => b.getBoundingClientRect().height <= 44")
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    await shot(page, "slash-phone-model")

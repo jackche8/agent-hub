@@ -25,6 +25,7 @@ import { drawers } from './drawers.js'
 import { entryOf, layout, size, traceHTML } from './trace.js'
 import { choose, forget, keepOnly as keepFolds, measure, partHTML, resize, setNewest } from './fold.js'
 import { RESTART, TITLE_RETRY, asked, begin, commit, connect, halt, land, queue, retry, scope } from './live.js'
+import { slashMenu } from './slash.js'
 
 document
   .querySelectorAll('[data-icon]')
@@ -73,6 +74,45 @@ const main = $('main')
 const draft = $('#draft')
 const thread = $('#thread')
 const phone = () => matchMedia('(max-width: 640px)').matches
+// Slash commands (L3 §4.1): the list above the draft shows what agent/commands answered for
+// the shown agent, asked each time the list opens. It is for display only; the server decides
+// on send. The last answer stays shown while the next one loads; another agent starts empty.
+const commands = { req: 0, snapshot: null, loading: false, error: null }
+const slash = slashMenu({
+  draft,
+  pop: $('#slash'),
+  need: () => askCommands(),
+  write(text) {
+    setDraft(text)
+    draft.focus()
+    draft.setSelectionRange(text.length, text.length)
+  },
+})
+const paintSlash = () =>
+  slash.show({ backend: current()?.backend, snapshot: commands.snapshot, loading: commands.loading, error: commands.error })
+// Another agent shows: its list is not known yet, and replies asked for the last one drop.
+function forgetCommands() {
+  Object.assign(commands, { req: commands.req + 1, snapshot: null, loading: false, error: null })
+  paintSlash()
+}
+async function askCommands() {
+  const a = current()
+  if (!a || commands.loading) return
+  const req = ++commands.req
+  Object.assign(commands, { loading: true, error: null })
+  paintSlash()
+  let snapshot = commands.snapshot,
+    error = null
+  try {
+    const res = await call('agent/commands', a.backend, { agent_id: a.agent_id }, state.key)
+    snapshot = { commands: res.commands, unsupported_commands: res.unsupported_commands }
+  } catch (e) {
+    error = e.message
+  }
+  if (req !== commands.req) return
+  Object.assign(commands, { snapshot, error, loading: false })
+  paintSlash()
+}
 const project = (key) => state.projects.find((p) => p.key === key) || { name: key, folder: '' }
 const here = () => project(state.key)
 // Search and lazy branches share at most four agent list requests at a time.
@@ -92,6 +132,7 @@ function setDraft(text) {
   draft.style.height = 'auto'
   draft.style.height = Math.min(draft.scrollHeight + 2, window.innerHeight * 0.3) + 'px'
   saveDraft()
+  slash.paint()
 }
 const menu = () =>
   `<button id="menu" class="icon mobile" data-action="menu" aria-controls="rail" aria-expanded="${document.body.classList.contains('open')}" aria-label="项目与 Agent" title="项目与 Agent">${icon('menu')}</button>`
@@ -194,20 +235,44 @@ function seen(id) {
   if (!opened.has(id)) opened.set(id, { cards: new Map(), row: null, full: new Set() })
   return opened.get(id)
 }
+// A compacted context is a divider, not a reply: the turns before it stay readable.
+function compactHTML(m) {
+  const from = sourceOf(m)
+  const who = from === 'mcp' ? 'MCP 调用' : from === 'console' ? '你（控制台）' : ''
+  const when = [who, time(m.created_at)].filter(Boolean)
+  const meta = `<small>${when.map((x) => '· ' + esc(x)).join(' ')}</small>`
+  const say =
+    m.status === 'running'
+      ? '<span class="spin" aria-hidden="true"></span>正在压缩上下文…'
+      : m.status === 'completed'
+        ? `${icon('layers')}上下文已压缩${meta}`
+        : `${icon('alert')}压缩未完成：${esc(m.error?.message || m.error || labels[m.status] || m.status)}${meta}`
+  return `<article class="turn compact${m.status === 'running' ? ' live' : ''}" data-turn="${esc(m.turn_id)}">
+    <div class="sl-compact${m.status === 'running' || m.status === 'completed' ? '' : ' bad'}" role="note" title="之前的对话仍可查看，之后只带着压缩后的摘要继续">${say}</div></article>`
+}
+// The command of a /review prompt stands out from its arguments.
+function askHTML(m) {
+  const cmd = m.action === 'review' && /^(\/\S+)([\s\S]*)$/.exec(m.prompt || '')
+  return cmd ? `<code class="sl-tok">${esc(cmd[1])}</code>${esc(cmd[2])}` : esc(m.prompt)
+}
 // Replies render as filtered Markdown. The prompt stays plain text. Each part of a turn has a
 // fixed data-part, so a live update matches parts by name, not by position. A long prompt or
-// reply folds (fold.js). AGY cannot roll back (decision #26), so its turns offer no 回退.
+// reply folds (fold.js). 回退 shows while the agent is idle, where the server says the turn can
+// be undone (AGY never, decision #26; a turn inherited by a fork never). A turn that came live
+// does not say yet (the turn events lack it until L3-3) and keeps the rule before it: Codex can.
+// The server checks again on 回退.
 function turnHTML(m, a, rewindable) {
+  if (m.action === 'compact') return compactHTML(m)
   const id = esc(m.turn_id)
   const running = m.status === 'running'
   const { trace, answer } = layout(m)
   const from = sourceOf(m)
   const rewind =
-    rewindable && a.backend !== 'agy'
+    rewindable && a.status === 'idle' && (m.rollbackable ?? a.backend !== 'agy')
       ? button('rollback', '回退', 'history', '', `data-id="${id}" title="回到这条消息之前"`)
       : ''
   const user =
-    m.action === 'send'
+    m.action === 'send' || m.action === 'review'
       ? `<div class="meta" data-part="from">${sender(m)}<small>${esc(time(m.created_at))}</small>${rewind}</div>
       ${partHTML(m, {
         kind: 'ask',
@@ -215,7 +280,7 @@ function turnHTML(m, a, rewindable) {
         tag: 'p',
         cls: 'q user' + (from ? ' ' + from : ''),
         name: ['data-part', 'ask'],
-        inner: esc(m.prompt),
+        inner: askHTML(m),
         chars: (m.prompt || '').length,
       })}`
       : ''
@@ -237,9 +302,40 @@ function turnHTML(m, a, rewindable) {
       ? '<p class="a pending" data-part="pending">正在处理…</p>'
       : '')
   return `<article class="turn${running ? ' live' : ''}" data-turn="${id}">${user}<div class="meta" data-part="by">${logo(a.backend)}<b>${esc(a.name)}</b>
-      <small>${m.action === 'compact' ? '压缩会话 · ' : ''}${esc(labels[m.status] || m.status)}</small>
+      <small>${m.action === 'review' ? '代码审查 · ' : ''}${esc(labels[m.status] || m.status)}</small>
       ${m.answer ? button('copy', '复制', 'copy', '', `data-id="${id}"`) : ''}</div>
       ${trace.length ? `<div class="trace" data-part="tools">${traceHTML(m, seen(m.turn_id), trace)}</div>` : ''}${body}</article>`
+}
+// Results of /model and /mcp: shown once, in the session they ran in, after the turn that was
+// last then. They live in this page only. /model shows the configured model, not what a running
+// thread uses; a listed model fills /model in.
+let results = [],
+  resultCount = 0
+const unset = (v, say) => (v ? esc(v) : say)
+function modelHTML(d, summary) {
+  if (d.mode !== 'get')
+    return `<p class="sl-sum">${esc(summary)}</p><dl class="sl-kv"><dt>之前</dt><dd><code>${unset(d.previous_configured_model, '跟随目录默认')}</code> · ${unset(d.previous_configured_effort, '模型默认')}</dd></dl>`
+  const rows = (d.models || []).map((m) => {
+    const on = m.id === d.configured_model
+    return `<button type="button" class="${on ? 'on' : ''}" data-action="useCommand" data-text="/model ${esc(m.id)} " title="填入 /model ${esc(m.id)}">
+<span class="sl-mark">${on ? icon('check') : ''}</span><code>${esc(m.id)}</code><span>${esc(m.label)}${m.is_default ? ' · 默认' : ''}</span><small>${esc((m.efforts || []).join(' / '))}</small></button>`
+  })
+  return `<dl class="sl-kv"><dt>配置</dt><dd><code>${unset(d.configured_model, '跟随目录默认')}</code> · ${unset(d.configured_effort, '模型默认')}</dd></dl>
+<div class="sl-models">${rows.join('')}</div>`
+}
+function mcpHTML(d, summary) {
+  const rows = (d.servers || []).map(
+    (x) => `<tr><td><code>${esc(x.name)}</code></td><td>${unset(x.runtime_status, '—')}</td>
+<td>${x.live_tools ? `${x.live_tools.length} 个工具` : x.tools_error ? `<span class="error">${esc(x.tools_error)}</span>` : '—'}</td><td>${unset(x.auth_status, '')}</td></tr>`,
+  )
+  return `<p class="sl-sum">${esc(summary)}</p>${rows.length ? `<div class="sl-scroll"><table class="sl-mcp"><tbody>${rows.join('')}</tbody></table></div>` : ''}`
+}
+function resultHTML(r) {
+  const name = `/${r.command}${r.args ? ' ' + r.args : ''}`
+  return `<section class="sl-fb" data-part="result:${r.id}" aria-label="${esc(name)} 的结果">
+<div class="meta"><span class="sl-ico">${icon(r.command === 'mcp' ? 'plug' : 'sliders')}</span><b><code>${esc(name)}</code></b><small>仅本次显示</small>
+${button('dismiss', '', 'close', 'icon sl-close', `data-id="${r.id}" aria-label="关闭这条结果" title="关闭这条结果"`)}</div>
+${r.command === 'model' ? modelHTML(r.data, r.summary) : mcpHTML(r.data, r.summary)}</section>`
 }
 const nearBottom = () => thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120
 const atEnd = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 24
@@ -284,11 +380,17 @@ function renderTurns(items, a = current()) {
   keepFolds(ids)
   for (const id of opened.keys()) if (!ids.has(id)) opened.delete(id)
   resize(thread.querySelector('.turn')?.clientWidth)
+  // Each result follows the turn it came after; one whose turn is gone goes last.
+  const cards = state.missing ? [] : results.filter((r) => r.session === state.session)
+  const after = (id) => cards.filter((r) => r.after === id).map(resultHTML).join('')
+  // An empty session shows its results, or else what to do first.
   if (!items.length) {
     const hint = state.missing ? '没有可显示的对话记录。' : '输入第一条消息，开始这段会话。'
     put(
       thread,
-      `<div class="center"><div class="box">${logo(a.backend)}<h2>${esc(a.name)}</h2>
+      cards.length
+        ? cards.map(resultHTML).join('')
+        : `<div class="center"><div class="box">${logo(a.backend)}<h2>${esc(a.name)}</h2>
     <p class="muted">${hint}</p></div></div>`,
     )
     return
@@ -296,7 +398,9 @@ function renderTurns(items, a = current()) {
   setNewest(items.at(-1).turn_id)
   const html =
     (state.more && !state.missing ? earlierHTML() : '') +
-    items.map((m) => turnHTML(m, a, !state.missing)).join('')
+    after(null) +
+    items.map((m) => turnHTML(m, a, !state.missing) + after(m.turn_id)).join('') +
+    cards.filter((r) => r.after !== null && !ids.has(r.after)).map(resultHTML).join('')
   if (painted.get(thread) === html) return
   painted.set(thread, html)
   paintedTurns.clear()
@@ -451,7 +555,6 @@ const conv = scope({
   session: null,
   msgSeq: -1,
   sessionSeq: -1,
-  cmdSeq: -1,
   titleGen: 0,
   titleTimer: null,
 })
@@ -470,8 +573,10 @@ function watch(key, agent = null) {
   const s = { key, id, boot: null, epoch: 0, loading: false }
   for (const l of lists.values()) halt(l)
   stopTitles()
-  if (conv.key !== (id && key) || conv.id !== id)
-    Object.assign(conv, { session: null, msgSeq: -1, sessionSeq: -1, cmdSeq: -1 })
+  if (conv.key !== (id && key) || conv.id !== id) {
+    Object.assign(conv, { session: null, msgSeq: -1, sessionSeq: -1 })
+    forgetCommands()
+  }
   begin(conv)
   conv.titleGen++
   Object.assign(conv, {
@@ -596,6 +701,7 @@ function track(l) {
   const turn = (x) => JSON.stringify([x.status, x.active_turn_id, x.last_finished_at])
   state.current = fresh
   if (head(a) !== head(fresh)) header(state.sessions)
+  if (a.status !== fresh.status) renderTurns(state.turns)
   if (fresh !== a && turn(fresh) === turn(a)) settingsAgain()
   if (
     conv.state === 'synced' &&
@@ -759,21 +865,21 @@ function takeConversation({ sessions, history }) {
     return void syncConversation(a.active_session_id)
   if (gen === conv.gen) fill()
 }
+// Whether a turn can be undone, as far as the event says (L3 §4.2: inherited, rollbackable).
+const undoable = (e) => Object.fromEntries(['inherited', 'rollbackable'].filter((k) => Object.hasOwn(e, k)).map((k) => [k, e[k]]))
 function applyConv(type, e) {
   if (type === 'session.changed') {
     if (e.reason === 'titled') return void (e.seq > conv.sessionSeq && titles(e.seq))
     if (e.seq > Math.min(conv.sessionSeq, conv.msgSeq)) syncConversation()
     return
   }
-  // Slash commands come with L3; until then their order is only kept.
-  if (type === 'agent.commands') return void (conv.cmdSeq = Math.max(conv.cmdSeq, e.seq))
   if (e.session_id !== conv.session || e.seq <= conv.msgSeq) return
   conv.msgSeq = e.seq
   if (type === 'turn.started') {
     if (!state.turns.some((t) => t.turn_id === e.turn_id)) {
       const bottom = nearBottom()
       const { turn_id, session_id, action, prompt, source, created_at } = e
-      const head = { turn_id, session_id, action, prompt, source, created_at, status: 'running', answer: '' }
+      const head = { turn_id, session_id, action, prompt, source, created_at, status: 'running', answer: '', ...undoable(e) }
       state.turns.push({ ...head, trace: [], traceSeq: e.seq })
       renderTurns(state.turns)
       if (bottom) thread.scrollTop = thread.scrollHeight
@@ -799,7 +905,7 @@ function applyConv(type, e) {
     if (Object.hasOwn(e, 'answer')) turn.answer = e.answer
   } else if (type === 'turn.finished') {
     const { status, answer, usage, error, workspace_changed, workspace_note, finished_at } = e
-    Object.assign(turn, { status, answer, usage, error, workspace_changed, workspace_note, finished_at })
+    Object.assign(turn, { status, answer, usage, error, workspace_changed, workspace_note, finished_at }, undoable(e))
     if (turn.action === 'compact') return void syncConversation()
   }
   repaint(turn)
@@ -1241,6 +1347,7 @@ async function send() {
   }
   const job = await invoke('agent/send', { prompt, wait: false })
   if (session === state.session && draft.value === prompt) setDraft('')
+  if (job.kind === 'command') return commandDone(job, { token, key, id, session })
   const ours =
     token === nav &&
     !navigating &&
@@ -1260,10 +1367,34 @@ async function send() {
   }
   if (gen !== conv.gen || !land(from, stream, conv, 'msgSeq', at.conv) || state.turns.some((t) => t.turn_id === job.turn_id))
     return
-  const turn = { turn_id: job.turn_id, action: 'send', source: 'console', prompt, status: 'running', created_at: started }
+  const turn = { turn_id: job.turn_id, action: job.action || 'send', source: 'console', prompt, status: 'running', created_at: started }
   state.turns = [...state.turns, { ...turn, answer: '', trace: [], traceSeq: at.conv }]
   renderTurns(state.turns)
   thread.scrollTop = thread.scrollHeight
+}
+// An instant command answers at once and writes no turn (L3 §4.2). /model and /mcp show their
+// result once, as a card in the session they ran in. /new, /fork, /undo and /rename change the
+// session on the server, and its session.changed brings the page there; /undo also puts the
+// prompt back in its session's draft. The reply belongs to the agent and the navigation it was
+// sent from, not to a session: the command's own events may have moved the view first.
+function commandDone(r, { token, key, id, session }) {
+  const shown = token === nav && !navigating && key === state.key && current()?.agent_id === id
+  if (r.command === 'undo') state.drafts.set(session, r.data.draft)
+  if (r.command === 'model' || r.command === 'mcp') {
+    const after = session === state.session ? (state.turns.at(-1)?.turn_id ?? null) : null
+    results.push({ ...r, id: `r${++resultCount}`, session, after })
+    if (shown && session === state.session) {
+      renderTurns(state.turns)
+      thread.scrollTop = thread.scrollHeight
+    }
+    return
+  }
+  if (!shown) return
+  if (r.command === 'undo' && session === state.session) {
+    setDraft(r.data.draft)
+    draft.focus()
+  }
+  notice(r.summary)
 }
 // Phone layout: the rail is a drawer. The page behind it is inert while it is open.
 function setRail(open, focus = true) {
@@ -1438,6 +1569,16 @@ const actions = {
   },
   stop: () => (navigating ? null : invoke('agent/cancel')),
   newSession: () => changeSession(),
+  dismiss: ({ id }) => {
+    results = results.filter((r) => r.id !== id)
+    renderTurns(state.turns)
+    draft.focus()
+  },
+  useCommand: ({ text }) => {
+    setDraft(text)
+    draft.focus()
+    draft.setSelectionRange(text.length, text.length)
+  },
   retry: () => (started = init()),
   retryNav: () => state.trouble?.retry(),
   copy: async ({ id }) => {
@@ -1590,6 +1731,7 @@ thread.addEventListener(
 )
 draft.oninput = () => setDraft(draft.value)
 draft.onkeydown = (e) => {
+  if (slash.key(e)) return
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
     if (!$('#send').disabled) guarded(send, $('#send'))

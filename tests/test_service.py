@@ -5216,3 +5216,855 @@ async def test_l3_1a_effort_relaxed_validation_in_agent_create_and_run(paths, mo
         await runner.shutdown(grace_sec=0.2)
         app.state.projects.close()
         store.close()
+
+
+def _write_l3_2_fake_codex(script_path: Path, state_dir: Path) -> Path:
+    """Fake Codex app-server supporting thread/start|resume|fork|name/set, turn/start, compact, model/list, skills/list, mcpServerStatus/list."""
+    script_path.write_text(
+        "\n".join(
+            [
+                "import json, os, sys, time",
+                "from pathlib import Path",
+                f"state = Path({str(state_dir)!r})",
+                "cwd = os.getcwd()",
+                "turn_seq = 0",
+                "fork_seq = 0",
+                "def emit(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()",
+                "def log(name, payload):",
+                "    with (state / f'{name}.log').open('a', encoding='utf-8') as f:",
+                "        f.write(json.dumps(payload, ensure_ascii=False) + '\\n')",
+                "def gate(name):",
+                "    if (state / f'arm_{name}').exists():",
+                "        (state / f'hit_{name}').write_text('1')",
+                "        dl = time.monotonic() + 5.0",
+                "        while not (state / f'go_{name}').exists() and time.monotonic() < dl:",
+                "            time.sleep(0.01)",
+                "for raw in sys.stdin:",
+                "    msg = json.loads(raw)",
+                "    mid, m, p = msg.get('id'), msg.get('method'), msg.get('params') or {}",
+                "    if m == 'initialize':",
+                "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif m == 'skills/extraRoots/set':",
+                "        emit({'id': mid, 'result': {}})",
+                "    elif m == 'skills/list':",
+                "        emit({'id': mid, 'result': {'data': [{'cwd': cwd, 'errors': [], 'skills': []}]}})",
+                "    elif m == 'model/list':",
+                "        gate('models')",
+                "        emit({'id': mid, 'result': {'data': [",
+                "            {'id': 'gpt-5.5', 'model': 'gpt-5.5', 'displayName': 'GPT-5.5', 'isDefault': True, 'defaultReasoningEffort': 'medium', 'supportedReasoningEfforts': [{'reasoningEffort': 'low'}, {'reasoningEffort': 'medium'}, {'reasoningEffort': 'high'}, {'reasoningEffort': 'ultra'}]},",
+                "            {'id': 'gpt-lite', 'model': 'gpt-lite', 'displayName': 'GPT-Lite', 'isDefault': False, 'defaultReasoningEffort': 'low', 'supportedReasoningEfforts': [{'reasoningEffort': 'low'}, {'reasoningEffort': 'medium'}]},",
+                "        ]}})",
+                "    elif m in ('thread/start', 'thread/resume'):",
+                "        tid = p.get('threadId') or f'thr-{os.getpid()}'",
+                "        sb = 'workspaceWrite' if p.get('sandbox') == 'workspace-write' else 'readOnly'",
+                "        eff = (p.get('config') or {}).get('model_reasoning_effort')",
+                "        emit({'id': mid, 'result': {'thread': {'id': tid, 'turns': []}, 'model': p.get('model') or 'gpt-5.5', 'reasoningEffort': eff, 'sandbox': {'type': sb}, 'cwd': cwd}})",
+                "    elif m == 'thread/fork':",
+                "        fork_seq += 1",
+                "        log('fork', p)",
+                "        sb = 'workspaceWrite' if p.get('sandbox') == 'workspace-write' else 'readOnly'",
+                "        emit({'id': mid, 'result': {'thread': {'id': f'thr-fork-{os.getpid()}-{fork_seq}', 'turns': []}, 'model': p.get('model') or 'gpt-5.5', 'reasoningEffort': (p.get('config') or {}).get('model_reasoning_effort'), 'sandbox': {'type': sb}, 'cwd': cwd}})",
+                "    elif m == 'thread/name/set':",
+                "        log('rename', p)",
+                "        emit({'id': mid, 'result': {}})",
+                "    elif m == 'mcpServerStatus/list':",
+                "        log('mcp', p)",
+                "        if not p.get('cursor'):",
+                "            gate('mcp_p1')",
+                "            emit({'id': mid, 'result': {'data': [{'name': 'srv_a', 'tools': {'t_allow': {}, 't_deny': {}}, 'runtimeStatus': 'connected', 'authStatus': 'unsupported', 'toolsError': None}], 'nextCursor': 'p2'}})",
+                "        else:",
+                "            gate('mcp_p2')",
+                "            emit({'id': mid, 'result': {'data': [{'name': 'srv_b', 'tools': {'b1': {}}, 'runtimeStatus': 'connected', 'authStatus': 'oAuth', 'toolsError': None}]}})",
+                "    elif m == 'turn/start':",
+                "        turn_seq += 1",
+                "        tid = p['threadId']",
+                "        turn_id = f'nt-{os.getpid()}-{turn_seq}'",
+                "        txt = p['input'][0].get('text', '')",
+                "        emit({'id': mid, 'result': {'turn': {'id': turn_id}}})",
+                "        emit({'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': turn_id}}})",
+                "        emit({'method': 'item/completed', 'params': {'threadId': tid, 'turnId': turn_id, 'item': {'type': 'agentMessage', 'id': f'm-{turn_seq}', 'phase': 'final_answer', 'text': f'echo:{txt}'}}})",
+                "        emit({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': turn_id, 'status': 'completed'}}})",
+                "    elif m == 'thread/compact/start':",
+                "        turn_seq += 1",
+                "        tid = p['threadId']",
+                "        turn_id = f'nt-cmp-{turn_seq}'",
+                "        emit({'id': mid, 'result': {}})",
+                "        emit({'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': turn_id}}})",
+                "        emit({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': turn_id, 'status': 'completed'}}})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return script_path
+
+
+def _bind_fake_codex(monkeypatch, paths: Paths, script: Path):
+    import sys
+
+    from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.backends.rpc import Rpc
+
+    def _factory(store, backend, agent_id):
+        if backend != "codex":
+            from agent_hub.biz.runtime import driver
+
+            return driver(store, backend, agent_id)
+        codex = Codex(store.paths, agent_id)
+        profile, _ = codex.prepare_home()
+        env = codex._env_for(profile)
+        codex.connect = lambda e=env: Rpc(
+            [sys.executable, str(script)], str(store.paths.project), e
+        )  # type: ignore[method-assign]
+        codex.connect_resident = (  # type: ignore[method-assign]
+            lambda *, on_exit=None, on_skills_changed=None, e=env: Rpc(
+                [sys.executable, str(script)],
+                str(store.paths.project),
+                e,
+                resident=True,
+                on_exit=on_exit,
+                on_skills_changed=on_skills_changed,
+            )
+        )
+        return codex
+
+    return _factory
+
+
+async def test_l3_2_http_mcp_fork_undo_new_compact_and_agent_run_zero_orphans(paths, monkeypatch):
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    state_dir = paths.directory / "fake_l3_2_a"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    script = _write_l3_2_fake_codex(paths.project / "fake_codex_a.py", state_dir)
+
+    bus = EventBus()
+    runner = Runner(bus, backend_factory=_bind_fake_codex(monkeypatch, paths, script))
+    store = Sessions(paths)
+    svc = Service(
+        store, confirm=lambda _m: asyncio.sleep(0, result=True), runner=runner, events=bus
+    )
+    app = http_app(svc, token="tok-l3-2", write_token=False)
+    h_console = {"X-Agent-Project": paths.key}
+    h_mcp = {"X-Agent-Project": paths.key, "X-Agent-Token": "tok-l3-2"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+
+            # 1. agent.run rejects Category 2 and disallowed builtins BEFORE creation (ZERO orphan agents!).
+            for unsup in ("/status", "/diff now"):
+                r = await http.post(
+                    "/internal/mcp/agent/run",
+                    json={"backend": "codex", "params": {"prompt": unsup, "wait": False}},
+                    headers=h_mcp,
+                )
+                assert r.status_code == 400 and r.json()["error"]["code"] == "UNSUPPORTED_COMMAND"
+            for bad_builtin in (
+                "/compact",
+                "/new t",
+                "/fork t",
+                "/undo",
+                "/model",
+                "/mcp",
+                "/rename t",
+                "/review --base",
+            ):
+                r = await http.post(
+                    "/internal/mcp/agent/run",
+                    json={"backend": "codex", "params": {"prompt": bad_builtin, "wait": False}},
+                    headers=h_mcp,
+                )
+                assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_PARAMS"
+            assert store.agents(True) == []
+
+            # 2. agent.run with plain prompt (wait=False) returns action="send".
+            r_run = await http.post(
+                "/internal/mcp/agent/run",
+                json={
+                    "backend": "codex",
+                    "params": {"name": "C1", "prompt": "turn-one", "wait": False},
+                },
+                headers=h_mcp,
+            )
+            assert r_run.status_code == 200, r_run.text
+            run_body = r_run.json()
+            assert run_body["action"] == "send" and run_body["status"] == "running"
+            aid = run_body["agent_id"]
+            w1 = await http.post(
+                "/internal/mcp/agent/wait",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "turn_id": run_body["turn_id"]},
+                },
+                headers=h_mcp,
+            )
+            assert w1.status_code == 200 and w1.json()["status"] == "completed"
+
+            # 3. Category 2 rejected on agent.send; /compact wait=False includes action="compact".
+            r_u = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/status"}},
+                headers=h_console,
+            )
+            assert r_u.status_code == 400 and r_u.json()["error"]["code"] == "UNSUPPORTED_COMMAND"
+            r_cmp_bad = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/compact extra"}},
+                headers=h_console,
+            )
+            assert (
+                r_cmp_bad.status_code == 400
+                and r_cmp_bad.json()["error"]["code"] == "INVALID_PARAMS"
+            )
+            r_cmp = await http.post(
+                "/api/agent/send",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "prompt": "/compact", "wait": False},
+                },
+                headers=h_console,
+            )
+            assert r_cmp.status_code == 200 and r_cmp.json()["action"] == "compact"
+            await http.post(
+                "/api/agent/wait",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "turn_id": r_cmp.json()["turn_id"]},
+                },
+                headers=h_console,
+            )
+
+            # 4. /undo vs /undo 2 when latest turn has previous!=NULL && native_turn=NULL (D2-3).
+            r_t2 = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "turn-two"}},
+                headers=h_console,
+            )
+            assert r_t2.status_code == 200 and r_t2.json()["status"] == "completed"
+            with store.write():
+                store.db.execute(
+                    "UPDATE turns SET native_turn=NULL WHERE turn_id=?", (r_t2.json()["turn_id"],)
+                )
+            r_undo1 = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo"}},
+                headers=h_console,
+            )
+            assert (
+                r_undo1.status_code == 400
+                and r_undo1.json()["error"]["code"] == "ROLLBACK_UNAVAILABLE"
+            )
+
+            r_undo2 = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo 2"}},
+                headers=h_console,
+            )
+            assert r_undo2.status_code == 200, r_undo2.text
+            u2 = r_undo2.json()
+            assert u2["kind"] == "command" and u2["command"] == "undo"
+            assert u2["data"]["draft"] == "turn-one" and u2["data"]["undone_count"] == 3
+
+            # 5. Send 2 clean turns, then /fork -> inherited turns are read-only; /undo blocked until new turn.
+            for p_txt in ("alpha", "beta"):
+                rs = await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": p_txt}},
+                    headers=h_console,
+                )
+                assert rs.status_code == 200 and rs.json()["status"] == "completed"
+
+            r_fork = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/fork 分支一"}},
+                headers=h_console,
+            )
+            assert r_fork.status_code == 200, r_fork.text
+            fk = r_fork.json()
+            assert fk["kind"] == "command" and fk["command"] == "fork"
+            assert fk["data"]["title"] == "分支一" and fk["data"]["copied_turns"] == 2
+            fork_calls = [
+                json.loads(ln)
+                for ln in (state_dir / "fork.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert (
+                fork_calls[-1].get("excludeTurns") is True and "beforeTurnId" not in fork_calls[-1]
+            )
+
+            msgs_fk = (
+                await http.post(
+                    "/api/agent/messages",
+                    json={"backend": "codex", "params": {"agent_id": aid}},
+                    headers=h_console,
+                )
+            ).json()["items"]
+            assert len(msgs_fk) == 2
+            assert all(m["inherited"] is True and m["rollbackable"] is False for m in msgs_fk)
+
+            # Cannot /undo or session/rollback inherited turns!
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo"}},
+                    headers=h_console,
+                )
+            ).json()["error"]["code"] == "ROLLBACK_UNAVAILABLE"
+            assert (
+                await http.post(
+                    "/api/session/rollback",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "turn_id": msgs_fk[0]["turn_id"]},
+                    },
+                    headers=h_console,
+                )
+            ).json()["error"]["code"] == "ROLLBACK_UNAVAILABLE"
+
+            # New turn on forked branch can be undone with /undo, while /undo 2 cannot cross into inherited.
+            r_g = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "gamma"}},
+                headers=h_console,
+            )
+            assert r_g.status_code == 200 and r_g.json()["status"] == "completed"
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo 2"}},
+                    headers=h_console,
+                )
+            ).json()["error"]["code"] == "ROLLBACK_UNAVAILABLE"
+            r_u_fork = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo"}},
+                headers=h_console,
+            )
+            assert r_u_fork.status_code == 200
+            assert r_u_fork.json()["data"]["draft"] == "gamma"
+            assert r_u_fork.json()["data"]["undone_count"] == 1
+
+            # 6. /new creates blank session without writing turns.
+            r_new = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/new 空白页"}},
+                headers=h_console,
+            )
+            assert r_new.status_code == 200
+            nw = r_new.json()
+            assert (
+                nw["kind"] == "command"
+                and nw["command"] == "new"
+                and nw["data"]["title"] == "空白页"
+            )
+            assert (
+                await http.post(
+                    "/api/agent/messages",
+                    json={"backend": "codex", "params": {"agent_id": aid}},
+                    headers=h_console,
+                )
+            ).json()["items"] == []
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()
+
+
+async def test_l3_2_http_mcp_pagination_drift_and_tool_filtering(paths, monkeypatch):
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+    from agent_hub.logic.tool_policy import Permissions, Settings
+
+    # Configure two MCP servers in workspace catalog.
+    ws_mcp = paths.project / ".agents" / "mcp_config.json"
+    ws_mcp.parent.mkdir(parents=True, exist_ok=True)
+    ws_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "srv_a": {"command": "echo", "args": ["a"]},
+                    "srv_b": {"command": "echo", "args": ["b"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state_dir = paths.directory / "fake_l3_2_mcp"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    script = _write_l3_2_fake_codex(paths.project / "fake_codex_mcp.py", state_dir)
+
+    bus = EventBus()
+    runner = Runner(bus, backend_factory=_bind_fake_codex(monkeypatch, paths, script))
+    store = Sessions(paths)
+    svc = Service(
+        store, confirm=lambda _m: asyncio.sleep(0, result=True), runner=runner, events=bus
+    )
+    app = http_app(svc, token="tok-mcp", write_token=False)
+    headers = {"X-Agent-Project": paths.key}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+            aid = (
+                await http.post(
+                    "/api/agent/create",
+                    json={
+                        "backend": "codex",
+                        "params": {
+                            "name": "McpAgent",
+                            "permissions": {"mcp_tools": {"srv_a": ["t_allow"]}},
+                        },
+                    },
+                    headers=headers,
+                )
+            ).json()["agent_id"]
+
+            # 1. Cold state -> live=False, zero CLI spawned.
+            r_cold = (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/mcp"}},
+                    headers=headers,
+                )
+            ).json()
+            assert r_cold["kind"] == "command" and r_cold["data"]["live"] is False
+            assert runner.pooled_for((paths.key, aid)) is None
+
+            # 2. Warm state -> paginates 2 pages and filters live_tools via mcp_catalog.allowed().
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "warm up"}},
+                    headers=headers,
+                )
+            ).status_code == 200
+            r_live = (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/mcp"}},
+                    headers=headers,
+                )
+            ).json()
+            assert r_live["data"]["live"] is True
+            by_srv = {s["name"]: s for s in r_live["data"]["servers"]}
+            assert by_srv["srv_a"]["live_tools"] == ["t_allow"]  # t_deny strictly filtered out!
+            assert by_srv["srv_b"]["live_tools"] == ["b1"]
+            assert by_srv["srv_a"]["runtime_status"] == "connected"
+
+            # Filter single server & reject unmounted server.
+            r_one = (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/mcp srv_a"}},
+                    headers=headers,
+                )
+            ).json()
+            assert [s["name"] for s in r_one["data"]["servers"]] == ["srv_a"]
+            r_bad = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/mcp missing"}},
+                headers=headers,
+            )
+            assert r_bad.status_code == 400 and r_bad.json()["error"]["code"] == "MCP_NOT_ALLOWED"
+
+            # 3. Mid-pagination drift (between page 1 and page 2): evicts stale process & falls back to static!
+            (state_dir / "mcp.log").unlink(missing_ok=True)
+            (state_dir / "arm_mcp_p1").write_text("1")
+            mcp_task = asyncio.create_task(
+                http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/mcp"}},
+                    headers=headers,
+                )
+            )
+            for _ in range(200):
+                if (state_dir / "hit_mcp_p1").exists():
+                    break
+                await asyncio.sleep(0.01)
+            assert (state_dir / "hit_mcp_p1").exists()
+
+            # Narrow global settings to drop srv_b while page 1 is in flight!
+            assert (
+                await http.post(
+                    "/api/operator/settings",
+                    json={
+                        "settings": Settings(
+                            permissions=Permissions(mcp_servers=["srv_a"])
+                        ).model_dump()
+                    },
+                    headers=headers,
+                )
+            ).status_code == 200
+            (state_dir / "go_mcp_p1").write_text("1")
+            r_drift = (await asyncio.wait_for(mcp_task, timeout=3.0)).json()
+            assert r_drift["kind"] == "command" and r_drift["data"]["live"] is False
+            assert [s["name"] for s in r_drift["data"]["servers"]] == ["srv_a"]
+            assert runner.pooled_for((paths.key, aid)) is None
+            mcp_calls = [
+                json.loads(ln)
+                for ln in (state_dir / "mcp.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert len(mcp_calls) == 1 and "cursor" not in mcp_calls[0]
+
+            # 4. Post-last-page drift (during final page wait): warm up again with both servers, tighten during page 2!
+            (state_dir / "arm_mcp_p1").unlink(missing_ok=True)
+            (state_dir / "hit_mcp_p1").unlink(missing_ok=True)
+            (state_dir / "go_mcp_p1").unlink(missing_ok=True)
+            assert (
+                await http.post(
+                    "/api/operator/settings",
+                    json={"settings": Settings().model_dump()},
+                    headers=headers,
+                )
+            ).status_code == 200
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "warm again"}},
+                    headers=headers,
+                )
+            ).status_code == 200
+            (state_dir / "arm_mcp_p2").write_text("1")
+            mcp_task2 = asyncio.create_task(
+                http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/mcp"}},
+                    headers=headers,
+                )
+            )
+            for _ in range(200):
+                if (state_dir / "hit_mcp_p2").exists():
+                    break
+                await asyncio.sleep(0.01)
+            assert (state_dir / "hit_mcp_p2").exists()
+            assert (
+                await http.post(
+                    "/api/operator/settings",
+                    json={
+                        "settings": Settings(
+                            permissions=Permissions(mcp_servers=["srv_a"])
+                        ).model_dump()
+                    },
+                    headers=headers,
+                )
+            ).status_code == 200
+            (state_dir / "go_mcp_p2").write_text("1")
+            r_drift2 = (await asyncio.wait_for(mcp_task2, timeout=3.0)).json()
+            assert r_drift2["kind"] == "command" and r_drift2["data"]["live"] is False
+            assert [s["name"] for s in r_drift2["data"]["servers"]] == ["srv_a"]
+            assert runner.pooled_for((paths.key, aid)) is None
+    finally:
+        (state_dir / "go_mcp_p1").write_text("1")
+        (state_dir / "go_mcp_p2").write_text("1")
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()
+
+
+async def test_l3_2_http_model_three_tiers_and_concurrent_mcp_restrict(paths, monkeypatch):
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    state_dir = paths.directory / "fake_l3_2_model"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    script = _write_l3_2_fake_codex(paths.project / "fake_codex_model.py", state_dir)
+
+    bus = EventBus()
+    runner = Runner(bus, backend_factory=_bind_fake_codex(monkeypatch, paths, script))
+    store = Sessions(paths)
+    svc = Service(
+        store, confirm=lambda _m: asyncio.sleep(0, result=True), runner=runner, events=bus
+    )
+    app = http_app(svc, token="tok-model", write_token=False)
+    headers = {"X-Agent-Project": paths.key}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+            aid = (
+                await http.post(
+                    "/api/agent/create",
+                    json={"backend": "codex", "params": {"name": "ModelAgent", "effort": "ultra"}},
+                    headers=headers,
+                )
+            ).json()["agent_id"]
+
+            # 1. Cold /model query: effective_source="unknown", never fakes catalog default as effective.
+            r_cold = (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/model"}},
+                    headers=headers,
+                )
+            ).json()
+            d_cold = r_cold["data"]
+            assert d_cold["mode"] == "get"
+            assert d_cold["configured_model"] is None and d_cold["configured_effort"] == "ultra"
+            assert d_cold["effective_model"] is None and d_cold["effective_effort"] is None
+            assert d_cold["effective_source"] == "unknown"
+            assert d_cold["catalog_default_model"] == "gpt-5.5"
+            assert d_cold["catalog_default_effort"] == "medium"
+
+            # 2. Warm thread: effective_source="thread_response" with verified model & effort.
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "hi"}},
+                    headers=headers,
+                )
+            ).status_code == 200
+            warm_pooled = runner.pooled_for((paths.key, aid))
+            assert warm_pooled is not None
+
+            r_warm = (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/model"}},
+                    headers=headers,
+                )
+            ).json()["data"]
+            assert r_warm["effective_source"] == "thread_response"
+            assert r_warm["effective_model"] == "gpt-5.5"
+            assert r_warm["effective_effort"] == "ultra"
+
+            # 3. Invalid model / unsupported effort -> 400 BEFORE slot/eviction (warm process stays intact!).
+            r_nf = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/model nope"}},
+                headers=headers,
+            )
+            assert r_nf.status_code == 400 and r_nf.json()["error"]["code"] == "MODEL_NOT_FOUND"
+            r_ef = await http.post(
+                "/api/agent/send",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "prompt": "/model gpt-lite ultra"},
+                },
+                headers=headers,
+            )
+            assert r_ef.status_code == 400 and r_ef.json()["error"]["code"] == "EFFORT_UNSUPPORTED"
+            assert runner.pooled_for((paths.key, aid)) is warm_pooled and warm_pooled.rpc.is_alive
+
+            # 4. Concurrent mcp.restrict while /model gpt-lite is awaiting model/list probe (D2-6):
+            #    permissions narrowed by mcp.restrict MUST NOT be overwritten, incompatible effort resets!
+            (state_dir / "arm_models").write_text("1")
+            model_task = asyncio.create_task(
+                http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "prompt": "/model gpt-lite"},
+                    },
+                    headers=headers,
+                )
+            )
+            for _ in range(200):
+                if (state_dir / "hit_models").exists():
+                    break
+                await asyncio.sleep(0.01)
+            assert (state_dir / "hit_models").exists()
+
+            r_res = await http.post(
+                "/api/mcp/restrict",
+                json={
+                    "backend": "codex",
+                    "params": {
+                        "agent_id": aid,
+                        "permissions": {"builtins": {"codex": ["web_search"]}},
+                    },
+                },
+                headers=headers,
+            )
+            assert r_res.status_code == 200, r_res.text
+
+            (state_dir / "go_models").write_text("1")
+            r_set = (await asyncio.wait_for(model_task, timeout=3.0)).json()
+            ds = r_set["data"]
+            assert ds["mode"] == "set" and ds["changed"] is True and ds["effort_reset"] is True
+            assert ds["configured_model"] == "gpt-lite" and ds["configured_effort"] is None
+            assert ds["previous_configured_effort"] == "ultra"
+            assert ds["effective_source"] == "unknown"
+            assert runner.pooled_for((paths.key, aid)) is None
+
+            saved_profile = store.agent(aid)["profile"]
+            assert saved_profile["models"]["codex"] == "gpt-lite"
+            assert saved_profile["effort"] is None
+            assert saved_profile["permissions"]["builtins"]["codex"] == ["web_search"]
+    finally:
+        (state_dir / "go_models").write_text("1")
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()
+
+
+async def test_l3_2_http_rename_order_a_then_b_with_sqlite_lock(paths, monkeypatch):
+    import sqlite3
+
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    state_dir = paths.directory / "fake_l3_2_rename"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    script = _write_l3_2_fake_codex(paths.project / "fake_codex_rename.py", state_dir)
+
+    bus = EventBus()
+    runner = Runner(
+        bus,
+        lock_retry_delays=(0.01, 0.01, 0.01),
+        backend_factory=_bind_fake_codex(monkeypatch, paths, script),
+    )
+    store = Sessions(paths)
+    svc = Service(
+        store, confirm=lambda _m: asyncio.sleep(0, result=True), runner=runner, events=bus
+    )
+    app = http_app(svc, token="tok-rename", write_token=False)
+    headers = {"X-Agent-Project": paths.key}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+            aid = (
+                await http.post(
+                    "/api/agent/create",
+                    json={"backend": "codex", "params": {"name": "RenameAgent"}},
+                    headers=headers,
+                )
+            ).json()["agent_id"]
+
+            # 1. Empty session /rename updates DB without spawning CLI.
+            r_empty = await http.post(
+                "/api/agent/send",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "prompt": "/rename 空白标题"},
+                },
+                headers=headers,
+            )
+            assert r_empty.status_code == 200
+            assert r_empty.json()["data"]["title"] == "空白标题"
+            assert runner.pooled_for((paths.key, aid)) is None
+            assert not (state_dir / "rename.log").exists()
+
+            # 2. Warm session: /rename A hits SQLite lock in Stage 3; concurrent /rename B gets 409 AGENT_BUSY!
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "bind thread"}},
+                    headers=headers,
+                )
+            ).status_code == 200
+
+            orig_rename = store.rename_session
+            lock_hit = asyncio.Event()
+            lock_mode = {"state": "block"}
+
+            def gated_rename(a_id, s_id, t):
+                if lock_mode["state"] == "block":
+                    lock_hit.set()
+                    raise sqlite3.OperationalError("database is locked")
+                if lock_mode["state"] == "always":
+                    raise sqlite3.OperationalError("database is locked")
+                return orig_rename(a_id, s_id, t)
+
+            monkeypatch.setattr(store, "rename_session", gated_rename)
+
+            task_a = asyncio.create_task(
+                http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "prompt": "/rename TitleA"},
+                    },
+                    headers=headers,
+                )
+            )
+            await asyncio.wait_for(lock_hit.wait(), timeout=2.0)
+
+            r_b_busy = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/rename TitleB"}},
+                headers=headers,
+            )
+            assert r_b_busy.status_code == 409 and r_b_busy.json()["error"]["code"] == "AGENT_BUSY"
+            names_so_far = [
+                json.loads(ln)["name"]
+                for ln in (state_dir / "rename.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert names_so_far == ["TitleA"]
+
+            # Release lock -> A finishes -> retry B succeeds -> strict A -> B order on both sides!
+            lock_mode["state"] = "open"
+            r_a = await asyncio.wait_for(task_a, timeout=2.0)
+            assert r_a.status_code == 200 and r_a.json()["data"]["title"] == "TitleA"
+            r_b = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/rename TitleB"}},
+                headers=headers,
+            )
+            assert r_b.status_code == 200 and r_b.json()["data"]["title"] == "TitleB"
+            sid = store.agent(aid)["active_session_id"]
+            assert store.session(aid, sid)["title"] == "TitleB"
+
+            # 3. Exhausted lock retries -> 503 STORAGE_UNAVAILABLE, NEVER replays thread/name/set!
+            lock_mode["state"] = "always"
+            r_c = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/rename TitleC"}},
+                headers=headers,
+            )
+            assert r_c.status_code == 503 and r_c.json()["error"]["code"] == "STORAGE_UNAVAILABLE"
+            all_names = [
+                json.loads(ln)["name"]
+                for ln in (state_dir / "rename.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert all_names == ["TitleA", "TitleB", "TitleC"]
+            assert store.session(aid, sid)["title"] == "TitleB"
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()

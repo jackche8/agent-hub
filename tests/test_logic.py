@@ -6506,3 +6506,205 @@ async def test_l3_1a_op_kind_is_turn_and_dispatch_payload():
         await runner.release_op(("p", "a2"), fork_h)
     finally:
         await runner.shutdown(grace_sec=0.2)
+
+
+def test_l3_2_legacy_db_typed_migration_fork_and_undo_boundaries(paths):
+    import sqlite3
+
+    from agent_hub.logic.sessions import Sessions
+
+    # 1. Build a legacy DB missing workspace_changed, workspace_note, source, AND inherited.
+    paths.directory.mkdir(parents=True, exist_ok=True)
+    db_path = paths.directory / "hub.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE agents(
+            agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL,
+            active_session_id TEXT NOT NULL, rewind_pid INTEGER, closed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE agent_sources(
+            agent_id TEXT PRIMARY KEY REFERENCES agents ON DELETE CASCADE, source TEXT
+        );
+        CREATE TABLE sessions(
+            session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+            title TEXT NOT NULL, thread_id TEXT UNIQUE, created_at TEXT NOT NULL
+        );
+        CREATE INDEX session_owner ON sessions(agent_id,created_at);
+        CREATE TABLE turns(
+            turn_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+            session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE, action TEXT NOT NULL,
+            prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
+            previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
+            created_at TEXT NOT NULL, finished_at TEXT
+        );
+        CREATE UNIQUE INDEX one_turn ON turns(agent_id) WHERE status='running';
+        CREATE INDEX history ON turns(session_id,created_at);
+        CREATE TABLE tool_probes(
+            server TEXT NOT NULL, spec_digest TEXT NOT NULL, has_file_tools INTEGER NOT NULL,
+            checked_at TEXT NOT NULL, PRIMARY KEY (server, spec_digest)
+        );
+        INSERT INTO agents VALUES(
+            'agt-legacy', 'Legacy', '{"backend":"codex","profile":{"name":"Legacy"}}',
+            'ses-legacy', NULL, 0, '2026-01-01T00:00:00+00:00'
+        );
+        INSERT INTO sessions VALUES(
+            'ses-legacy', 'agt-legacy', 'Old Title', 'thr-legacy', '2026-01-01T00:00:00+00:00'
+        );
+        INSERT INTO turns(
+            turn_id, agent_id, session_id, action, prompt, status, previous, native_turn, answer, trace, created_at, finished_at
+        ) VALUES(
+            'trn-legacy-1', 'agt-legacy', 'ses-legacy', 'send', 'first prompt', 'completed',
+            NULL, 'nt-1', 'first answer', '[]', '2026-01-01T00:00:01+00:00', '2026-01-01T00:00:02+00:00'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Open via Sessions(paths) -> typed migration adds inherited INTEGER NOT NULL DEFAULT 0.
+    store = Sessions(paths)
+    try:
+        cols = {
+            row["name"]: (row["type"], row["notnull"], row["dflt_value"])
+            for row in store.db.execute("PRAGMA table_info(turns)")
+        }
+        assert cols["inherited"] == ("INTEGER", 1, "0")
+        assert cols["workspace_changed"][0] == "TEXT"
+        assert cols["source"][0] == "TEXT"
+
+        msgs = store.messages("agt-legacy", "ses-legacy", None, 10, False)["items"]
+        assert len(msgs) == 1
+        assert msgs[0]["inherited"] is False
+        assert msgs[0]["rollbackable"] is True
+        assert "previous" not in msgs[0] and "native_turn" not in msgs[0]
+
+        # 2. Add Turn 2 with previous!=NULL and native_turn=NULL (D2-3 boundary!).
+        t2 = store.reserve("agt-legacy", "second prompt", "send")
+        store.finish(t2, "completed", answer="second answer", trace=[])
+
+        msgs2 = store.messages("agt-legacy", "ses-legacy", None, 10, False)["items"]
+        assert [m["rollbackable"] for m in msgs2] == [True, False]
+        assert store.last_turn("agt-legacy", "ses-legacy")["rollbackable"] is False  # type: ignore[index]
+
+        # Default /undo (N=1) is unavailable; /undo picks Turn 2 -> ROLLBACK_UNAVAILABLE; /undo 2 picks Turn 1 -> OK!
+        undo_ok, undo_reason = store.default_undo_state("agt-legacy", "ses-legacy")
+        assert undo_ok is False and undo_reason and "/undo N" in undo_reason
+        assert store.nth_last_rollback_turn("agt-legacy", "ses-legacy", 1) == t2
+        with pytest.raises(HubError) as exc_u1:
+            store.rollback_target("agt-legacy", t2)
+        assert exc_u1.value.code == "ROLLBACK_UNAVAILABLE"
+        assert store.nth_last_rollback_turn("agt-legacy", "ses-legacy", 2) == "trn-legacy-1"
+        assert store.rollback_target("agt-legacy", "trn-legacy-1")["turn_id"] == "trn-legacy-1"
+
+        # 3. Fork copies completed turns as inherited=1, previous=NULL, native_turn=NULL (read-only).
+        forked = store.fork_session("agt-legacy", "ses-legacy", "thr-forked-1", title="分支测试")
+        assert forked["copied_turns"] == 2 and forked["parent_session_id"] == "ses-legacy"
+        fsid = forked["session_id"]
+        assert store.agent("agt-legacy")["active_session_id"] == fsid
+
+        fmsgs = store.messages("agt-legacy", fsid, None, 10, False)["items"]
+        assert len(fmsgs) == 2
+        assert all(m["inherited"] is True and m["rollbackable"] is False for m in fmsgs)
+        f_ok, f_reason = store.default_undo_state("agt-legacy", fsid)
+        assert f_ok is False and f_reason and "只读" in f_reason
+        with pytest.raises(HubError) as exc_inh:
+            store.rollback_target("agt-legacy", fmsgs[0]["turn_id"])
+        assert exc_inh.value.code == "ROLLBACK_UNAVAILABLE"
+        with pytest.raises(HubError) as exc_nth0:
+            store.nth_last_rollback_turn("agt-legacy", fsid, 1)
+        assert exc_nth0.value.code == "ROLLBACK_UNAVAILABLE"
+
+        # Add 1 new turn on forked branch -> N=1 allowed, N=2 blocked from crossing into inherited!
+        t_new = store.reserve("agt-legacy", "on fork", "review")
+        store.bind_turn(t_new, "nt-fork-1")
+        store.finish(t_new, "completed", answer="reviewed", trace=[])
+        assert store.default_undo_state("agt-legacy", fsid) == (True, None)
+        assert store.nth_last_rollback_turn("agt-legacy", fsid, 1) == t_new
+        assert store.rollback_target("agt-legacy", t_new)["turn_id"] == t_new
+        with pytest.raises(HubError) as exc_cross:
+            store.nth_last_rollback_turn("agt-legacy", fsid, 2)
+        assert exc_cross.value.code == "ROLLBACK_UNAVAILABLE"
+
+        # AGY turns are never rollbackable.
+        agy = store.create("Agy", {"backend": "agy"})
+        t_agy = store.reserve(agy["agent_id"], "hi", "send")
+        store.finish(t_agy, "completed", answer="ok", trace=[])
+        assert store.turn(agy["agent_id"], t_agy)["rollbackable"] is False
+    finally:
+        store.close()
+
+
+async def test_l3_2_codex_fork_rename_and_mcp_status_protocol(paths):
+    import sys
+
+    from agent_hub.logic.backends.codex import Codex, ThreadInfo
+    from agent_hub.logic.backends.rpc import Rpc
+    from agent_hub.logic.tool_policy import Plan
+
+    driver = paths.project / "fake_codex_l3_2_proto.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "cwd = os.getcwd()",
+                "def emit(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    mid, m, p = msg.get('id'), msg.get('method'), msg.get('params') or {}",
+                "    if m == 'initialize':",
+                "        emit({'id': mid, 'result': {}})",
+                "    elif m == 'thread/fork':",
+                "        assert p.get('excludeTurns') is True and 'beforeTurnId' not in p",
+                "        new_id = 'thr-same' if p.get('threadId') == 'thr-same' else 'thr-fork-99'",
+                "        emit({'id': mid, 'result': {",
+                "            'thread': {'id': new_id, 'turns': []},",
+                "            'model': 'gpt-5.5', 'reasoningEffort': 'high',",
+                "            'sandbox': {'type': 'readOnly'}, 'cwd': cwd,",
+                "        }})",
+                "    elif m == 'thread/name/set':",
+                "        emit({'id': mid, 'result': {'echo': p}})",
+                "    elif m == 'mcpServerStatus/list':",
+                "        if not p.get('cursor'):",
+                "            emit({'id': mid, 'result': {",
+                "                'data': [{'name': 's1', 'tools': {'a': {}}, 'runtimeStatus': 'connected', 'authStatus': 'unsupported', 'toolsError': None}],",
+                "                'nextCursor': 'c2',",
+                "            }})",
+                "        else:",
+                "            emit({'id': mid, 'result': {",
+                "                'data': [{'name': 's2', 'tools': {'b': {}}, 'runtimeStatus': 'failed', 'authStatus': 'notLoggedIn', 'toolsError': 'boom'}],",
+                "            }})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    codex = Codex(paths, "agt-p2")
+    profile, _ = codex.prepare_home()
+    env = codex._env_for(profile)
+    plan = Plan(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5.5",
+        effort="high",
+        native=[],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+    async with Rpc([sys.executable, str(driver)], str(paths.project), env, resident=True) as cli:
+        info = await codex.fork_thread(cli, plan, "thr-1")
+        assert info == ThreadInfo(thread_id="thr-fork-99", model="gpt-5.5", reasoning_effort="high")
+
+        with pytest.raises(HubError) as exc_same:
+            await codex.fork_thread(cli, plan, "thr-same")
+        assert exc_same.value.code == "THREAD_MISMATCH"
+
+        await codex.rename_thread(cli, "thr-1", "Renamed Session")
+
+        statuses = await codex.mcp_status(cli, "thr-1")
+        assert [s["name"] for s in statuses] == ["s1", "s2"]
+        assert statuses[0]["runtimeStatus"] == "connected"
+        assert statuses[1]["toolsError"] == "boom"

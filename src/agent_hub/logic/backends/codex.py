@@ -3,7 +3,7 @@
 import asyncio
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -617,6 +617,41 @@ class Codex(Backend):
         async with self.connect() as conn:
             return await _query(conn)
 
+    def _parse_thread_response(
+        self,
+        response: Object,
+        *,
+        sandbox: str,
+        previous: str | None = None,
+        before: str | None = None,
+        expect_new_id: bool = False,
+    ) -> ThreadInfo:
+        thread = response["thread"]
+        tid = thread.get("id")
+        if not isinstance(tid, str) or not tid:
+            raise HubError("THREAD_MISMATCH", "Codex 返回不符预期的会话")
+        if expect_new_id:
+            if previous and tid == previous:
+                raise HubError("THREAD_MISMATCH", "Codex 分叉未返回新的会话 ID")
+        elif previous and ((tid == previous) == bool(before)):
+            raise HubError("THREAD_MISMATCH", "Codex 返回不符预期的会话")
+        if before and any(t.get("id") == before for t in thread.get("turns", [])):
+            raise HubError(
+                "ROLLBACK_UNAVAILABLE", "Codex 未排除指定回合，请更新支持 beforeTurnId 的 CLI"
+            )
+        expected = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[sandbox]
+        if response.get("sandbox", {}).get("type") != expected:
+            raise HubError("SANDBOX_MISMATCH", "Codex 未应用要求的沙盒")
+        if response.get("cwd") and Path(response["cwd"]).resolve() != self.paths.project:
+            raise HubError("PROJECT_SCOPE", "Codex 返回其他项目目录")
+        model = response.get("model")
+        effort = response.get("reasoningEffort")
+        return ThreadInfo(
+            thread_id=tid,
+            model=model if isinstance(model, str) and model else None,
+            reasoning_effort=effort if isinstance(effort, str) and effort else None,
+        )
+
     async def thread(
         self,
         cli: Rpc,
@@ -638,26 +673,56 @@ class Codex(Backend):
         elif ephemeral:
             params["ephemeral"] = True
         response = await cli.request(method, params)
-        thread = response["thread"]
-        tid = thread.get("id")
-        if not tid or (previous and ((tid == previous) == bool(before))):
-            raise HubError("THREAD_MISMATCH", "Codex 返回不符预期的会话")
-        if before and any(t.get("id") == before for t in thread.get("turns", [])):
-            raise HubError(
-                "ROLLBACK_UNAVAILABLE", "Codex 未排除指定回合，请更新支持 beforeTurnId 的 CLI"
-            )
-        expected = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[params["sandbox"]]
-        if response.get("sandbox", {}).get("type") != expected:
-            raise HubError("SANDBOX_MISMATCH", "Codex 未应用要求的沙盒")
-        if response.get("cwd") and Path(response["cwd"]).resolve() != self.paths.project:
-            raise HubError("PROJECT_SCOPE", "Codex 返回其他项目目录")
-        model = response.get("model")
-        effort = response.get("reasoningEffort")
-        return ThreadInfo(
-            thread_id=tid,
-            model=model if isinstance(model, str) and model else None,
-            reasoning_effort=effort if isinstance(effort, str) and effort else None,
+        return self._parse_thread_response(
+            response, sandbox=params["sandbox"], previous=previous, before=before
         )
+
+    def start_fork_thread(self, cli: Rpc, plan: Plan, previous: str) -> Awaitable[Object]:
+        """Synchronously send full thread/fork (excludeTurns=True) in the current event-loop tick."""
+        params = plan.codex_params()
+        params["cwd"] = str(self.paths.project)
+        params.update(threadId=previous, excludeTurns=True)
+        return cli.start_request("thread/fork", params, timeout=30)
+
+    def parse_fork_response(self, plan: Plan, previous: str, response: Object) -> ThreadInfo:
+        sandbox = plan.codex_params()["sandbox"]
+        return self._parse_thread_response(
+            response, sandbox=sandbox, previous=previous, expect_new_id=True
+        )
+
+    async def fork_thread(self, cli: Rpc, plan: Plan, previous: str) -> ThreadInfo:
+        """Fork an entire Codex thread with excludeTurns=True and validate sandbox/cwd/new ID."""
+        pending = self.start_fork_thread(cli, plan, previous)
+        return self.parse_fork_response(plan, previous, await pending)
+
+    def start_rename_thread(self, cli: Rpc, thread_id: str, name: str) -> Awaitable[Object]:
+        """Synchronously send thread/name/set in the current event-loop tick."""
+        return cli.start_request(
+            "thread/name/set", {"threadId": thread_id, "name": name}, timeout=30
+        )
+
+    async def rename_thread(self, cli: Rpc, thread_id: str, name: str) -> None:
+        await self.start_rename_thread(cli, thread_id, name)
+
+    def start_mcp_status_page(
+        self, cli: Rpc, thread_id: str, cursor: str | None = None
+    ) -> Awaitable[Object]:
+        """Synchronously send one page of mcpServerStatus/list in the current event-loop tick."""
+        params: Object = {"threadId": thread_id}
+        if cursor:
+            params["cursor"] = cursor
+        return cli.start_request("mcpServerStatus/list", params, timeout=30)
+
+    async def mcp_status(self, cli: Rpc, thread_id: str) -> list[Object]:
+        """Paginate mcpServerStatus/list over an existing Rpc and return raw server status entries."""
+        cursor: str | None = None
+        entries: list[Object] = []
+        while True:
+            page = await self.start_mcp_status_page(cli, thread_id, cursor)
+            entries.extend(item for item in page.get("data", []) if isinstance(item, dict))
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return entries
 
     async def open_thread(
         self,

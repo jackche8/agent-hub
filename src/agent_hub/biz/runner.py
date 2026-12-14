@@ -982,21 +982,20 @@ class Runner:
             sid = agent.get("active_session_id")
             has_thread = False
             undo_available = False
+            undo_reason: str | None = None
             try:
                 if sid:
                     sess = store.session(aid, sid)
                     has_thread = bool(sess.get("thread_id"))
-                    last = store.last_turn(aid, sid)
-                    undo_available = (
-                        last is not None
-                        and last.get("action") in ("send", "review")
-                        and not bool(last.get("inherited", 0))
-                        and (last.get("previous") is None or last.get("native_turn") is not None)
-                    )
+                    undo_available, undo_reason = store.default_undo_state(aid, sid)
             except (sqlite3.Error, HubError, OSError):
                 continue
             cmds = [
-                *codex_builtin_commands(has_thread=has_thread, undo_available=undo_available),
+                *codex_builtin_commands(
+                    has_thread=has_thread,
+                    undo_available=undo_available,
+                    undo_reason=undo_reason,
+                ),
                 *skill_items,
             ]
             self.events.publish(
@@ -2091,7 +2090,11 @@ class Runner:
             if pooled is None or not native_sid:
                 return None
             backend = self._backend_factory(store, agent["backend"], agent_id)
-            plan = self._plan_compiler(store, agent)
+            try:
+                plan = self._plan_compiler(store, agent)
+            except HubError:
+                await self._close_pooled_while_owned(slot, handle, target=pooled)
+                return None
             desired_config = backend.launch_config(plan, native_sid)
             if not pooled.is_reusable(desired_config, native_sid):
                 return None
@@ -2105,7 +2108,11 @@ class Runner:
                     return None
                 fresh_agent = store.agent(agent_id, idle=True)
                 fresh_session = store.session(agent_id, fresh_agent["active_session_id"])
-                fresh_plan = self._plan_compiler(store, fresh_agent)
+                try:
+                    fresh_plan = self._plan_compiler(store, fresh_agent)
+                except HubError:
+                    drifted = True
+                    return None
                 fresh_config = backend.launch_config(fresh_plan, fresh_session["thread_id"])
                 if not pooled.is_reusable(fresh_config, fresh_session["thread_id"]):
                     drifted = True

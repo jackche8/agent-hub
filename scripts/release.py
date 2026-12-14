@@ -13,6 +13,7 @@ fixed, non-editable copy of one commit. Development and tests use the editable
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -26,7 +27,8 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -236,22 +238,20 @@ def is_legacy_worker(cmdline: tuple[str, ...], data_dir: Path) -> bool:
     return False
 
 
-def fingerprint_matches(expected: ProcInfo, current: ProcInfo | None) -> bool:
-    """Strict (pid, starttime, cmdline) identity check preventing PID-reuse collateral kills."""
-    if current is None or current.state == "Z":
-        return False
-    return (
-        current.pid == expected.pid
-        and current.starttime == expected.starttime
-        and current.cmdline == expected.cmdline
-    )
-
-
 def process_still_alive(expected: ProcInfo, current: ProcInfo | None) -> bool:
     """Liveness check by (pid, starttime) only so exec/cmdline mutation is never misjudged as exited."""
     if current is None or current.state == "Z":
         return False
     return current.pid == expected.pid and current.starttime == expected.starttime
+
+
+def fingerprint_matches(expected: ProcInfo, current: ProcInfo | None) -> bool:
+    """Strict (pid, starttime, cmdline) identity check preventing PID-reuse collateral kills."""
+    return (
+        process_still_alive(expected, current)
+        and current is not None
+        and current.cmdline == expected.cmdline
+    )
 
 
 def _partition_alive_tracked(
@@ -272,60 +272,13 @@ def _partition_alive_tracked(
     return matched, mutated
 
 
-def discover_worker_tree(
-    proc_root: Path, data_dir: Path
-) -> tuple[list[int], dict[int, ProcInfo], set[int]]:
-    """Find legacy workers for data_dir, recursively collect ALL descendants and owned PGIDs.
-
-    Because both L1 worker (jobs.py) and Rpc (rpc.py) spawn children with start_new_session=True,
-    CLI descendants lead their own process groups outside the worker's group (R5-1).
-    We therefore traverse /proc/*/stat ppid->children recursively AND gather owned PGIDs
-    whose leader is itself confirmed in `tracked`.
-    """
-    all_procs = scan_all_procs(proc_root)
-    roots = sorted(
-        pid for pid, info in all_procs.items() if is_legacy_worker(info.cmdline, data_dir)
-    )
-    if not roots:
-        return [], {}, set()
-
-    children_by_ppid: dict[int, list[int]] = {}
-    members_by_pgid: dict[int, list[int]] = {}
-    for pid, info in all_procs.items():
-        children_by_ppid.setdefault(info.ppid, []).append(pid)
-        members_by_pgid.setdefault(info.pgid, []).append(pid)
-
-    tracked: dict[int, ProcInfo] = {}
-    queue: deque[int] = deque(roots)
-    while queue:
-        pid = queue.popleft()
-        if pid in tracked:
-            continue
-        info = all_procs.get(pid)
-        if info is None:
-            continue
-        tracked[pid] = info
-        for child_pid in children_by_ppid.get(pid, ()):
-            if child_pid not in tracked:
-                queue.append(child_pid)
-        # If this tracked process leads its own process group, also include any group member
-        # (catches reparented descendants still residing in this owned PGID).
-        if info.pgid == pid:
-            for member_pid in members_by_pgid.get(pid, ()):
-                if member_pid not in tracked:
-                    queue.append(member_pid)
-
-    owned_pgids = {info.pgid for info in tracked.values() if info.pgid in tracked}
-    return roots, tracked, owned_pgids
-
-
 def _expand_tracked_tree(
     proc_root: Path,
     data_dir: Path,
     tracked: dict[int, ProcInfo],
     owned_pgids: set[int],
 ) -> list[int]:
-    """Absorb any newly forked descendants of still-matched tracked PIDs or new legacy workers."""
+    """Absorb any newly forked descendants of still-living tracked PIDs or new legacy workers."""
     all_procs = scan_all_procs(proc_root)
     children_by_ppid: dict[int, list[int]] = {}
     members_by_pgid: dict[int, list[int]] = {}
@@ -333,14 +286,19 @@ def _expand_tracked_tree(
         children_by_ppid.setdefault(info.ppid, []).append(pid)
         members_by_pgid.setdefault(info.pgid, []).append(pid)
 
-    seeds: list[int] = []
-    for pid, exp in list(tracked.items()):
-        cur = all_procs.get(pid)
-        if process_still_alive(exp, cur):
-            seeds.append(pid)
-    for pid, info in all_procs.items():
-        if pid not in tracked and is_legacy_worker(info.cmdline, data_dir):
-            seeds.append(pid)
+    seeds: list[int] = [
+        pid for pid, exp in list(tracked.items()) if process_still_alive(exp, all_procs.get(pid))
+    ]
+    for pgid in list(owned_pgids):
+        exp = tracked.get(pgid)
+        cur = all_procs.get(pgid)
+        if exp is not None and (cur is None or process_still_alive(exp, cur)):
+            seeds.extend(m for m in members_by_pgid.get(pgid, ()) if m not in tracked)
+    seeds.extend(
+        pid
+        for pid, info in all_procs.items()
+        if pid not in tracked and is_legacy_worker(info.cmdline, data_dir)
+    )
 
     newly_added: list[int] = []
     queue: deque[int] = deque(seeds)
@@ -364,7 +322,23 @@ def _expand_tracked_tree(
             for member_pid in members_by_pgid.get(pid, ()):
                 if member_pid not in visited:
                     queue.append(member_pid)
+    owned_pgids.update(info.pgid for info in tracked.values() if info.pgid in tracked)
     return newly_added
+
+
+def discover_worker_tree(
+    proc_root: Path, data_dir: Path
+) -> tuple[list[int], dict[int, ProcInfo], set[int]]:
+    """Find legacy workers for data_dir, recursively collect ALL descendants and owned PGIDs.
+
+    Because both L1 worker (jobs.py) and Rpc (rpc.py) spawn children with start_new_session=True,
+    CLI descendants lead their own process groups outside the worker's group (R5-1).
+    """
+    tracked: dict[int, ProcInfo] = {}
+    owned_pgids: set[int] = set()
+    _expand_tracked_tree(proc_root, data_dir, tracked, owned_pgids)
+    roots = sorted(pid for pid, info in tracked.items() if is_legacy_worker(info.cmdline, data_dir))
+    return roots, tracked, owned_pgids
 
 
 def _signal_verified_targets(
@@ -381,51 +355,24 @@ def _signal_verified_targets(
         if only_pids is not None
         else sorted(owned_pgids)
     )
+    _, mutated = _partition_alive_tracked(env.proc_root, tracked)
+    mutated_pgids = {tracked[pid].pgid for pid in mutated}
     for pgid in target_pgids:
         expected = tracked.get(pgid)
-        if expected is None:
+        if expected is None or pgid in mutated_pgids:
             continue
-        current = read_proc(env.proc_root, pgid)
-        if not fingerprint_matches(expected, current):
+        if not fingerprint_matches(expected, read_proc(env.proc_root, pgid)):
             continue
-        # Refuse group-wide signal if any tracked member in this PGID mutated its cmdline;
-        # individual matched members are still signaled below.
-        group_has_mutated = any(
-            p.pgid == pgid
-            and (
-                (mcur := read_proc(env.proc_root, mpid)) is not None
-                and process_still_alive(p, mcur)
-                and not fingerprint_matches(p, mcur)
-            )
-            for mpid, p in tracked.items()
-        )
-        if group_has_mutated:
-            continue
-        try:
+        with suppress(ProcessLookupError):
             env.kill_pgid(pgid, sig)
-        except ProcessLookupError:
-            pass
 
     target_pids = sorted(only_pids) if only_pids is not None else sorted(tracked)
     for pid in target_pids:
         expected = tracked.get(pid)
-        if expected is None:
+        if expected is None or not fingerprint_matches(expected, read_proc(env.proc_root, pid)):
             continue
-        current = read_proc(env.proc_root, pid)
-        if not fingerprint_matches(expected, current):
-            continue
-        try:
+        with suppress(ProcessLookupError):
             env.kill_pid(pid, sig)
-        except ProcessLookupError:
-            pass
-
-
-def _alive_tracked_pids(proc_root: Path, tracked: dict[int, ProcInfo]) -> list[int]:
-    return sorted(
-        pid
-        for pid, expected in tracked.items()
-        if process_still_alive(expected, read_proc(proc_root, pid))
-    )
 
 
 def _read_proc_environ(proc_root: Path, pid: int) -> dict[str, str] | None:
@@ -450,15 +397,24 @@ def _read_unit_property(env: ReleaseEnv, prop: str) -> str | None:
     return val or None
 
 
-def _read_systemd_main_pid(env: ReleaseEnv) -> int | None:
-    raw = _read_unit_property(env, "MainPID")
-    if not raw:
+def _read_systemd_main_pid(env: ReleaseEnv, *, strict: bool = False) -> int | None:
+    res = env.cmd(["systemctl", "--user", "show", "-p", "MainPID", "--value", env.service])
+    if res.returncode != 0:
+        if strict:
+            raise ReleaseError(f"无法读取 {env.service} 的 MainPID：{res.stderr.strip()}")
         return None
+    raw = res.stdout.strip()
     try:
         pid = int(raw)
-    except ValueError:
+    except ValueError as exc:
+        if strict:
+            raise ReleaseError(f"非法的 MainPID 输出：{raw!r}") from exc
         return None
-    return pid if pid > 0 else None
+    if pid <= 0:
+        if strict:
+            raise ReleaseError(f"{env.service} 的 MainPID={pid} 无效，拒绝迁移。")
+        return None
+    return pid
 
 
 def _extract_service_home(env: ReleaseEnv, main_pid: int) -> str | None:
@@ -559,15 +515,8 @@ def verify_port_ownership(env: ReleaseEnv) -> tuple[int, tuple[str, ...]]:
             f"{env.service} 未处于 active 状态（{detail or 'inactive'}），拒绝迁移。"
         )
 
-    pid_res = env.cmd(["systemctl", "--user", "show", "-p", "MainPID", "--value", env.service])
-    if pid_res.returncode != 0:
-        raise ReleaseError(f"无法读取 {env.service} 的 MainPID：{pid_res.stderr.strip()}")
-    try:
-        main_pid = int(pid_res.stdout.strip())
-    except ValueError as exc:
-        raise ReleaseError(f"非法的 MainPID 输出：{pid_res.stdout.strip()!r}") from exc
-    if main_pid <= 0:
-        raise ReleaseError(f"{env.service} 的 MainPID={main_pid} 无效，拒绝迁移。")
+    main_pid = _read_systemd_main_pid(env, strict=True)
+    assert main_pid is not None
 
     proc_info = read_proc(env.proc_root, main_pid)
     if proc_info is None or proc_info.state == "Z":
@@ -875,10 +824,28 @@ def _converge_legacy_workers(
     *,
     force: bool,
     wait_timeout: float,
+    initial: tuple[list[int], dict[int, ProcInfo], set[int]] | None = None,
 ) -> None:
-    roots, tracked, owned_pgids = discover_worker_tree(env.proc_root, env.data_dir)
-    if not roots and not tracked:
-        print("未发现存量旧 worker 进程。", file=env.out)
+    if initial is None:
+        roots, tracked, owned_pgids = discover_worker_tree(env.proc_root, env.data_dir)
+    else:
+        pre_roots, pre_tracked, pre_pgids = initial
+        tracked = dict(pre_tracked)
+        owned_pgids = set(pre_pgids)
+        _expand_tracked_tree(env.proc_root, env.data_dir, tracked, owned_pgids)
+        roots = sorted(
+            set(pre_roots)
+            | {pid for pid, info in tracked.items() if is_legacy_worker(info.cmdline, env.data_dir)}
+        )
+
+    matched_alive, mutated_alive = _partition_alive_tracked(env.proc_root, tracked)
+    if not matched_alive and not mutated_alive:
+        msg = (
+            "未发现存量旧 worker 进程。"
+            if not tracked
+            else "存量旧 worker 及后代在安装期间已全部退出。"
+        )
+        print(msg, file=env.out)
         return
 
     if not force:
@@ -946,6 +913,7 @@ def _converge_legacy_workers(
     # Hard-gate full recheck: refuse to start new service if ANY tracked process (matched or mutated) or legacy worker remains.
     recheck_deadline = env.clock() + env.recheck_timeout_sec
     while True:
+        _expand_tracked_tree(env.proc_root, env.data_dir, tracked, owned_pgids)
         matched_left, mutated_left = _partition_alive_tracked(env.proc_root, tracked)
         fresh_roots, _, _ = discover_worker_tree(env.proc_root, env.data_dir)
         if not matched_left and not mutated_left and not fresh_roots:
@@ -1009,7 +977,12 @@ def _run_migrate_l1(
     where = _install_commit(env, commit)
     print(f"已发布 {commit[:9]} → {where}（worker.py 迁移桩已生效）", file=env.out)
 
-    _converge_legacy_workers(env, force=force, wait_timeout=wait_timeout)
+    _converge_legacy_workers(
+        env,
+        force=force,
+        wait_timeout=wait_timeout,
+        initial=(roots, tracked, owned_pgids),
+    )
 
     if restart:
         health = _restart_and_verify_health(
@@ -1288,6 +1261,36 @@ def _run_regular_l2(
                 print("已自动恢复接单（draining=false 已核实）。", file=env.err)
 
 
+@contextmanager
+def _release_lock(env: ReleaseEnv) -> Iterator[None]:
+    """Serialize non-dry-run releases targeting the same data_dir via non-blocking flock."""
+    target_dir = _resolve_path_safe(str(env.data_dir)) or env.data_dir
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = target_dir / "release.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            holder = ""
+            with suppress(OSError):
+                holder = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+            detail = f"（持有者：{holder}）" if holder else ""
+            raise ReleaseError(
+                f"已有另一发布进程持有锁 {lock_path}{detail}，拒绝并发发布以免互相干扰排空状态；请等待当前发布结束后重试。"
+            ) from exc
+        with suppress(OSError):
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"pid={os.getpid()} port={env.port}\n".encode())
+        yield
+    finally:
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with suppress(OSError):
+            os.close(fd)
+
+
 def execute_release(
     env: ReleaseEnv,
     *,
@@ -1302,8 +1305,9 @@ def execute_release(
     if rev == "HEAD" and env.git("status", "--porcelain", "--untracked-files=no"):
         print("注意：工作区有未提交改动，发布的是已提交的 HEAD。", file=env.err)
 
-    if migrate_l1:
-        return _run_migrate_l1(
+    runner = _run_migrate_l1 if migrate_l1 else _run_regular_l2
+    with nullcontext() if dry_run else _release_lock(env):
+        return runner(
             env,
             commit,
             restart=restart,
@@ -1311,14 +1315,6 @@ def execute_release(
             dry_run=dry_run,
             wait_timeout=wait_timeout,
         )
-    return _run_regular_l2(
-        env,
-        commit,
-        restart=restart,
-        force=force,
-        dry_run=dry_run,
-        wait_timeout=wait_timeout,
-    )
 
 
 def build_parser() -> argparse.ArgumentParser:

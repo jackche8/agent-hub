@@ -641,6 +641,12 @@ def test_migrate_l1_port_ownership_validation(tmp_path):
     with pytest.raises(ReleaseError, match="不属于生产 venv"):
         release.verify_port_ownership(make_env("active", "5502", ss_5502))
 
+    # Invalid / zero MainPID rejected by strict _read_systemd_main_pid
+    with pytest.raises(ReleaseError, match="无效"):
+        release.verify_port_ownership(make_env("active", "0", good_ss))
+    with pytest.raises(ReleaseError, match="非法的 MainPID"):
+        release.verify_port_ownership(make_env("active", "not-a-pid", good_ss))
+
 
 def test_migrate_l1_two_layer_independent_pgid_force_convergence_and_dry_run(tmp_path):
     """R4-4 + R5-1: real 2-layer start_new_session worker -> CLI -> grandchild; --dry-run sends 0 signals; --force kills all layers and ignores other data_dir."""
@@ -2110,4 +2116,362 @@ def test_f1_6_cmdline_mutated_survivor_not_killed_and_refuses_restart(tmp_path):
     assert ("killpg", 63001, signal.SIGKILL) not in sent_grp
     assert ("kill", 63001, signal.SIGKILL) in sent_grp
     assert not any(t == 63002 for _, t, _ in sent_grp)
-    assert release._alive_tracked_pids(step3a_proc, tracked_3a) == [63001, 63002]
+    assert release._partition_alive_tracked(step3a_proc, tracked_3a) == ([63001], [63002])
+
+
+def test_f2_4_migrate_l1_kills_orphaned_cli_after_worker_exits_during_install(tmp_path):
+    """F2-4: real 2-layer independent-PGID process tree; worker exits DURING install leaving orphaned CLI+grandchild.
+    Migration MUST keep pre-install fingerprints, expand, converge orphaned CLI before restart (3B), and refuse restart on 3A timeout."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    data_dir = tmp_path / "state"
+    data_dir.mkdir()
+    prod_venv = tmp_path / "prod_venv"
+    (prod_venv / "bin").mkdir(parents=True)
+    (prod_venv / "bin/python").symlink_to(Path(sys.executable))
+
+    fake_serve = subprocess.Popen(
+        [
+            str(prod_venv / "bin/python"),
+            "-c",
+            "import time; time.sleep(60)",
+            "agent-hub",
+            "serve",
+            "--data-dir",
+            str(data_dir),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    md = tmp_path / "m_orphan"
+    worker = _spawn_fake_l1_worker(
+        tmp_path,
+        project=project,
+        data_dir=data_dir,
+        marker_dir=md,
+        ignore_sigterm=True,
+        spawn_two_layer_cli=True,
+    )
+    all_pids: list[int] = [fake_serve.pid, worker.pid]
+    try:
+        w_pid, w_pgid = map(int, _wait_file(md / "worker.pid").split(","))
+        c_pid, c_pgid = map(int, _wait_file(md / "cli.pid").split(","))
+        g_pid, g_pgid = map(int, _wait_file(md / "grandchild.pid").split(","))
+        all_pids.extend([c_pid, g_pid])
+        assert w_pid == w_pgid and c_pid == c_pgid and c_pgid != w_pgid and g_pgid == c_pgid
+
+        order: list[str] = []
+        restarted = [False]
+        target_commit = "f240011223344556677889900aabbccddeeff001"
+
+        def fake_cmd(argv: list[str]):
+            if argv[0] == "git":
+                return _cp(stdout=f"{target_commit}\n" if "rev-parse" in argv else "")
+            if argv == ["systemctl", "--user", "is-active", "agent-hub.service"]:
+                return _cp(stdout="active\n")
+            if argv == [
+                "systemctl",
+                "--user",
+                "show",
+                "-p",
+                "MainPID",
+                "--value",
+                "agent-hub.service",
+            ]:
+                return _cp(stdout=f"{fake_serve.pid}\n")
+            if argv == ["ss", "-ltnp", "sport = :49240"]:
+                return _cp(
+                    stdout=f'LISTEN 0 128 127.0.0.1:49240 0.0.0.0:* users:(("python",pid={fake_serve.pid},fd=3))\n'
+                )
+            if argv == ["systemctl", "--user", "restart", "agent-hub.service"]:
+                # At restart time, orphaned CLI and grandchild MUST already be dead!
+                assert not _pid_alive(c_pid), "Orphaned CLI was still alive when restart ran!"
+                assert not _pid_alive(g_pid), (
+                    "Orphaned grandchild was still alive when restart ran!"
+                )
+                order.append("restart")
+                restarted[0] = True
+                return _cp()
+            raise AssertionError(argv)
+
+        def fake_http(_m: str, url: str, _h: dict[str, str] | None, _t: float):
+            if url.endswith("/api/health"):
+                if not restarted[0]:
+                    return 404, None
+                return 200, {
+                    "status": "ok",
+                    "draining": False,
+                    "active_ops": 0,
+                    "pending_finishes": 0,
+                    "version": "0.1.0",
+                    "commit": target_commit,
+                    "boot_id": "boot-f24-new",
+                    "pid": fake_serve.pid + 10000,
+                }
+            raise AssertionError(url)
+
+        def install_while_worker_exits(_c: str, _r: Path, venv: Path) -> str:
+            order.append("install")
+            # Worker dies during install, leaving independent-PGID CLI + grandchild reparented to PID 1!
+            os.kill(w_pid, signal.SIGKILL)
+            worker.wait(timeout=3)
+            assert not _pid_alive(w_pid)
+            assert _pid_alive(c_pid) and _pid_alive(g_pid)
+            # Confirm a fresh root scan sees 0 workers (proving pre-install fingerprints are essential).
+            fresh_roots, _, _ = release.discover_worker_tree(Path("/proc"), data_dir)
+            assert fresh_roots == []
+            return str(venv / "pkg")
+
+        def real_kill_pgid(pgid: int, sig: int) -> None:
+            order.append(f"killpg:{pgid}:{sig}")
+            os.killpg(pgid, sig)
+
+        def real_kill_pid(pid: int, sig: int) -> None:
+            order.append(f"kill:{pid}:{sig}")
+            os.kill(pid, sig)
+
+        env = ReleaseEnv(
+            root=tmp_path,
+            prod_venv=prod_venv,
+            data_dir=data_dir,
+            port=49240,
+            run_cmd=fake_cmd,
+            http_request=fake_http,
+            install_fn=install_while_worker_exits,
+            kill_pid=real_kill_pid,
+            kill_pgid=real_kill_pgid,
+            sigterm_grace_sec=0.35,
+            recheck_timeout_sec=3.0,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        rc = release.execute_release(env, migrate_l1=True, force=True, restart=True)
+        assert rc == 0
+        assert not _pid_alive(c_pid)
+        assert not _pid_alive(g_pid)
+        assert order[0] == "install" and order[-1] == "restart"
+        assert f"killpg:{c_pgid}:{int(signal.SIGTERM)}" in order
+        assert f"killpg:{c_pgid}:{int(signal.SIGKILL)}" in order
+
+        # Also verify Step 3A (force=False) refuses to proceed if worker exits during install leaving orphaned CLI!
+        md2 = tmp_path / "m_orphan_3a"
+        worker2 = _spawn_fake_l1_worker(
+            tmp_path,
+            project=project,
+            data_dir=data_dir,
+            marker_dir=md2,
+            ignore_sigterm=True,
+            spawn_two_layer_cli=True,
+        )
+        all_pids.append(worker2.pid)
+        w2_pid, _ = map(int, _wait_file(md2 / "worker.pid").split(","))
+        c2_pid, _ = map(int, _wait_file(md2 / "cli.pid").split(","))
+        g2_pid, _ = map(int, _wait_file(md2 / "grandchild.pid").split(","))
+        all_pids.extend([c2_pid, g2_pid])
+
+        restarted[0] = False
+
+        def install_kills_worker2(_c: str, _r: Path, venv: Path) -> str:
+            os.kill(w2_pid, signal.SIGKILL)
+            worker2.wait(timeout=3)
+            return str(venv / "pkg")
+
+        env_3a = ReleaseEnv(
+            root=tmp_path,
+            prod_venv=prod_venv,
+            data_dir=data_dir,
+            port=49240,
+            run_cmd=fake_cmd,
+            http_request=fake_http,
+            install_fn=install_kills_worker2,
+            poll_interval_sec=0.05,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        with pytest.raises(ReleaseError) as exc_3a:
+            release.execute_release(
+                env_3a, migrate_l1=True, force=False, restart=True, wait_timeout=0.2
+            )
+        assert str(c2_pid) in str(exc_3a.value)
+        assert restarted[0] is False
+    finally:
+        _cleanup_pids(all_pids)
+        for p in (fake_serve, worker):
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def test_f2_5_concurrent_release_blocked_by_flock_protects_drain_on_real_serve(paths, tmp_path):
+    """F2-5: concurrent publisher targeting same instance fails immediately via flock without un-draining outer release;
+    lock releases automatically after normal exit or SIGKILL crash."""
+    proc, port = start_test_serve(paths)
+    empty_proc = tmp_path / "empty_proc"
+    empty_proc.mkdir()
+    try:
+        commit = "f250011223344556677889900aabbccddeeff002"
+        symlink_data = tmp_path / "state_symlink"
+        symlink_data.symlink_to(paths.data)
+        inner_checked = [False]
+
+        def outer_cmd(argv: list[str]):
+            if argv[0] == "git":
+                return _cp(stdout=f"{commit}\n" if "rev-parse" in argv else "")
+            raise AssertionError(argv)
+
+        def outer_install(_c: str, _r: Path, venv: Path) -> str:
+            # Outer release has drained the real serve daemon and holds release.lock!
+            st0, h0 = release._default_http_request(
+                "GET", f"http://127.0.0.1:{port}/api/health", None, 2.0
+            )
+            assert st0 == 200 and h0 is not None and h0["draining"] is True
+
+            # 1. Real separate OS process invoking scripts/release.py MUST fail immediately without resuming!
+            sub = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/release.py"),
+                    "--port",
+                    str(port),
+                    "--data-dir",
+                    str(paths.data),
+                    "--prod-venv",
+                    str(tmp_path / "fake-venv"),
+                    "--wait-timeout",
+                    "5",
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert sub.returncode == 1
+            assert "持有锁" in sub.stderr and "并发发布" in sub.stderr
+
+            # Verify real server was NOT un-drained and STILL rejects new mutations with 503!
+            import httpx
+
+            st1, h1 = release._default_http_request(
+                "GET", f"http://127.0.0.1:{port}/api/health", None, 2.0
+            )
+            assert st1 == 200 and h1 is not None and h1["draining"] is True
+            mut_resp = httpx.post(
+                f"http://127.0.0.1:{port}/api/agent/create",
+                json={"backend": "codex", "params": {"name": "blocked-by-drain"}},
+                timeout=2.0,
+                trust_env=False,
+            )
+            assert mut_resp.status_code == 503
+            assert mut_resp.json()["error"]["code"] == "SERVICE_DRAINING"
+
+            # 2. Nested in-process release via symlinked data_dir MUST also fail immediately without HTTP calls!
+            env_nested = ReleaseEnv(
+                root=ROOT,
+                prod_venv=tmp_path / "fake-venv",
+                data_dir=symlink_data,
+                port=port,
+                proc_root=empty_proc,
+                run_cmd=outer_cmd,
+                http_request=lambda *_: (_ for _ in ()).throw(
+                    AssertionError("blocked concurrent release must not issue HTTP calls")
+                ),
+                install_fn=lambda *_: (_ for _ in ()).throw(AssertionError("must not install")),
+                out=io.StringIO(),
+                err=io.StringIO(),
+            )
+            with pytest.raises(ReleaseError, match="持有锁"):
+                release.execute_release(env_nested, restart=False, wait_timeout=5.0)
+
+            # 3. Read-only --dry-run while outer holds lock MUST still succeed and see draining=True!
+            dry_out = io.StringIO()
+            env_dry = ReleaseEnv(
+                root=ROOT,
+                prod_venv=tmp_path / "fake-venv",
+                data_dir=paths.data,
+                port=port,
+                proc_root=empty_proc,
+                run_cmd=outer_cmd,
+                install_fn=lambda *_: (_ for _ in ()).throw(
+                    AssertionError("dry-run must not install")
+                ),
+                out=dry_out,
+                err=io.StringIO(),
+            )
+            assert release.execute_release(env_dry, dry_run=True) == 0
+            assert "draining=True" in dry_out.getvalue()
+
+            st2, h2 = release._default_http_request(
+                "GET", f"http://127.0.0.1:{port}/api/health", None, 2.0
+            )
+            assert st2 == 200 and h2 is not None and h2["draining"] is True
+            inner_checked[0] = True
+            return str(venv / "pkg")
+
+        env_outer = ReleaseEnv(
+            root=ROOT,
+            prod_venv=tmp_path / "fake-venv",
+            data_dir=paths.data,
+            port=port,
+            proc_root=empty_proc,
+            run_cmd=outer_cmd,
+            install_fn=outer_install,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        assert release.execute_release(env_outer, restart=False, wait_timeout=5.0) == 0
+        assert inner_checked[0] is True
+
+        # After outer exits normally, server is resumed AND lock is released so next release succeeds!
+        st3, h3 = release._default_http_request(
+            "GET", f"http://127.0.0.1:{port}/api/health", None, 2.0
+        )
+        assert st3 == 200 and h3 is not None and h3["draining"] is False
+        env_next = ReleaseEnv(
+            root=ROOT,
+            prod_venv=tmp_path / "fake-venv",
+            data_dir=paths.data,
+            port=port,
+            proc_root=empty_proc,
+            run_cmd=outer_cmd,
+            install_fn=lambda _c, _r, v: str(v / "pkg"),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        assert release.execute_release(env_next, restart=False, wait_timeout=5.0) == 0
+
+        # 4. Unclean crash (SIGKILL) of a lock holder leaves NO stale lock blocking the next release!
+        holder_ready = tmp_path / "lock_holder_ready"
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import fcntl, os, sys, time\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+                "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "open(sys.argv[2], 'w').write('ready')\n"
+                "time.sleep(60)\n",
+                str(paths.data / "release.lock"),
+                str(holder_ready),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            _wait_file(holder_ready)
+            with pytest.raises(ReleaseError, match="持有锁"):
+                release.execute_release(env_next, restart=False, wait_timeout=5.0)
+            os.kill(holder.pid, signal.SIGKILL)
+            holder.wait(timeout=3)
+        finally:
+            if holder.poll() is None:
+                os.kill(holder.pid, signal.SIGKILL)
+                holder.wait(timeout=3)
+
+        # Kernel automatically released flock on SIGKILL -> next release immediately succeeds!
+        assert release.execute_release(env_next, restart=False, wait_timeout=5.0) == 0
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

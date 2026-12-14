@@ -343,16 +343,7 @@ class Service:
         return result
 
     def _commands_for(self, agent_id: str) -> list[Object] | None:
-        pooled = self.runner.pooled_for(self._slot_key(agent_id))
-        if pooled is None or pooled.dirty or not pooled.rpc.is_alive:
-            return None
-        if pooled.native_session_id and hasattr(pooled.rpc, "commands_for"):
-            cmds = pooled.rpc.commands_for(pooled.native_session_id)
-            if cmds is not None:
-                return cmds
-        if pooled.commands_ready.is_set() and pooled.commands is not None:
-            return [dict(c) for c in pooled.commands]
-        return None
+        return self.runner.agy_commands_for(self._slot_key(agent_id))
 
     def agent_get(self, backend: Engine, agent_id: Label):
         """Return agent details, effective permissions, conflict, file_tools, last_turn, commands, and sync_meta."""

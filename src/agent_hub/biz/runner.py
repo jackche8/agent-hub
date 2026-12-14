@@ -50,6 +50,14 @@ from ..logic.workspace import (
 )
 from .events import EventBus
 from .runtime import driver, plan_for, require_files, summary_conflict
+from .slash import (
+    ResolvedSkills,
+    SlashResult,
+    codex_builtin_commands,
+    normalize_agy_commands,
+    resolve_codex_skills,
+)
+from .slash import classify_codex_prompt as _classify_codex_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -58,11 +66,13 @@ REAP_INTERVAL_SEC = 30.0
 CANCEL_GRACE_SEC = 5.0
 FINALIZE_WAIT_SEC = 12.0
 COMMANDS_WAIT_SEC = 5.0
+SKILLS_DEBOUNCE_SEC = 0.3
 PROGRESS_INTERVAL_SEC = 0.5
 WORKSPACE_TIMEOUT_SEC = BUDGET_SEC
 LOCK_RETRY_DELAYS: tuple[float, ...] = (0.05, 0.1, 0.2, 0.4, 0.8)
 NON_LOCK_INITIAL_RETRY_SEC = 30.0
 NON_LOCK_MAX_RETRY_SEC = 120.0
+_EMPTY_RESOLVED_SKILLS = ResolvedSkills((), {}, {}, frozenset())
 
 STORAGE_CONFLICT: Object = {
     "code": "STORAGE_UNAVAILABLE",
@@ -117,16 +127,47 @@ class TurnDispatchPayload:
     skill_path: str | None = None
 
 
-async def _await_cancellable[T](coro: Awaitable[T], cancel_event: asyncio.Event) -> T:
-    """Await coro while immediately aborting if cancel_event fires."""
-    if cancel_event.is_set():
+@dataclass
+class CodexSkillCache:
+    """Per-project Codex skills cache with monotonic invalidation generation and pre-resolved views."""
+
+    resolved: ResolvedSkills = field(default_factory=lambda: _EMPTY_RESOLVED_SKILLS)
+    last_known_available_names: frozenset[str] = field(default_factory=frozenset)
+    extra_roots_sig: tuple[str, ...] = ()
+    gen: int = 0
+    committed_gen: int = 0
+    debounce_task: asyncio.Task[None] | None = None
+
+    def valid(self, *, has_watcher: bool, extra_roots_sig: tuple[str, ...]) -> bool:
+        """Only valid while a healthy resident Codex watcher exists, roots match, and gen is committed."""
+        return (
+            has_watcher
+            and self.gen > 0
+            and self.committed_gen == self.gen
+            and self.extra_roots_sig == extra_roots_sig
+        )
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+async def _await_cancellable[T](coro: Awaitable[T], *cancel_events: asyncio.Event) -> T:
+    """Await coro while immediately aborting if any cancel_event fires."""
+    if any(ev.is_set() for ev in cancel_events):
         if asyncio.iscoroutine(coro):
             coro.close()
         raise asyncio.CancelledError()
     main = asyncio.ensure_future(coro)
-    watcher = asyncio.create_task(cancel_event.wait())
+    watchers = [asyncio.create_task(ev.wait()) for ev in cancel_events]
     try:
-        done, _ = await asyncio.wait({main, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait({main, *watchers}, return_when=asyncio.FIRST_COMPLETED)
         if main in done:
             return main.result()
         main.cancel()
@@ -138,10 +179,11 @@ async def _await_cancellable[T](coro: Awaitable[T], cancel_event: asyncio.Event)
             main.cancel()
             with suppress(BaseException):
                 await main
-        if not watcher.done():
-            watcher.cancel()
-        with suppress(asyncio.CancelledError):
-            await watcher
+        for w in watchers:
+            if not w.done():
+                w.cancel()
+        if watchers:
+            await asyncio.gather(*watchers, return_exceptions=True)
 
 
 _FORCE_KILL_TERM_GRACE_SEC = 0.2
@@ -482,6 +524,7 @@ class PooledCli:
     seen_turn_ids: set[str] = field(default_factory=set)
     commands: list[Object] | None = None
     commands_ready: asyncio.Event = field(default_factory=asyncio.Event)
+    commands_invalidated: bool = False
     dirty: bool = False
     installed: bool = False
     close_task: asyncio.Task[None] | None = None
@@ -556,6 +599,7 @@ class Runner:
         cancel_grace_sec: float = CANCEL_GRACE_SEC,
         finalize_wait_sec: float = FINALIZE_WAIT_SEC,
         commands_wait_sec: float = COMMANDS_WAIT_SEC,
+        skills_debounce_sec: float = SKILLS_DEBOUNCE_SEC,
         progress_interval_sec: float = PROGRESS_INTERVAL_SEC,
         lock_retry_delays: tuple[float, ...] = LOCK_RETRY_DELAYS,
         clock: Callable[[], float] = time.monotonic,
@@ -577,6 +621,7 @@ class Runner:
         self._cancel_grace_sec = float(cancel_grace_sec)
         self._finalize_wait_sec = float(finalize_wait_sec)
         self._commands_wait_sec = float(commands_wait_sec)
+        self._skills_debounce_sec = float(skills_debounce_sec)
         self._progress_interval_sec = float(progress_interval_sec)
         self._lock_retry_delays = tuple(lock_retry_delays)
         self._clock = clock
@@ -603,6 +648,11 @@ class Runner:
         self._reaper_task: asyncio.Task[None] | None = None
         self._turn_tasks: set[asyncio.Task[Any]] = set()
         self._bg_close_tasks: set[asyncio.Task[None]] = set()
+        self._pending_shared_probes: dict[tuple[str, str, str], asyncio.Task[Any]] = {}
+        self._pending_probes: set[asyncio.Task[Any]] = set()
+        self._skill_caches: dict[str, CodexSkillCache] = {}
+        self._project_stores: dict[str, Sessions] = {}
+        self._bg_skill_tasks: set[asyncio.Task[Any]] = set()
         self._pending_mutations: int = 0
         self.recovered_projects: set[str] = set()
 
@@ -678,23 +728,491 @@ class Runner:
         slot = self._slots.get(key)
         return slot.pooled if slot is not None else None
 
-    def check_compact_fast_reject(self, key: SlotKey) -> None:
-        """Reject AGY structured compact pre-reservation if warm pool already lacks `compact`."""
+    def _is_healthy_commands_owner(self, key: SlotKey, target: PooledCli) -> bool:
+        slot = self._slots.get(key)
+        return (
+            slot is not None
+            and slot.pooled is target
+            and target.installed
+            and not target.dirty
+            and not target.commands_invalidated
+            and target.close_task is None
+            and bool(target.rpc.is_alive)
+        )
+
+    def agy_commands_for(self, key: SlotKey) -> list[Object] | None:
+        """Return normalized AGY commands only if the pooled process is still the healthy active owner."""
         slot = self._slots.get(key)
         if slot is None or slot.pooled is None:
-            return
+            return None
         pooled = slot.pooled
-        if pooled.backend != "agy" or pooled.dirty or not pooled.rpc.is_alive:
-            return
+        if pooled.backend != "agy" or not self._is_healthy_commands_owner(key, pooled):
+            return None
         cmds = (
             pooled.rpc.commands_for(pooled.native_session_id)
             if pooled.native_session_id and hasattr(pooled.rpc, "commands_for")
             else None
         )
-        if cmds is None and pooled.commands_ready.is_set():
+        if cmds is None and pooled.commands_ready.is_set() and pooled.commands is not None:
             cmds = pooled.commands
+        if cmds is None:
+            return None
+        return normalize_agy_commands(cmds)
+
+    def check_compact_fast_reject(self, key: SlotKey) -> None:
+        """Reject AGY structured compact pre-reservation if warm pool already lacks `compact`."""
+        cmds = self.agy_commands_for(key)
         if cmds is not None and not any(c.get("name") == "compact" for c in cmds):
             raise HubError("COMPACT_UNAVAILABLE", "当前 AGY Agent 不支持原生 /compact 命令")
+
+    # ------------------------------------------------------------------
+    # L3-1b: Shared read-only probes tied directly to Runner shutdown
+    # ------------------------------------------------------------------
+
+    async def _await_probe_or_shutdown[T](
+        self, task: asyncio.Task[T], *, cancel_on_client_cancel: bool
+    ) -> T:
+        """Await a probe task without blocking shutdown while its CLI cleans up."""
+        if self._shutting_down:
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+        waiter = asyncio.shield(task)
+        shutdown_waiter = asyncio.create_task(self._shutdown_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {waiter, shutdown_waiter}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if waiter in done:
+                try:
+                    return await waiter
+                except (asyncio.CancelledError, HubError):
+                    if self._shutting_down:
+                        raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
+                    raise
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+        except asyncio.CancelledError:
+            if self._shutting_down:
+                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
+            if cancel_on_client_cancel and not task.done():
+                task.cancel()
+                with suppress(BaseException):
+                    await task
+            raise
+        finally:
+            for t in (waiter, shutdown_waiter):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(waiter, shutdown_waiter, return_exceptions=True)
+
+    async def run_shared_probe[T](
+        self,
+        project_key: str,
+        kind: str,
+        backend: str,
+        factory: Callable[[], Awaitable[T]],
+    ) -> T:
+        """Share in-flight read-only CLI probes within one (project_key, kind, backend) scope."""
+        if self._shutting_down:
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+        key = (project_key, kind, backend)
+        task = self._pending_shared_probes.get(key)
+        if task is None or task.done():
+
+            async def _run() -> T:
+                # §6.2 #1: re-check shutdown at coroutine entry before starting any CLI.
+                if self._shutting_down:
+                    raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+                return await factory()
+
+            task = asyncio.create_task(_run())
+            self._pending_shared_probes[key] = task
+            self._pending_probes.add(task)
+
+            def _done(t: asyncio.Task[Any], k: tuple[str, str, str] = key) -> None:
+                self._pending_probes.discard(t)
+                if self._pending_shared_probes.get(k) is t:
+                    self._pending_shared_probes.pop(k, None)
+                if not t.cancelled():
+                    t.exception()
+
+            task.add_done_callback(_done)
+        return await self._await_probe_or_shutdown(task, cancel_on_client_cancel=False)
+
+    async def run_probe[T](self, factory: Callable[[], Awaitable[T]]) -> T:
+        """Run an isolated read-only probe tied to Runner's single shutdown convergence path."""
+        if self._shutting_down:
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+
+        async def _run() -> T:
+            if self._shutting_down:
+                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+            return await factory()
+
+        task = asyncio.create_task(_run())
+        self._pending_probes.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._pending_probes.discard(t)
+            if not t.cancelled():
+                t.exception()
+
+        task.add_done_callback(_done)
+        return await self._await_probe_or_shutdown(task, cancel_on_client_cancel=True)
+
+    def cancel_pending_probes(self) -> None:
+        """Cancel all in-flight shared/isolated probes and Codex skill background tasks."""
+        for task in list(self._pending_probes):
+            if not task.done():
+                task.cancel()
+        for cache in list(self._skill_caches.values()):
+            if cache.debounce_task is not None and not cache.debounce_task.done():
+                cache.debounce_task.cancel()
+            cache.debounce_task = None
+        for task in list(self._bg_skill_tasks):
+            if not task.done():
+                task.cancel()
+
+    async def _wait_pending_probes(self) -> None:
+        while True:
+            pending = [
+                t
+                for t in (*list(self._pending_probes), *list(self._bg_skill_tasks))
+                if not t.done()
+            ]
+            if not pending:
+                break
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    # ------------------------------------------------------------------
+    # L3-1b: CodexSkillCache (D4-1 / D4-2 / §2.2 / §6.2 #4 & #5)
+    # ------------------------------------------------------------------
+
+    def _skill_cache(self, project_key: str) -> CodexSkillCache:
+        return self._skill_caches.setdefault(project_key, CodexSkillCache())
+
+    def _codex_watcher_count(self, project_key: str) -> int:
+        count = 0
+        for (pkey, _aid), slot in self._slots.items():
+            if pkey != project_key:
+                continue
+            p = slot.pooled
+            if (
+                p is not None
+                and p.backend == "codex"
+                and p.installed
+                and not p.dirty
+                and p.close_task is None
+                and bool(p.rpc.is_alive)
+            ):
+                count += 1
+        return count
+
+    def has_live_codex_watcher(self, project_key: str) -> bool:
+        return self._codex_watcher_count(project_key) > 0
+
+    def _pick_live_codex_watcher(self, project_key: str) -> PooledCli | None:
+        for (pkey, _aid), slot in self._slots.items():
+            if pkey != project_key:
+                continue
+            p = slot.pooled
+            if (
+                p is not None
+                and p.backend == "codex"
+                and p.installed
+                and not p.dirty
+                and p.close_task is None
+                and bool(p.rpc.is_alive)
+            ):
+                return p
+        return None
+
+    def _codex_extra_roots_sig(self, store: Sessions) -> tuple[str, ...]:
+        backend = self._backend_factory(store, "codex", "skills-probe")
+        if hasattr(backend, "extra_skill_roots"):
+            return tuple(backend.extra_skill_roots())
+        return ()
+
+    def invalidate_codex_skills(self, project_key: str, *, clear_last_known: bool = False) -> int:
+        """Synchronously revoke dispatch eligibility and advance cache generation."""
+        cache = self._skill_cache(project_key)
+        cache.gen += 1
+        cache.resolved = _EMPTY_RESOLVED_SKILLS
+        if clear_last_known:
+            cache.last_known_available_names = frozenset()
+        return cache.gen
+
+    def clear_codex_skill_cache(self, project_key: str) -> None:
+        """Clear cache and cancel pending debounce work when a project is unloaded."""
+        cache = self._skill_caches.pop(project_key, None)
+        if cache is not None:
+            if cache.debounce_task is not None and not cache.debounce_task.done():
+                cache.debounce_task.cancel()
+            cache.debounce_task = None
+            cache.gen += 1
+            cache.resolved = _EMPTY_RESOLVED_SKILLS
+            cache.last_known_available_names = frozenset()
+        self._project_stores.pop(project_key, None)
+
+    def codex_skill_cache_snapshot(
+        self, project_key: str, store: Sessions
+    ) -> tuple[ResolvedSkills, bool]:
+        """Return (cached ResolvedSkills, skills_loaded) for read-only snapshots (no probe)."""
+        cache = self._skill_cache(project_key)
+        valid = cache.valid(
+            has_watcher=self.has_live_codex_watcher(project_key),
+            extra_roots_sig=self._codex_extra_roots_sig(store),
+        )
+        return (cache.resolved if valid else _EMPTY_RESOLVED_SKILLS), valid
+
+    def _broadcast_codex_commands(
+        self, project_key: str, store: Sessions | None, *, skills_loaded: bool
+    ) -> None:
+        if self.events is None or store is None or self._shutting_down:
+            return
+        cache = self._skill_cache(project_key)
+        skill_items = [dict(c) for c in cache.resolved.display_items] if skills_loaded else []
+        try:
+            agents = store.agents(include_closed=False)
+        except (sqlite3.Error, HubError, OSError) as exc:
+            logger.debug("Skipping Codex command broadcast for %s: %s", project_key, exc)
+            return
+        for agent in agents:
+            if agent.get("backend") != "codex":
+                continue
+            aid = agent["agent_id"]
+            sid = agent.get("active_session_id")
+            has_thread = False
+            undo_available = False
+            try:
+                if sid:
+                    sess = store.session(aid, sid)
+                    has_thread = bool(sess.get("thread_id"))
+                    last = store.last_turn(aid, sid)
+                    undo_available = (
+                        last is not None
+                        and last.get("action") in ("send", "review")
+                        and not bool(last.get("inherited", 0))
+                        and (last.get("previous") is None or last.get("native_turn") is not None)
+                    )
+            except (sqlite3.Error, HubError, OSError):
+                continue
+            cmds = [
+                *codex_builtin_commands(has_thread=has_thread, undo_available=undo_available),
+                *skill_items,
+            ]
+            self.events.publish(
+                "agent.commands",
+                {
+                    "project_key": project_key,
+                    "agent_id": aid,
+                    "backend": "codex",
+                    "commands": cmds,
+                    "skills_loaded": skills_loaded,
+                },
+            )
+
+    def _track_bg_skill_task(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        self._bg_skill_tasks.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._bg_skill_tasks.discard(t)
+            if not t.cancelled():
+                with suppress(Exception):
+                    t.exception()
+
+        task.add_done_callback(_done)
+        return task
+
+    def _on_codex_skills_changed(self, project_key: str, store: Sessions) -> None:
+        """D3-1: immediately revoke dispatch eligibility; debounce ONLY the background refresh."""
+        self._project_stores[project_key] = store
+        cache = self._skill_cache(project_key)
+        target_gen = self.invalidate_codex_skills(project_key)
+        if cache.debounce_task is not None and not cache.debounce_task.done():
+            cache.debounce_task.cancel()
+            cache.debounce_task = None
+        if self._shutting_down or not self.has_live_codex_watcher(project_key):
+            return
+
+        async def _debounce_refresh() -> None:
+            current = asyncio.current_task()
+            try:
+                await _await_cancellable(
+                    asyncio.sleep(self._skills_debounce_sec), self._shutdown_event
+                )
+            except asyncio.CancelledError:
+                if cache.debounce_task is current:
+                    cache.debounce_task = None
+                return
+            # §6.2 #4: clear self-reference BEFORE calling load_codex_skills so it never cancels itself.
+            if cache.debounce_task is current:
+                cache.debounce_task = None
+            if (
+                self._shutting_down
+                or cache.gen != target_gen
+                or not self.has_live_codex_watcher(project_key)
+            ):
+                return
+            try:
+                await self.load_codex_skills(project_key, store, background=True)
+            except Exception as exc:
+                logger.debug("Debounced Codex skills refresh failed for %s: %s", project_key, exc)
+                if not self._shutting_down and cache.gen == target_gen:
+                    self._broadcast_codex_commands(project_key, store, skills_loaded=False)
+
+        cache.debounce_task = self._track_bg_skill_task(asyncio.create_task(_debounce_refresh()))
+
+    def _schedule_codex_skills_refresh(self, project_key: str, store: Sessions) -> None:
+        if self._shutting_down:
+            return
+        cache = self._skill_cache(project_key)
+        target_gen = cache.gen
+
+        async def _refresh() -> None:
+            if (
+                self._shutting_down
+                or cache.gen != target_gen
+                or not self.has_live_codex_watcher(project_key)
+            ):
+                return
+            try:
+                await self.load_codex_skills(project_key, store, background=True)
+            except Exception as exc:
+                logger.debug("Initial Codex skills refresh failed for %s: %s", project_key, exc)
+
+        self._track_bg_skill_task(asyncio.create_task(_refresh()))
+
+    async def _probe_codex_skills(
+        self,
+        project_key: str,
+        store: Sessions,
+        roots_sig: tuple[str, ...],
+        *,
+        background: bool = False,
+    ) -> list[Object]:
+        if self._shutting_down:
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止 skills 查询")
+        backend = self._backend_factory(store, "codex", "skills-probe")
+        if not hasattr(backend, "skills_list"):
+            return []
+        watcher = self._pick_live_codex_watcher(project_key)
+        if watcher is not None:
+            try:
+                return await backend.skills_list(
+                    watcher.rpc,
+                    force_reload=True,
+                    extra_roots=roots_sig,
+                    configure_extra_roots=True,
+                )
+            except HubError as exc:
+                if background or self._shutting_down or exc.code != "CLI_EXITED":
+                    raise
+        elif background:
+            raise HubError("SKILLS_UNAVAILABLE", "无健康常驻 Codex 监听进程")
+        return await backend.skills_list(
+            None,
+            force_reload=True,
+            extra_roots=roots_sig,
+            configure_extra_roots=True,
+        )
+
+    async def load_codex_skills(
+        self,
+        project_key: str,
+        store: Sessions,
+        *,
+        force_reload: bool = False,
+        background: bool = False,
+    ) -> tuple[ResolvedSkills, int]:
+        """Load/confirm Codex skills via gen-keyed shared probes; stale probes never pollute or return."""
+        self._project_stores[project_key] = store
+        for _ in range(3):
+            if self._shutting_down:
+                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止 skills 查询")
+            cache = self._skill_cache(project_key)
+            roots_sig = self._codex_extra_roots_sig(store)
+            has_watcher = self.has_live_codex_watcher(project_key)
+            if not force_reload and cache.valid(has_watcher=has_watcher, extra_roots_sig=roots_sig):
+                return cache.resolved, cache.committed_gen
+
+            if force_reload:
+                self.invalidate_codex_skills(project_key)
+                force_reload = False
+            elif cache.gen == 0:
+                cache.gen = 1
+            target_gen = cache.gen
+
+            if cache.debounce_task is not None and not cache.debounce_task.done():
+                cache.debounce_task.cancel()
+                cache.debounce_task = None
+
+            fresh_raw = await self.run_shared_probe(
+                project_key,
+                f"skills:{target_gen}",
+                "codex",
+                lambda r=roots_sig, bg=background: self._probe_codex_skills(
+                    project_key, store, r, background=bg
+                ),
+            )
+
+            # Zero-await check against current generation and extraRoots signature.
+            cur_roots = self._codex_extra_roots_sig(store)
+            cur_watcher = self.has_live_codex_watcher(project_key)
+            if cache.gen == target_gen and cur_roots == roots_sig:
+                resolved = resolve_codex_skills(fresh_raw)
+                cache.last_known_available_names = resolved.available_names
+                if cur_watcher:
+                    cache.resolved = resolved
+                    cache.extra_roots_sig = roots_sig
+                    cache.committed_gen = target_gen
+                    self._broadcast_codex_commands(project_key, store, skills_loaded=True)
+                return resolved, target_gen
+
+            # Stale probe: NEVER commit, broadcast, or return it. Reuse newer valid cache or retry.
+            if cache.valid(has_watcher=cur_watcher, extra_roots_sig=cur_roots):
+                return cache.resolved, cache.committed_gen
+
+        raise HubError(
+            "SKILLS_UNAVAILABLE", "Codex skills 正在连续变更，无法确认最新列表，请稍后重试"
+        )
+
+    async def classify_codex_prompt(
+        self, project_key: str, store: Sessions, prompt: str
+    ) -> tuple[SlashResult, int | None]:
+        """Classify a Codex prompt using CodexSkillCache with D4-1 failure handling."""
+        self._project_stores[project_key] = store
+        loaded_gen: list[int | None] = [None]
+
+        async def _load() -> ResolvedSkills:
+            resolved, gen = await self.load_codex_skills(project_key, store)
+            loaded_gen[0] = gen
+            return resolved
+
+        cache = self._skill_cache(project_key)
+        result = await _classify_codex_prompt(
+            prompt,
+            load_skills=_load,
+            last_known_available_names=cache.last_known_available_names,
+        )
+        return result, loaded_gen[0]
+
+    def _check_skill_sync(
+        self,
+        project_key: str,
+        store: Sessions,
+        payload: TurnDispatchPayload,
+        verified_gen: int | None,
+    ) -> Literal["ok", "need_reload", "changed"]:
+        """D4-3 zero-await validation of TurnDispatchPayload (skill_gen, skill_name, skill_path)."""
+        assert payload.skill_name is not None
+        cache = self._skill_cache(project_key)
+        roots_sig = self._codex_extra_roots_sig(store)
+        has_watcher = self.has_live_codex_watcher(project_key)
+        if not cache.valid(has_watcher=has_watcher, extra_roots_sig=roots_sig):
+            return "need_reload"
+        meta = cache.resolved.dispatchable.get(payload.skill_name)
+        if meta is not None and meta.path == payload.skill_path:
+            return "ok"
+        return "changed"
 
     # ------------------------------------------------------------------
     # Short-lock slot acquisition, state transitions, and EXCLUSIVE ops
@@ -1028,6 +1546,40 @@ class Runner:
         task.add_done_callback(self._bg_close_tasks.discard)
         return task
 
+    def _revoke_pooled_capabilities_sync(self, key: SlotKey, target: PooledCli) -> None:
+        """Synchronously revoke AGY command ownership and Codex watcher status before any close await."""
+        was_installed = target.installed
+        was_agy_active = (
+            target.backend == "agy" and was_installed and not target.commands_invalidated
+        )
+        was_codex_watcher = target.backend == "codex" and was_installed and not target.dirty
+        target.installed = False
+        target.dirty = True
+        target.commands = None
+        target.commands_invalidated = True
+
+        if was_agy_active and self.events is not None:
+            self.events.publish(
+                "agent.commands",
+                {
+                    "project_key": key[0],
+                    "agent_id": key[1],
+                    "backend": "agy",
+                    "commands": None,
+                    "skills_loaded": True,
+                },
+            )
+        if was_codex_watcher and self._codex_watcher_count(key[0]) == 0:
+            # Last healthy resident Codex watcher gone -> invalidate skill cache immediately.
+            cache = self._skill_cache(key[0])
+            if cache.debounce_task is not None and not cache.debounce_task.done():
+                cache.debounce_task.cancel()
+                cache.debounce_task = None
+            self.invalidate_codex_skills(key[0])
+            self._broadcast_codex_commands(
+                key[0], self._project_stores.get(key[0]), skills_loaded=False
+            )
+
     def _start_close_pooled(
         self,
         slot: Slot,
@@ -1036,7 +1588,7 @@ class Runner:
         release_handle: OpHandle | None = None,
     ) -> asyncio.Task[None]:
         """Single process-close owner: confirms exit before clearing slot.pooled or releasing handle."""
-        target.dirty = True
+        self._revoke_pooled_capabilities_sync(slot.key, target)
         base = target.close_task
         if base is None:
 
@@ -1093,7 +1645,7 @@ class Runner:
         target = box[0]
         if target is None:
             return
-        target.dirty = True
+        self._revoke_pooled_capabilities_sync(key, target)
         slot = self._slots.get(key)
         if slot is None or slot.pooled is not target:
             return
@@ -1104,14 +1656,22 @@ class Runner:
             self._start_close_pooled(slot, target, release_handle=handle)
 
     def _publish_commands(self, key: SlotKey, target: PooledCli, commands: list[Object]) -> None:
+        if not self._is_healthy_commands_owner(key, target):
+            return
         if self.events is not None:
+            normalized = (
+                normalize_agy_commands(commands)
+                if target.backend == "agy"
+                else [dict(c) for c in commands]
+            )
             self.events.publish(
                 "agent.commands",
                 {
                     "project_key": key[0],
                     "agent_id": key[1],
                     "backend": target.backend,
-                    "commands": [dict(c) for c in commands],
+                    "commands": normalized,
+                    "skills_loaded": True,
                 },
             )
 
@@ -1123,12 +1683,24 @@ class Runner:
         commands: list[Object],
     ) -> None:
         target = box[0]
-        if target is None or target.native_session_id != session_id:
+        if (
+            target is None
+            or target.native_session_id != session_id
+            or target.dirty
+            or target.commands_invalidated
+            or target.close_task is not None
+            or not target.rpc.is_alive
+        ):
+            return
+        if not target.installed:
+            target.commands = [dict(c) for c in commands]
+            target.commands_ready.set()
+            return
+        if not self._is_healthy_commands_owner(key, target):
             return
         target.commands = [dict(c) for c in commands]
         target.commands_ready.set()
-        if target.installed:
-            self._publish_commands(key, target, commands)
+        self._publish_commands(key, target, commands)
 
     async def ensure_process(
         self,
@@ -1140,10 +1712,23 @@ class Runner:
         session_id: str | None,
         *,
         bind_session: Callable[[str], Awaitable[None] | None] | None = None,
+        reject_if_draining: bool = False,
     ) -> tuple[Any, PooledCli]:
         """Return a warm reusable PooledCli or close the old one before starting a fresh process."""
-        if handle.cancel_event.is_set():
-            raise asyncio.CancelledError()
+        is_exclusive = handle.state == "EXCLUSIVE"
+        abort_events = (
+            (handle.cancel_event, self._shutdown_event) if is_exclusive else (handle.cancel_event,)
+        )
+
+        def _check_abort() -> None:
+            if is_exclusive and (self._shutting_down or (reject_if_draining and self._draining)):
+                raise HubError("SERVICE_DRAINING", "服务正在排空或停机，已中止进程准备")
+            if handle.cancel_event.is_set() or (not is_exclusive and self._shutting_down):
+                raise asyncio.CancelledError()
+
+        # Checkpoint 1 (§6.2 #1): coroutine entry check before touching pool or spawning CLI.
+        _check_abort()
+        self._project_stores[slot.key[0]] = store
         backend_name: Engine = agent["backend"]
         backend = self._backend_factory(store, backend_name, agent["agent_id"])
         desired_config = backend.launch_config(plan, session_id)
@@ -1160,8 +1745,8 @@ class Runner:
         if existing is not None:
             await self._close_pooled_while_owned(slot, handle)
 
-        if handle.cancel_event.is_set():
-            raise asyncio.CancelledError()
+        # Checkpoint 2 (D3-4): after closing old process, before spawning new CLI.
+        _check_abort()
 
         box: list[PooledCli | None] = [None]
         if backend_name == "agy":
@@ -1171,23 +1756,33 @@ class Runner:
                 on_exit=lambda err: self._on_cli_exit(slot.key, box, err),
             )
         else:
-            cli = backend.connect_resident(
-                on_exit=lambda err: self._on_cli_exit(slot.key, box, err),
-            )
+            if _accepts_kwarg(backend.connect_resident, "on_skills_changed"):
+                cli = backend.connect_resident(
+                    on_exit=lambda err: self._on_cli_exit(slot.key, box, err),
+                    on_skills_changed=lambda pkey=slot.key[0], s=store: (
+                        self._on_codex_skills_changed(pkey, s)
+                    ),
+                )
+            else:
+                cli = backend.connect_resident(
+                    on_exit=lambda err: self._on_cli_exit(slot.key, box, err),
+                )
 
         runtime_model: str | None = None
         runtime_effort: str | None = None
         entered = False
         try:
-            await _await_cancellable(cli.__aenter__(), handle.cancel_event)
+            await _await_cancellable(cli.__aenter__(), *abort_events)
             entered = True
+            # Checkpoint 3 (D3-4): after initialize, before open_session / open_thread.
+            _check_abort()
             if backend_name == "agy":
                 native_sid = await _await_cancellable(
-                    backend.open_session(cli, plan, session_id), handle.cancel_event
+                    backend.open_session(cli, plan, session_id), *abort_events
                 )
             else:
                 opened = await _await_cancellable(
-                    backend.open_thread(cli, plan, session_id), handle.cancel_event
+                    backend.open_thread(cli, plan, session_id), *abort_events
                 )
                 if isinstance(opened, ThreadInfo):
                     native_sid = opened.thread_id
@@ -1195,14 +1790,19 @@ class Runner:
                     runtime_effort = opened.reasoning_effort
                 else:
                     native_sid = opened
-            if handle.cancel_event.is_set():
-                raise asyncio.CancelledError()
+            _check_abort()
             if not session_id and bind_session is not None:
                 bound_res = bind_session(native_sid)
                 if inspect.isawaitable(bound_res):
-                    await _await_cancellable(bound_res, handle.cancel_event)
+                    await _await_cancellable(bound_res, *abort_events)
+        except asyncio.CancelledError:
+            if entered or getattr(cli, "is_alive", False):
+                await self._close_unpooled_rpc(cli)
+            if is_exclusive and (self._shutting_down or (reject_if_draining and self._draining)):
+                raise HubError("SERVICE_DRAINING", "服务正在排空或停机，已中止进程准备") from None
+            raise
         except BaseException:
-            if entered:
+            if entered or getattr(cli, "is_alive", False):
                 await self._close_unpooled_rpc(cli)
             raise
 
@@ -1226,13 +1826,32 @@ class Runner:
         box[0] = pooled
 
         initial_commands: list[Object] | None = None
+        codex_first_watcher = False
+        aborted_draining = False
         async with slot.lock:
-            if slot.owner is not handle or handle.cancel_event.is_set() or not cli.is_alive:
-                # Discard unready connection if cancelled/exited right before install.
+            aborted_draining = is_exclusive and (
+                self._shutting_down or (reject_if_draining and self._draining)
+            )
+            # Checkpoint 4 (D3-4): right before installing pooled into slot.
+            if (
+                slot.owner is not handle
+                or handle.cancel_event.is_set()
+                or aborted_draining
+                or (not is_exclusive and self._shutting_down)
+                or not cli.is_alive
+            ):
                 must_close = True
             else:
+                had_codex_watcher = (
+                    self._codex_watcher_count(slot.key[0]) > 0 if backend_name == "codex" else False
+                )
                 slot.pooled = pooled
                 pooled.installed = True
+                if backend_name == "codex" and not had_codex_watcher:
+                    # D4-2: 0 -> 1 healthy resident Codex watcher advances cache.gen synchronously
+                    # to prevent any in-flight cold probe from polluting the newly installed cache.
+                    self.invalidate_codex_skills(slot.key[0])
+                    codex_first_watcher = True
                 if backend_name == "agy" and hasattr(cli, "commands_for"):
                     if (cached := cli.commands_for(native_sid)) is not None:
                         pooled.commands = [dict(c) for c in cached]
@@ -1241,13 +1860,266 @@ class Runner:
                 must_close = False
         if must_close:
             pooled.dirty = True
+            pooled.commands_invalidated = True
             await self._close_unpooled_rpc(cli)
-            if handle.cancel_event.is_set():
+            if aborted_draining:
+                raise HubError("SERVICE_DRAINING", "服务正在排空或停机，已中止进程准备")
+            if handle.cancel_event.is_set() or (not is_exclusive and self._shutting_down):
                 raise asyncio.CancelledError()
             raise HubError("CLI_EXITED", "后端已结束，请检查 CLI 安装和登录状态。")
         if initial_commands is not None:
             self._publish_commands(slot.key, pooled, initial_commands)
+        if codex_first_watcher and hasattr(backend, "skills_list"):
+            self._schedule_codex_skills_refresh(slot.key[0], store)
         return backend, pooled
+
+    # ------------------------------------------------------------------
+    # L3-1b: Three-stage EXCLUSIVE with_session & SQLite lock retry
+    # ------------------------------------------------------------------
+
+    async def commit_sqlite_with_lock_retry[U](self, fn: Callable[[], U]) -> U:
+        """Complete a local SQLite commit with bounded lock retries inside an owned EXCLUSIVE slot."""
+        last_exc: BaseException | None = None
+        for attempt in range(len(self._lock_retry_delays) + 1):
+            try:
+                return fn()
+            except sqlite3.OperationalError as exc:
+                if not _is_lock_error(exc):
+                    raise HubError("STORAGE_UNAVAILABLE", f"本地数据库写入失败：{exc}") from exc
+                last_exc = exc
+                if attempt >= len(self._lock_retry_delays) or self._shutting_down:
+                    break
+                try:
+                    await _await_cancellable(
+                        asyncio.sleep(self._lock_retry_delays[attempt]), self._shutdown_event
+                    )
+                except asyncio.CancelledError:
+                    break
+        raise HubError(
+            "STORAGE_UNAVAILABLE",
+            f"原生命令已执行，但本地 SQLite 提交失败：{last_exc}",
+        ) from last_exc
+
+    async def with_session[T, U](
+        self,
+        key: SlotKey,
+        store: Sessions,
+        agent_id: str,
+        kind: ExclusiveOpKind,
+        start_action: Callable[[Any, PooledCli, Plan], Awaitable[Object]],
+        parse_reply: Callable[[Any, PooledCli, Plan, Object], T],
+        *,
+        commit_local: Callable[[T], U] | None = None,
+        require_native_session: bool = True,
+        verify_file_tools: bool = False,
+        evict_after: bool = False,
+        allow_during_drain: bool = False,
+    ) -> T | U:
+        """Three-stage EXCLUSIVE native control op: zero-await start -> non-replayed reply -> in-slot SQLite commit."""
+        reject_draining = not allow_during_drain
+        # §6.2 #1: coroutine entry drain/shutdown check before slot acquisition.
+        if self._shutting_down or (reject_draining and self._draining):
+            raise HubError("SERVICE_DRAINING", "服务正在排空或停机，未发出控制命令")
+
+        handle = await self.acquire_exclusive(key, kind, allow_during_drain=allow_during_drain)
+        slot = self.slot(key)
+        try:
+            current_digest: str | None = None
+            pending_reply: Awaitable[Object] | None = None
+            committed: tuple[Any, PooledCli, Plan] | None = None
+
+            # Stage 1: prepare, drain/shutdown guard, zero-await final recheck, synchronous start_action.
+            for attempt in range(2):
+                if self._shutting_down or (reject_draining and self._draining):
+                    raise HubError("SERVICE_DRAINING", "服务正在排空或停机，未发出控制命令")
+                agent = store.agent(agent_id, idle=True)
+                session = store.session(agent_id, agent["active_session_id"])
+                native_sid = session["thread_id"]
+                if require_native_session and not native_sid:
+                    raise HubError("EMPTY_SESSION", "当前会话为空，无法执行该命令")
+                try:
+                    plan = self._plan_compiler(store, agent)
+                except BaseException:
+                    await self._close_pooled_while_owned(slot, handle)
+                    raise
+
+                if verify_file_tools and plan.mcp_only:
+                    digest = spec_digest(plan.servers["myai_tools"])
+                    if digest != current_digest:
+                        try:
+                            await _await_cancellable(
+                                self._files_verifier(plan, store),
+                                handle.cancel_event,
+                                self._shutdown_event,
+                            )
+                        except asyncio.CancelledError:
+                            if self._shutting_down or (reject_draining and self._draining):
+                                raise HubError(
+                                    "SERVICE_DRAINING", "服务正在停机，已中止工具探测"
+                                ) from None
+                            raise
+                        current_digest = digest
+                else:
+                    current_digest = None
+
+                try:
+                    backend, pooled = await self.ensure_process(
+                        slot,
+                        handle,
+                        store,
+                        agent,
+                        plan,
+                        native_sid,
+                        reject_if_draining=reject_draining,
+                    )
+                except asyncio.CancelledError:
+                    if self._shutting_down or (reject_draining and self._draining):
+                        raise HubError(
+                            "SERVICE_DRAINING", "服务正在排空或停机，已中止进程准备"
+                        ) from None
+                    raise
+
+                # Zero-await critical section: drain/shutdown + final config check + sync stdin write.
+                if self._shutting_down or (reject_draining and self._draining):
+                    raise HubError("SERVICE_DRAINING", "服务正在排空或停机，未发出控制命令")
+                if slot.owner is not handle:
+                    raise RuntimeError("OpHandle no longer owns slot")
+                verdict: Literal["ok", "dead", "config_changed"] = "ok"
+                if pooled.dirty or not pooled.rpc.is_alive:
+                    verdict = "dead"
+                else:
+                    fresh_agent = store.agent(agent_id, idle=True)
+                    fresh_session = store.session(agent_id, fresh_agent["active_session_id"])
+                    try:
+                        final_plan = self._plan_compiler(store, fresh_agent)
+                    except BaseException:
+                        await self._close_pooled_while_owned(slot, handle)
+                        raise
+                    final_digest = (
+                        spec_digest(final_plan.servers["myai_tools"])
+                        if (verify_file_tools and final_plan.mcp_only)
+                        else None
+                    )
+                    final_config = backend.launch_config(final_plan, pooled.native_session_id)
+                    if (
+                        fresh_session["thread_id"] != pooled.native_session_id
+                        or final_config != pooled.launch_config
+                        or final_digest != current_digest
+                    ):
+                        verdict = "config_changed"
+                    else:
+                        pending_reply = start_action(backend, pooled, final_plan)
+                        committed = (backend, pooled, final_plan)
+
+                if verdict == "ok":
+                    break
+                await self._close_pooled_while_owned(slot, handle)
+                if attempt == 1:
+                    if verdict == "dead":
+                        raise HubError("CLI_EXITED", "后端已结束，请检查 CLI 安装和登录状态。")
+                    raise HubError(
+                        "CONFIG_CHANGED", "控制命令准备期间权限配置连续变更，未发出原生请求，请重试"
+                    )
+
+            assert pending_reply is not None and committed is not None
+            backend, pooled, final_plan = committed
+
+            # Stage 2: await native RPC reply (already sent — NEVER replay RPC on any failure).
+            try:
+                raw_reply = await _await_cancellable(
+                    pending_reply, handle.cancel_event, self._shutdown_event
+                )
+                parsed = parse_reply(backend, pooled, final_plan, raw_reply)
+            except HubError as exc:
+                if (
+                    exc.code != "CLI_RPC_ERROR"
+                    or evict_after
+                    or pooled.dirty
+                    or not pooled.rpc.is_alive
+                ):
+                    pooled.dirty = True
+                    await self._close_pooled_while_owned(slot, handle, target=pooled)
+                raise
+            except asyncio.CancelledError:
+                pooled.dirty = True
+                await self._close_pooled_while_owned(slot, handle, target=pooled)
+                if self._shutting_down:
+                    raise HubError("SERVICE_DRAINING", "服务正在停机，控制命令结果未确认") from None
+                raise
+            except BaseException:
+                pooled.dirty = True
+                await self._close_pooled_while_owned(slot, handle, target=pooled)
+                raise
+
+            # Stage 3: process lifecycle + local SQLite commit with lock retry BEFORE releasing slot.
+            if evict_after or pooled.dirty or not pooled.rpc.is_alive:
+                await self._close_pooled_while_owned(slot, handle, target=pooled)
+            else:
+                pooled.last_used = self._clock()
+
+            if commit_local is not None:
+                return await self.commit_sqlite_with_lock_retry(lambda: commit_local(parsed))
+            return parsed
+        finally:
+            await self.release_op(key, handle)
+
+    async def try_with_warm_session[T](
+        self,
+        key: SlotKey,
+        store: Sessions,
+        agent_id: str,
+        kind: ExclusiveOpKind,
+        action: Callable[[Any, PooledCli, Plan, Callable[[], Plan | None]], Awaitable[T | None]],
+        *,
+        allow_during_drain: bool = True,
+    ) -> T | None:
+        """Inspect an already-warm IDLE reusable session without spawning any new CLI or failing on AGENT_BUSY."""
+        if self._shutting_down or (not allow_during_drain and self._draining):
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止查询")
+        try:
+            handle = await self.acquire_exclusive(key, kind, allow_during_drain=allow_during_drain)
+        except HubError as exc:
+            if exc.code == "AGENT_BUSY":
+                return None
+            raise
+        slot = self.slot(key)
+        try:
+            agent = store.agent(agent_id, idle=True)
+            session = store.session(agent_id, agent["active_session_id"])
+            native_sid = session["thread_id"]
+            pooled = slot.pooled
+            if pooled is None or not native_sid:
+                return None
+            backend = self._backend_factory(store, agent["backend"], agent_id)
+            plan = self._plan_compiler(store, agent)
+            desired_config = backend.launch_config(plan, native_sid)
+            if not pooled.is_reusable(desired_config, native_sid):
+                return None
+
+            drifted = False
+
+            def recheck() -> Plan | None:
+                nonlocal drifted
+                if self._shutting_down or pooled.dirty or not pooled.rpc.is_alive:
+                    drifted = True
+                    return None
+                fresh_agent = store.agent(agent_id, idle=True)
+                fresh_session = store.session(agent_id, fresh_agent["active_session_id"])
+                fresh_plan = self._plan_compiler(store, fresh_agent)
+                fresh_config = backend.launch_config(fresh_plan, fresh_session["thread_id"])
+                if not pooled.is_reusable(fresh_config, fresh_session["thread_id"]):
+                    drifted = True
+                    return None
+                return fresh_plan
+
+            result = await action(backend, pooled, plan, recheck)
+            if drifted or pooled.dirty or not pooled.rpc.is_alive:
+                await self._close_pooled_while_owned(slot, handle, target=pooled)
+            else:
+                pooled.last_used = self._clock()
+            return result
+        finally:
+            await self.release_op(key, handle)
 
     def _final_verify_and_commit_sync(
         self,
@@ -1258,10 +2130,11 @@ class Runner:
         backend: Any,
         pooled: PooledCli,
         verified_myai_digest: str | None,
-    ) -> tuple[Literal["ok", "config_changed", "dead"], Plan | None]:
-        """R2-1 ZERO-AWAIT final synchronous gate before transitioning PREPARING -> RUNNING."""
-        # Single-threaded asyncio loop + zero await inside all slot.lock sections guarantees
-        # this synchronous check-and-commit step is atomic with every slot.lock critical section.
+        *,
+        payload: TurnDispatchPayload | None = None,
+        verified_skill_gen: int | None = None,
+    ) -> tuple[Literal["ok", "config_changed", "dead", "skill_invalidated"], Plan | None]:
+        """R2-1 + D4-3 ZERO-AWAIT final synchronous gate before transitioning PREPARING -> RUNNING."""
         assert not slot.lock.locked()
         if handle.cancel_event.is_set():
             raise asyncio.CancelledError()
@@ -1277,6 +2150,15 @@ class Runner:
         final_config = backend.launch_config(final_plan, pooled.native_session_id)
         if final_config != pooled.launch_config or final_digest != verified_myai_digest:
             return "config_changed", None
+        if payload is not None and payload.skill_name is not None:
+            skill_verdict = self._check_skill_sync(slot.key[0], store, payload, verified_skill_gen)
+            if skill_verdict == "changed":
+                raise HubError(
+                    "SKILL_CHANGED",
+                    f"技能 /{payload.skill_name} 已变更或禁用，未发出原生请求，请重试",
+                )
+            if skill_verdict == "need_reload":
+                return "skill_invalidated", None
         # Exact same event-loop step: transition to RUNNING and bind active cli (zero await!).
         handle.state = "RUNNING"
         handle.cli = pooled
@@ -1295,8 +2177,9 @@ class Runner:
         compact: bool = False,
         verified_myai_digest: str | None = None,
         bind_session: Callable[[str], Awaitable[None] | None] | None = None,
+        payload: TurnDispatchPayload | None = None,
     ) -> T:
-        """Run R2-1 prepare-and-ensure (max 2 tries), zero-await final gate, B1 no-replay, and B4 eviction.
+        """Run R2-1 prepare-and-ensure (max 2 tries), D4-3 skill recheck, zero-await final gate, B1 no-replay, and B4 eviction.
 
         No turn-level timeout is applied (#29). Caller owns acquiring/releasing `handle` and
         transitioning to FINALIZING in S3b.
@@ -1304,6 +2187,7 @@ class Runner:
         slot = self.slot(key)
         current_sid = session_id
         current_digest = verified_myai_digest
+        current_skill_gen = payload.skill_gen if payload is not None else None
 
         async def on_bind(new_sid: str) -> None:
             nonlocal current_sid
@@ -1346,14 +2230,46 @@ class Runner:
                     cancel_event=handle.cancel_event,
                 )
 
-            # R2-1: ZERO-AWAIT synchronous final verification + commit to RUNNING.
+            # D4-3: Bounded skill re-confirmation BEFORE the zero-await final gate (zero re-parsing).
+            if payload is not None and payload.skill_name is not None:
+                skill_verdict = self._check_skill_sync(key[0], store, payload, current_skill_gen)
+                if skill_verdict == "changed":
+                    raise HubError(
+                        "SKILL_CHANGED",
+                        f"技能 /{payload.skill_name} 已变更或禁用，未发出原生请求，请重试",
+                    )
+                if skill_verdict == "need_reload":
+                    resolved, reloaded_gen = await _await_cancellable(
+                        self.load_codex_skills(key[0], store), handle.cancel_event
+                    )
+                    meta = resolved.dispatchable.get(payload.skill_name)
+                    if meta is None or meta.path != payload.skill_path:
+                        raise HubError(
+                            "SKILL_CHANGED",
+                            f"技能 /{payload.skill_name} 已变更或禁用，未发出原生请求，请重试",
+                        )
+                    current_skill_gen = reloaded_gen
+
+            # R2-1 + D4-3: ZERO-AWAIT synchronous final verification + commit to RUNNING.
             try:
                 verdict, final_plan = self._final_verify_and_commit_sync(
-                    slot, handle, store, agent_id, backend, pooled, current_digest
+                    slot,
+                    handle,
+                    store,
+                    agent_id,
+                    backend,
+                    pooled,
+                    current_digest,
+                    payload=payload,
+                    verified_skill_gen=current_skill_gen,
                 )
-            except BaseException:
-                # Evict stale pooled process if config became invalid (keep healthy pool on cancel).
-                if slot.owner is handle and not handle.cancel_event.is_set():
+            except BaseException as exc:
+                # Evict stale pooled process if config became invalid (keep healthy pool on cancel or SKILL_CHANGED).
+                if (
+                    slot.owner is handle
+                    and not handle.cancel_event.is_set()
+                    and not (isinstance(exc, HubError) and exc.code == "SKILL_CHANGED")
+                ):
                     await self._close_pooled_while_owned(slot, handle)
                 raise
 
@@ -1361,6 +2277,15 @@ class Runner:
                 assert final_plan is not None
                 committed = (backend, pooled, final_plan)
                 break
+
+            if verdict == "skill_invalidated":
+                if attempt == 1:
+                    assert payload is not None and payload.skill_name is not None
+                    raise HubError(
+                        "SKILL_CHANGED",
+                        f"技能 /{payload.skill_name} 持续失效，无法确认可用状态，未发出原生请求",
+                    )
+                continue
 
             # Config changed or process died before send: close old process and retry once.
             await self._close_pooled_while_owned(slot, handle)
@@ -1750,6 +2675,7 @@ class Runner:
         source: str | None = None,
         interrupt: bool = False,
         verified_myai_digest: str | None = None,
+        payload: TurnDispatchPayload | None = None,
     ) -> Object:
         """Reserve slot & DB turn, emit turn.started + agent.updated, and launch background execution."""
         if action == "compact":
@@ -1822,6 +2748,7 @@ class Runner:
                 agent_id,
                 turn_id,
                 verified_myai_digest=verified_myai_digest,
+                payload=payload,
             )
         )
         handle.task = task
@@ -1831,6 +2758,7 @@ class Runner:
             "agent_id": agent_id,
             "turn_id": turn_id,
             "session_id": job["session_id"],
+            "action": action,
             "status": "running",
             "source": source,
         }
@@ -1844,6 +2772,7 @@ class Runner:
         turn_id: str,
         *,
         verified_myai_digest: str | None = None,
+        payload: TurnDispatchPayload | None = None,
     ) -> None:
         slot = self.slot(key)
         live = handle.live_turn
@@ -1946,16 +2875,28 @@ class Runner:
                         cancel_timeout=min(3.0, self._cancel_grace_sec),
                         boundary_state=boundary_state,
                     )
+                run_kwargs: dict[str, Any] = {
+                    "compact": (job["action"] == "compact"),
+                    "seen_turn_ids": pooled.seen_turn_ids,
+                    "bind_turn": on_bind_turn,
+                    "progress": reporter,
+                    "on_ops": on_ops,
+                }
+                if payload is not None:
+                    if payload.input_items is not None and _accepts_kwarg(
+                        backend.run_turn, "input_items"
+                    ):
+                        run_kwargs["input_items"] = list(payload.input_items)
+                    if payload.review_target is not None and _accepts_kwarg(
+                        backend.run_turn, "review_target"
+                    ):
+                        run_kwargs["review_target"] = dict(payload.review_target)
                 res = await backend.run_turn(
                     pooled.rpc,
                     pooled.native_session_id,
                     final_plan,
                     job["prompt"],
-                    compact=(job["action"] == "compact"),
-                    seen_turn_ids=pooled.seen_turn_ids,
-                    bind_turn=on_bind_turn,
-                    progress=reporter,
-                    on_ops=on_ops,
+                    **run_kwargs,
                 )
                 boundary_state["confirmed"] = True
                 return res
@@ -1970,6 +2911,7 @@ class Runner:
                 compact=(job["action"] == "compact"),
                 verified_myai_digest=verified_myai_digest,
                 bind_session=on_bind_session,
+                payload=payload,
             )
             if self._shutting_down and result.status == "cancelled":
                 status = "error"
@@ -2221,12 +3163,14 @@ class Runner:
             self._shutdown_wait_hooks.append(on_wait)
 
     async def _kick_shutdown_convergence(self, grace_sec: float) -> None:
-        """Concurrently initiate native cancels on active turns and closes on all idle slots."""
+        """Concurrently initiate native cancels on active turns, EXCLUSIVE ops, and idle slots."""
         for slot in list(self._slots.values()):
             async with slot.lock:
                 owner = slot.owner
                 if owner is not None and owner.is_turn:
                     self._trigger_cancel_locked(slot, owner, grace_sec=grace_sec)
+                elif owner is not None and owner.state == "EXCLUSIVE":
+                    owner.cancel_event.set()
                 elif owner is None and slot.pooled is not None:
                     handle = OpHandle(kind="evict", state="EXCLUSIVE")
                     slot.owner = handle
@@ -2309,6 +3253,7 @@ class Runner:
         self._shutdown_event.set()
         if self.events is not None:
             self.events.close_all()
+        self.cancel_pending_probes()
         for hook in list(self._shutdown_begin_hooks):
             hook()
         if not first:
@@ -2376,6 +3321,7 @@ class Runner:
                     await asyncio.gather(*pending, return_exceptions=True)
 
             async def _converge_probes() -> None:
+                await self._wait_pending_probes()
                 if self._shutdown_wait_hooks:
                     await asyncio.gather(
                         *(hook() for hook in list(self._shutdown_wait_hooks)),
@@ -2415,3 +3361,4 @@ class Runner:
                     await self._shutdown_watchdog_task
                 self._shutdown_watchdog_task = None
             clear_loop_shutdown_deadline(loop)
+            self._project_stores.clear()

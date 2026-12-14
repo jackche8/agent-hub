@@ -7,7 +7,7 @@ import os
 import secrets
 import sqlite3
 import sys
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -70,7 +70,12 @@ def _error_status(exc: Exception) -> int:
     if isinstance(exc, HubError):
         if exc.code == "AGENT_BUSY":
             return 409
-        if exc.code in ("SERVICE_DRAINING", "CANCEL_TIMEOUT", "STORAGE_UNAVAILABLE"):
+        if exc.code in (
+            "SERVICE_DRAINING",
+            "CANCEL_TIMEOUT",
+            "STORAGE_UNAVAILABLE",
+            "SKILLS_UNAVAILABLE",
+        ):
             return 503
         if exc.code in ("INVALID_TOKEN", "PROJECT_NOT_REGISTERED"):
             return 403
@@ -133,10 +138,6 @@ def http_app(
     version = _package_version()
     release_commit = _release_commit()
     server_pid = os.getpid()
-    pending_shared: dict[tuple[str, str, str], asyncio.Task] = {}
-    pending_probes: set[asyncio.Task] = set()
-    probes_shutting_down = False
-    probes_shutdown_event = asyncio.Event()
 
     def health_payload() -> Object:
         r = projects.runner
@@ -168,88 +169,6 @@ def http_app(
         if not isinstance(body, dict):
             raise HubError("JSON", "请提供 JSON 对象")
         return body
-
-    async def _await_probe_or_shutdown(task: asyncio.Task, *, cancel_on_client_cancel: bool):
-        """Await a probe task without blocking HTTP shutdown while its CLI cleans up in lifespan."""
-        waiter = asyncio.shield(task)
-        shutdown_waiter = asyncio.create_task(probes_shutdown_event.wait())
-        try:
-            done, _ = await asyncio.wait(
-                {waiter, shutdown_waiter}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if waiter in done:
-                return await waiter
-            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
-        except asyncio.CancelledError:
-            if probes_shutting_down:
-                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
-            if cancel_on_client_cancel and not task.done():
-                task.cancel()
-                with suppress(BaseException):
-                    await task
-            raise
-        finally:
-            for t in (waiter, shutdown_waiter):
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(waiter, shutdown_waiter, return_exceptions=True)
-
-    async def run_shared_probe(project_key: str, kind: str, backend: str, factory):
-        # Share only in-flight CLI catalog/quota queries within the same project (README CLI isolation),
-        # never across projects and never caching completed results.
-        if probes_shutting_down:
-            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
-        key = (project_key, kind, backend)
-        task = pending_shared.get(key)
-        if not task or task.done():
-            task = asyncio.create_task(factory())
-            pending_shared[key] = task
-            pending_probes.add(task)
-
-            def _done(t: asyncio.Task, k: tuple[str, str, str] = key) -> None:
-                pending_probes.discard(t)
-                if pending_shared.get(k) is t:
-                    pending_shared.pop(k, None)
-                if not t.cancelled():
-                    t.exception()
-
-            task.add_done_callback(_done)
-        return await _await_probe_or_shutdown(task, cancel_on_client_cancel=False)
-
-    async def run_probe(factory):
-        if probes_shutting_down:
-            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
-        task = asyncio.create_task(factory())
-        pending_probes.add(task)
-
-        def _done(t: asyncio.Task) -> None:
-            pending_probes.discard(t)
-            if not t.cancelled():
-                t.exception()
-
-        task.add_done_callback(_done)
-        return await _await_probe_or_shutdown(task, cancel_on_client_cancel=True)
-
-    def cancel_pending_probes() -> None:
-        nonlocal probes_shutting_down
-        if probes_shutting_down:
-            return
-        probes_shutting_down = True
-        probes_shutdown_event.set()
-        for task in list(pending_probes):
-            task.cancel()
-
-    async def wait_pending_probes() -> None:
-        while True:
-            pending = [t for t in list(pending_probes) if not t.done()]
-            if not pending:
-                break
-            await asyncio.gather(*pending, return_exceptions=True)
-
-    projects.runner.register_shutdown_hooks(
-        on_begin=cancel_pending_probes,
-        on_wait=wait_pending_probes,
-    )
 
     @asynccontextmanager
     async def lifespan(app):
@@ -311,14 +230,14 @@ def http_app(
                 and not body.get("params")
             ):
                 backend = body["backend"]
-                result = await run_shared_probe(
+                result = await projects.runner.run_shared_probe(
                     service.store.paths.key,
                     op,
                     backend,
                     lambda s=service, o=op, b=backend: s.call("hub", o, b, source="mcp"),
                 )
             elif domain == "mcp" and op == "tools":
-                result = await run_probe(
+                result = await projects.runner.run_probe(
                     lambda s=service, b=body: s.call(
                         "mcp", "tools", b.get("backend"), b.get("params"), source="mcp"
                     )
@@ -376,7 +295,7 @@ def http_app(
                 and not body.get("params")
             ):
                 backend = body["backend"]
-                result = await run_shared_probe(
+                result = await projects.runner.run_shared_probe(
                     service.store.paths.key,
                     op,
                     backend,
@@ -390,9 +309,11 @@ def http_app(
             elif domain == "operator" and op.startswith("preset_"):
                 result = await service.operator_preset(op, body)
             elif domain == "operator" and op == "tools" and isinstance(body.get("server"), str):
-                result = await run_probe(lambda s=service, b=body: s.operator_preview(b))
+                result = await projects.runner.run_probe(
+                    lambda s=service, b=body: s.operator_preview(b)
+                )
             elif domain == "mcp" and op == "tools":
-                result = await run_probe(
+                result = await projects.runner.run_probe(
                     lambda s=service, b=body: s.call(
                         "mcp", "tools", b.get("backend"), b.get("params"), source="console"
                     )
@@ -428,7 +349,7 @@ def http_app(
     app.state.events = projects.events
     app.state.service_token = auth_token
     app.state.token_path = token_path
-    app.state.cancel_pending_probes = cancel_pending_probes
-    app.state.cancel_pending_usage = cancel_pending_probes
+    app.state.cancel_pending_probes = projects.runner.cancel_pending_probes
+    app.state.cancel_pending_usage = projects.runner.cancel_pending_probes
     app.add_middleware(_LocalOnlyMiddleware)
     return app

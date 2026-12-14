@@ -3781,3 +3781,303 @@ async def test_resize_keeps_fold_bar_focus(page, paths, console):
         await expect(bar).to_be_focused()
     finally:
         store.close()
+
+
+def command(name, kind, description, hint=None, *, scope=None, off=None):
+    """One CommandItem (L3 contract §4.1)."""
+    return {
+        "name": name,
+        "kind": kind,
+        "description": description,
+        "argument_hint": hint,
+        "available": off is None,
+        "unavailable_reason": off,
+        "scope": scope,
+        "source": {"builtin": "codex_builtin", "skill": "codex_skill", "cli": "agy_acp"}[kind],
+    }
+
+
+FIRST_TURN = "请先发送至少一轮对话"
+BUILTINS = [
+    command("compact", "builtin", "压缩当前会话的上下文", off=FIRST_TURN),
+    command("review", "builtin", "审查代码改动，默认审查未提交的改动", "[--base <分支> | <说明>]"),
+    command("new", "builtin", "新建空白会话并切换过去", "[标题]"),
+    command("fork", "builtin", "从当前会话分叉出新会话", "[标题]", off=FIRST_TURN),
+    command("undo", "builtin", "撤销最近的回合", "[N]", off="当前会话尚无可撤销的回合"),
+    command("model", "builtin", "查看或切换模型与推理强度", "[<模型> [强度]]"),
+    command("mcp", "builtin", "查看 MCP 服务与可用工具", "[服务]"),
+    command("rename", "builtin", "重命名当前会话", "<标题>"),
+]
+SKILLS = [
+    command("release-notes", "skill", "根据提交记录整理发版说明", scope="repo"),
+    command("ui-audit", "skill", "按设计规范检查页面的间距与对齐", scope="user"),
+    # Same name as a Codex command the console refuses: the skill runs instead.
+    command("plan", "skill", "先列计划再动手", scope="user"),
+    command(
+        "db-migrate", "skill", "生成并核对数据库迁移脚本", scope="repo", off="已在 Codex 配置中禁用"
+    ),
+]
+REFUSED = ["clear", "plan", "status"]
+# On a phone the list stays on screen, each row puts its description under its name, and the
+# footer hint keeps to one line.
+SLASH_FITS = """() => {
+    const pop = document.getElementById('slash').getBoundingClientRect()
+    const rows = [...document.querySelectorAll('#slash [role=option]')]
+    const tap = document.createRange()
+    tap.selectNodeContents(document.querySelector('#slash .sl-tap') || document.createElement('i'))
+    return document.documentElement.scrollWidth <= innerWidth && pop.left >= 0 &&
+        pop.right <= innerWidth && tap.getClientRects().length <= 1 &&
+        rows.every((r) => r.scrollWidth <= r.clientWidth &&
+            r.querySelector('.a-desc').getBoundingClientRect().top >=
+            r.querySelector('.sl-name').getBoundingClientRect().bottom - 1)
+}"""
+
+
+def commands(items, loaded=True, refused=()):
+    """A command snapshot (L3 contract §4.1)."""
+    return {"commands": items, "skills_loaded": loaded, "unsupported_commands": sorted(refused)}
+
+
+class Commands:
+    """Stands in for the command snapshot until the console serves it: agent/get keeps the
+    console's reply and adds the snapshot set for its agent in `got`; agent/commands, which
+    loads Codex skills, answers from `loaded`, or fails with `fail`. A request held with
+    `hold` waits until released."""
+
+    def __init__(self, page):
+        self.page, self.got, self.loaded, self.held, self.asked = page, {}, {}, {}, []
+        self.fail = None
+
+    async def start(self):
+        await self.page.route("**/api/agent/get", self.get)
+        await self.page.route("**/api/agent/commands", self.load)
+        return self
+
+    def hold(self, path, agent):
+        self.held[path, agent] = gate = Reply()
+        return gate
+
+    async def wait(self, route, path):
+        agent = json.loads(route.request.post_data)["params"]["agent_id"]
+        self.asked.append((path, agent))
+        if gate := self.held.pop((path, agent), None):
+            gate.reached.set()
+            await gate.release.wait()
+        return agent
+
+    async def get(self, route):
+        reply = await (await route.fetch()).json()
+        agent = await self.wait(route, "get")
+        await route.fulfill(json={**reply, **self.got[agent]})
+
+    async def load(self, route):
+        agent = await self.wait(route, "commands")
+        if self.fail:
+            error = {"code": "SKILLS_UNAVAILABLE", "message": self.fail}
+            return await route.fulfill(status=503, json={"status": "error", "error": error})
+        await route.fulfill(json={"agent_id": agent, **self.loaded[agent]})
+
+
+async def open_agent(page, console, name):
+    await page.goto(console)
+    await expect(page.locator("#chatbar")).to_contain_text(name)
+    await expect(page.locator("main")).to_have_attribute("aria-busy", "false")
+
+
+async def test_slash_keyboard(page, paths, console):
+    """Typing / opens the commands above the draft, those that run now first. ↑↓ pick, Enter
+    or Tab fill one in and show its usage, Esc closes until the draft leaves the command. A
+    built-in that cannot run stays out of the draft; `\\/` is sent as text."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Coder"))["agent_id"]
+    hub = await Commands(page).start()
+    hub.got[aid] = commands(BUILTINS + SKILLS, refused=REFUSED)
+    sent = []
+
+    async def send(route):
+        sent.append(json.loads(route.request.post_data)["params"]["prompt"])
+        await route.fulfill(json={"status": "error", "error": {"message": "测试拦截"}})
+
+    await page.route("**/api/agent/send", send)
+    await open_agent(page, console, "Coder")
+    draft, pop = page.locator("#draft"), page.locator("#slash")
+    names, rows = pop.locator(".sl-name"), pop.get_by_role("option")
+    await draft.fill("/")
+    await expect(names).to_have_text(
+        [
+            *("/review", "/new", "/model", "/mcp", "/rename"),
+            *("/release-notes", "/ui-audit", "/plan"),
+            *("/compact", "/fork", "/undo", "/db-migrate"),
+        ]
+    )
+    # Built-ins carry no tag; skills name where they come from. Unavailable rows say why.
+    await expect(rows.filter(has_text="/review").locator(".sl-tag")).to_have_count(0)
+    await expect(rows.filter(has_text="/release-notes").locator(".sl-tag")).to_have_text(
+        "技能 · 项目"
+    )
+    await expect(rows.filter(has_text="/ui-audit").locator(".sl-tag")).to_have_text("技能 · 个人")
+    compact = rows.filter(has_text="/compact")
+    await expect(compact).to_have_attribute("aria-disabled", "true")
+    await expect(compact.locator(".sl-why")).to_have_text(FIRST_TURN)
+    await expect(rows.filter(has_text="/review")).to_contain_text("[--base <分支> | <说明>]")
+    await expect(pop.locator(".a-foot")).to_contain_text("Codex 内置命令与技能")
+    await shot(page, "slash-desktop-list")
+    # ↑↓ move the pick and wrap around; the draft points at the picked row.
+    selected = pop.locator('[aria-selected="true"]')
+    await expect(selected).to_contain_text("/review")
+    await page.keyboard.press("ArrowDown")
+    await expect(selected).to_contain_text("/new")
+    await expect(draft).to_have_attribute("aria-activedescendant", "slash-1")
+    await page.keyboard.press("ArrowUp")
+    await page.keyboard.press("ArrowUp")
+    await expect(selected).to_contain_text("/db-migrate")
+    # A built-in that cannot run now: Enter leaves the draft as it is.
+    await page.keyboard.press("ArrowUp")
+    await expect(selected).to_contain_text("/undo")
+    await page.keyboard.press("Enter")
+    await expect(rows.filter(has_text="/undo")).to_have_class(re.compile("sl-nope"))
+    await expect(draft).to_have_value("/")
+    # Typing filters: names starting with the text, in list order.
+    await page.keyboard.type("re")
+    await expect(names).to_have_text(["/review", "/rename", "/release-notes"])
+    # Tab fills the pick in; the list turns into its usage.
+    await page.keyboard.press("Tab")
+    await expect(draft).to_have_value("/review ")
+    await expect(draft).to_be_focused()
+    usage = pop.locator(".a-sig")
+    await expect(usage.locator("code")).to_have_text("/review [--base <分支> | <说明>]")
+    await expect(usage.locator(".sl-tag")).to_have_text("内置")
+    await expect(usage).to_contain_text("审查代码改动")
+    await expect(rows).to_have_count(0)
+    await shot(page, "slash-desktop-args")
+    # Esc closes until the draft leaves the command; a fresh / opens it again.
+    await page.keyboard.press("Escape")
+    await expect(pop).to_be_hidden()
+    await page.keyboard.type("main")
+    await expect(pop).to_be_hidden()
+    await draft.fill("")
+    await page.keyboard.type("/")
+    await expect(rows).to_have_count(12)
+    # A disabled skill fills in like text and says so; a click fills a row in too.
+    await page.keyboard.type("db")
+    await page.keyboard.press("Enter")
+    await expect(draft).to_have_value("/db-migrate ")
+    await expect(usage.locator(".a-sig-note.off")).to_have_text(
+        "已在 Codex 配置中禁用，发送后按普通文字交给 Codex。"
+    )
+    await draft.fill("/mo")
+    await rows.filter(has_text="/model").click()
+    await expect(draft).to_have_value("/model ")
+    await expect(draft).to_be_focused()
+    await expect(usage.locator("code")).to_have_text("/model [<模型> [强度]]")
+    # \/ is text: no list, and Enter sends the draft as it is.
+    await draft.fill("\\/status")
+    await expect(pop.locator(".a-note")).to_contain_text("按普通文字发送")
+    await expect(rows).to_have_count(0)
+    await page.keyboard.press("Enter")
+    await expect(page.locator("#toast")).to_contain_text("测试拦截")
+    assert sent == ["\\/status"]
+
+
+async def test_slash_skills_and_refused(page, paths, console):
+    """Codex built-ins show at once while the skills load; a failed load says why and can be
+    retried. A Codex command the console refuses is named so only once the skills are known,
+    and never when a skill of that name runs instead."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Coder"))["agent_id"]
+    hub = await Commands(page).start()
+    hub.got[aid] = commands(BUILTINS, loaded=False, refused=REFUSED)
+    hub.loaded[aid] = commands(BUILTINS + SKILLS, refused=REFUSED)
+    hub.fail = "技能暂时无法读取"
+    await open_agent(page, console, "Coder")
+    draft, pop = page.locator("#draft"), page.locator("#slash")
+    rows, note, status = pop.get_by_role("option"), pop.locator(".a-note"), pop.locator(".a-load")
+    await draft.fill("/")
+    await expect(rows).to_have_count(8)
+    await expect(status).to_contain_text("读取失败：技能暂时无法读取")
+    assert hub.asked == [("get", aid), ("commands", aid)]
+    # Not known yet: /status may be a skill.
+    await draft.fill("/status")
+    await expect(note).to_contain_text("没有名为 /status 的命令")
+    await expect(note).not_to_contain_text("不支持")
+    hub.fail = None
+    held = hub.hold("commands", aid)
+    await draft.fill("/")
+    await status.get_by_role("button", name="重新读取命令").click()
+    await held.arrived()
+    await expect(status).to_have_text("正在读取技能…")
+    await expect(rows).to_have_count(8)
+    await shot(page, "slash-desktop-skills-loading")
+    await draft.fill("/status")
+    await expect(note).not_to_contain_text("不支持")
+    held.release.set()
+    await expect(note).to_contain_text("/status 是 Codex 原生命令，控制台暂不支持")
+    await expect(note.locator("code")).to_have_text("\\/status")
+    await shot(page, "slash-desktop-refused")
+    await draft.fill("/status 现在")
+    await expect(note).to_contain_text("暂不支持")
+    # A skill of that name runs instead: no warning, the skill is listed.
+    await draft.fill("/plan")
+    await expect(pop.locator(".sl-name")).to_have_text(["/plan"])
+    await expect(note).to_have_count(0)
+    await draft.fill("/")
+    await expect(rows).to_have_count(12)
+    await expect(status).to_have_count(0)
+    # The same list on a phone.
+    await page.set_viewport_size({"width": 390, "height": 760})
+    await expect(pop.locator(".sl-tap")).to_be_visible()
+    assert await page.evaluate(SLASH_FITS)
+    await shot(page, "slash-phone-codex")
+
+
+async def test_slash_agy_phone(page, paths, console):
+    """AGY lists what its running CLI reported; before it runs the list says when it comes.
+    On a phone each row takes two lines, nothing runs off the screen, and a reply asked for
+    the agent shown before is dropped."""
+    await page.set_viewport_size({"width": 390, "height": 760})
+    api = await api_for(page, console)
+    cold = (await api("agent/create", "agy", name="Cold"))["agent_id"]
+    hot = (await api("agent/create", "agy", name="Hot"))["agent_id"]
+    hub = await Commands(page).start()
+    hub.got[cold] = commands(None)
+    long = "Plan the task step by step before making changes, then list the files to touch"
+    hub.got[hot] = commands(
+        [command("plan", "cli", long, "<task>"), command("learn", "cli", "Save what was learned")]
+    )
+    await open_agent(page, console, "Hot")
+    draft, pop = page.locator("#draft"), page.locator("#slash")
+    rows = pop.get_by_role("option")
+    await draft.fill("/")
+    await expect(pop.locator(".sl-name")).to_have_text(["/plan", "/learn"])
+    await expect(rows.locator(".sl-tag")).to_have_text(["AGY", "AGY"])
+    await expect(pop.locator(".sl-tap")).to_be_visible()
+    await expect(pop.locator(".sl-keys")).to_be_hidden()
+    await expect(pop.locator(".a-src")).to_have_text(
+        "列表由 AGY CLI 提供，未列出的 /命令也会原样发送"
+    )
+    assert await page.evaluate(SLASH_FITS)
+    await shot(page, "slash-phone-list")
+    await rows.filter(has_text="/plan").click()
+    await expect(draft).to_have_value("/plan ")
+    await expect(pop.locator(".a-sig code")).to_have_text("/plan <task>")
+    assert await page.evaluate(SLASH_FITS)
+    await shot(page, "slash-phone-args")
+    # The list of the agent shown before arrives late: the cold agent keeps its own note.
+    await draft.fill("")
+    late = hub.hold("get", hot)
+    await draft.fill("/")
+    await late.arrived()
+    await page.locator("#menu").click()
+    await page.locator("#agents .agent").filter(has_text="Cold").click()
+    await expect(page.locator("#chatbar")).to_contain_text("Cold")
+    await draft.fill("/")
+    note = pop.locator(".a-note")
+    await expect(note).to_contain_text("命令列表在 AGY 启动后提供")
+    async with page.expect_response("**/api/agent/get") as reply:
+        late.release.set()
+    await (await reply.value).finished()
+    await painted(page)
+    await expect(note).to_contain_text("命令列表在 AGY 启动后提供")
+    await expect(rows).to_have_count(0)
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    await shot(page, "slash-phone-cold")

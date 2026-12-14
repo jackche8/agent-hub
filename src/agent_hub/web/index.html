@@ -82,11 +82,13 @@
       </div>
       <div class="bottom" id="bottom" hidden>
         <div class="composer" id="composer">
+          <div id="slash" class="sl-pop" hidden></div>
           <textarea
             id="draft"
             rows="1"
             aria-label="输入消息"
-            placeholder="输入消息…"
+            aria-autocomplete="list"
+            placeholder="输入消息，或输入 / 选择命令"
             maxlength="500000"
           ></textarea>
           <button

@@ -25,6 +25,7 @@ import { drawers } from './drawers.js'
 import { entryOf, layout, size, traceHTML } from './trace.js'
 import { choose, forget, keepOnly as keepFolds, measure, partHTML, resize, setNewest } from './fold.js'
 import { RESTART, TITLE_RETRY, asked, begin, commit, connect, halt, land, queue, retry, scope } from './live.js'
+import { slashMenu } from './slash.js'
 
 document
   .querySelectorAll('[data-icon]')
@@ -73,6 +74,56 @@ const main = $('main')
 const draft = $('#draft')
 const thread = $('#thread')
 const phone = () => matchMedia('(max-width: 640px)').matches
+// Slash commands (L3 §4): the list above the draft shows the shown agent's command snapshot.
+// updateSlashCommands() takes a snapshot wherever it comes from. Until the conversation
+// snapshot and the agent.commands event carry it (FE-1), the list asks agent/get each time it
+// opens, and agent/commands, which loads them, while Codex skills are not loaded.
+const commands = { req: 0, snapshot: null, loading: false, error: null }
+const slash = slashMenu({
+  draft,
+  pop: $('#slash'),
+  need: () => askCommands(),
+  write(text) {
+    setDraft(text)
+    draft.focus()
+    draft.setSelectionRange(text.length, text.length)
+  },
+})
+const paintSlash = () =>
+  slash.show({ backend: current()?.backend, snapshot: commands.snapshot, loading: commands.loading, error: commands.error })
+function updateSlashCommands({ commands: list, skills_loaded, unsupported_commands }) {
+  const old = commands.snapshot
+  commands.snapshot = {
+    commands: Array.isArray(list) ? list : null,
+    skills_loaded,
+    unsupported_commands: Array.isArray(unsupported_commands) ? unsupported_commands : old?.unsupported_commands || [],
+  }
+  paintSlash()
+}
+// Another agent shows: its snapshot is not known yet, and replies asked for the last one drop.
+function forgetCommands() {
+  Object.assign(commands, { req: commands.req + 1, snapshot: null, loading: false, error: null })
+  paintSlash()
+}
+async function askCommands(path = commands.snapshot?.skills_loaded === false ? 'agent/commands' : 'agent/get') {
+  const a = current()
+  if (!a || commands.loading) return
+  const req = ++commands.req
+  Object.assign(commands, { loading: true, error: null })
+  paintSlash()
+  let res
+  try {
+    res = await call(path, a.backend, { agent_id: a.agent_id }, state.key)
+  } catch (e) {
+    if (req !== commands.req) return
+    Object.assign(commands, { loading: false, error: e.message })
+    return paintSlash()
+  }
+  if (req !== commands.req) return
+  commands.loading = false
+  updateSlashCommands(res)
+  if (path === 'agent/get' && res.skills_loaded === false) askCommands('agent/commands')
+}
 const project = (key) => state.projects.find((p) => p.key === key) || { name: key, folder: '' }
 const here = () => project(state.key)
 // Search and lazy branches share at most four agent list requests at a time.
@@ -92,6 +143,7 @@ function setDraft(text) {
   draft.style.height = 'auto'
   draft.style.height = Math.min(draft.scrollHeight + 2, window.innerHeight * 0.3) + 'px'
   saveDraft()
+  slash.paint()
 }
 const menu = () =>
   `<button id="menu" class="icon mobile" data-action="menu" aria-controls="rail" aria-expanded="${document.body.classList.contains('open')}" aria-label="项目与 Agent" title="项目与 Agent">${icon('menu')}</button>`
@@ -470,8 +522,10 @@ function watch(key, agent = null) {
   const s = { key, id, boot: null, epoch: 0, loading: false }
   for (const l of lists.values()) halt(l)
   stopTitles()
-  if (conv.key !== (id && key) || conv.id !== id)
+  if (conv.key !== (id && key) || conv.id !== id) {
     Object.assign(conv, { session: null, msgSeq: -1, sessionSeq: -1, cmdSeq: -1 })
+    forgetCommands()
+  }
   begin(conv)
   conv.titleGen++
   Object.assign(conv, {
@@ -1590,6 +1644,7 @@ thread.addEventListener(
 )
 draft.oninput = () => setDraft(draft.value)
 draft.onkeydown = (e) => {
+  if (slash.key(e)) return
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
     if (!$('#send').disabled) guarded(send, $('#send'))

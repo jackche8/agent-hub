@@ -3887,7 +3887,7 @@ if sys.argv[1:2] != ["acp"]:
     sys.exit(0)
 LONG = "Plan the task step by step before making changes, then list the files to touch"
 COMMANDS = [{"name": "plan", "description": LONG, "input": {"hint": "<task>"}},
-            {"name": "learn", "description": "Save what was learned"}]
+            {"name": "learn", "description": "Save what was learned"}, __LABEL__]
 def emit(o):
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", **o}) + "\n")
     sys.stdout.flush()
@@ -3909,6 +3909,14 @@ for raw in sys.stdin:
     elif mid is not None:
         emit({"id": mid, "result": {}})
 """
+# A command as a CLI may write it: runs of spaces, a line break and a word too long for any
+# line in its description, spaces that matter in its hint.
+LABEL = {
+    "name": "label",
+    "description": "Tag the run.  Checksum:\n" + "9f86d081884c7d65" * 8,
+    "input": {"hint": '--label "a  b"'},
+}
+FAKE_AGY_COMMANDS = FAKE_AGY_COMMANDS.replace("__LABEL__", json.dumps(LABEL))
 
 
 def install_cli(tmp_path, monkeypatch, name, script):
@@ -3946,6 +3954,23 @@ SLASH_FITS = """() => {
         rows.every((r) => r.scrollWidth <= r.clientWidth &&
             r.querySelector('.a-desc').getBoundingClientRect().top >=
             r.querySelector('.sl-name').getBoundingClientRect().bottom - 1)
+}"""
+# Long text from a CLI wraps inside the list: the picked row and the usage show all of it, and
+# nothing is wider than the list or the screen.
+SLASH_WRAPS = """() => {
+    const pop = document.getElementById('slash')
+    const full = [...pop.querySelectorAll('.a-opt.on .a-desc, .a-sig-head code, .a-sig-note')]
+    return document.documentElement.scrollWidth <= innerWidth && full.length > 0 &&
+        full.every((x) => x.scrollWidth <= x.clientWidth + 1 &&
+            x.getBoundingClientRect().right <= pop.getBoundingClientRect().right)
+}"""
+# The session list, the bar above the conversation and the session menu hold a long title:
+# nothing leaves the screen, the menu ends before the new-session button, and the button shows.
+TITLE_FITS = """() => {
+    const bar = document.getElementById('chatbar'), menu = document.getElementById('session')
+    const add = bar.querySelector('.new').getBoundingClientRect(), box = menu.getBoundingClientRect()
+    return document.documentElement.scrollWidth <= innerWidth && bar.scrollWidth <= bar.clientWidth &&
+        box.right <= add.left && add.right <= innerWidth && getComputedStyle(menu).textOverflow === 'ellipsis'
 }"""
 
 
@@ -4114,8 +4139,8 @@ async def test_slash_agy_phone(agy_commands, page, paths, console):
     await say(page, "你好")
     await expect(page.locator("#thread .turn .a.md")).to_have_text("收到")
     await draft.fill("/")
-    await expect(pop.locator(".sl-name")).to_have_text(["/plan", "/learn"])
-    await expect(rows.locator(".sl-tag")).to_have_text(["AGY", "AGY"])
+    await expect(pop.locator(".sl-name")).to_have_text(["/plan", "/learn", "/label"])
+    await expect(rows.locator(".sl-tag")).to_have_text(["AGY", "AGY", "AGY"])
     await expect(pop.locator(".sl-tap")).to_be_visible()
     await expect(pop.locator(".sl-keys")).to_be_hidden()
     await expect(pop.locator(".a-src")).to_have_text(
@@ -4310,3 +4335,50 @@ async def test_slash_result_cards(fake_codex, page, paths, console):
         assert await row.evaluate("b => b.getBoundingClientRect().height <= 44")
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     await shot(page, "slash-phone-model")
+
+
+async def test_long_text_fits(agy_commands, fake_codex, page, paths, console):
+    """What a CLI or a person writes is shown as written and laid out by the page: a long
+    session title ends in an ellipsis in the bar, and a command's long description and spaced
+    hint wrap inside the list, on a desktop and on a phone."""
+    api = await api_for(page, console)
+    await api("agent/create", "agy", name="Agy")
+    await api("agent/create", name="Coder")
+    draft, pop = page.locator("#draft"), page.locator("#slash")
+    title = "checkout-amount-format-review-" * 4 + "结算页金额格式复查与负数显示核对" * 3
+    for width, height in ((1280, 820), (390, 760)):
+        await page.set_viewport_size({"width": width, "height": height})
+        await open_agent(page, console, "Coder")
+        await say(page, f"/rename {title}")
+        # The backend keeps 72 characters for now (final review F1 #3); either way it begins so.
+        chosen = page.locator("#session option:checked")
+        await expect(chosen).to_have_text(re.compile("^" + re.escape(title[:72])))
+        assert await page.evaluate(TITLE_FITS)
+    await shot(page, "long-title-phone")
+
+    # The backend still folds the spaces in CLI text (L3 final review F1 #2). Until it passes
+    # them through, the reply gets the CLI's own text back.
+    async def as_written(route):
+        response = await route.fetch()
+        body = await response.json()
+        for c in body.get("commands") or []:
+            if c["name"] == "label":
+                c.update(description=LABEL["description"], argument_hint=LABEL["input"]["hint"])
+        await route.fulfill(response=response, json=body)
+
+    await page.route("**/api/agent/commands", as_written)
+    await page.locator("#menu").click()
+    await page.locator("#agents .agent").filter(has_text="Agy").click()
+    await say(page, "你好")
+    for width, height in ((390, 760), (1280, 820)):
+        await page.set_viewport_size({"width": width, "height": height})
+        await draft.fill("/la")
+        await expect(pop.locator(".a-opt.on")).to_contain_text("/label")
+        assert width > 640 or await page.evaluate(SLASH_FITS)
+        assert await page.evaluate(SLASH_WRAPS)
+        await page.keyboard.press("Tab")
+        await expect(pop.locator(".a-sig-head code")).to_have_text('/label --label "a  b"')
+        hint = await pop.locator(".a-sig-head code").evaluate("x => x.innerText")
+        assert hint == '/label --label "a  b"'
+        assert await page.evaluate(SLASH_WRAPS)
+        await shot(page, f"long-command-{'phone' if width < 640 else 'desktop'}")

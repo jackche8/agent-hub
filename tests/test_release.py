@@ -48,6 +48,8 @@ def _write_fake_proc(
     cmdline: tuple[str, ...],
     comm: str = "python",
     state: str = "S",
+    environ: dict[str, str] | None = None,
+    cwd: Path | None = None,
 ) -> None:
     pdir = proc_root / str(pid)
     pdir.mkdir(parents=True, exist_ok=True)
@@ -55,6 +57,19 @@ def _write_fake_proc(
     tail = [state, str(ppid), str(pgid)] + ["0"] * 16 + [str(starttime), "0", "0"]
     (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(tail) + "\n", encoding="utf-8")
     (pdir / "cmdline").write_bytes(b"\x00".join(s.encode("utf-8") for s in cmdline) + b"\x00")
+    env_file = pdir / "environ"
+    if environ is not None:
+        raw_env = b"\x00".join(f"{k}={v}".encode() for k, v in environ.items())
+        env_file.write_bytes(raw_env + (b"\x00" if raw_env else b""))
+    elif env_file.exists():
+        env_file.unlink()
+    cwd_link = pdir / "cwd"
+    if cwd is not None:
+        if cwd_link.exists() or cwd_link.is_symlink():
+            cwd_link.unlink()
+        cwd_link.symlink_to(cwd)
+    elif cwd_link.is_symlink():
+        cwd_link.unlink()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -180,11 +195,12 @@ def _cleanup_pids(pids: list[int]) -> None:
 def test_l2_regular_drain_wait_resume_and_restart(tmp_path):
     """Regular L2 release: drain -> wait active_ops & pending_finishes -> install -> restart or resume."""
     data_dir = tmp_path / "state"
-    data_dir.mkdir()
+    data_dir.mkdir(exist_ok=True)
     (data_dir / "service.token").write_text("tok-secret", encoding="utf-8")
     prod_venv = tmp_path / "prod-venv"
 
     events: list[str] = []
+    target_commit = "deadbeef1234567890"
     # 1st poll: active_ops=1; 2nd poll: active_ops=0, pending_finishes=1; 3rd poll: both 0!
     health_seq = [
         {
@@ -195,6 +211,9 @@ def test_l2_regular_drain_wait_resume_and_restart(tmp_path):
             "running_turns": 1,
             "pooled_processes": 1,
             "version": "0.1.0",
+            "commit": "00000000oldcommit",
+            "boot_id": "boot0001",
+            "pid": 1001,
         },
         {
             "status": "ok",
@@ -204,6 +223,9 @@ def test_l2_regular_drain_wait_resume_and_restart(tmp_path):
             "running_turns": 0,
             "pooled_processes": 1,
             "version": "0.1.0",
+            "commit": "00000000oldcommit",
+            "boot_id": "boot0001",
+            "pid": 1001,
         },
         {
             "status": "ok",
@@ -213,6 +235,9 @@ def test_l2_regular_drain_wait_resume_and_restart(tmp_path):
             "running_turns": 0,
             "pooled_processes": 0,
             "version": "0.1.0",
+            "commit": "00000000oldcommit",
+            "boot_id": "boot0001",
+            "pid": 1001,
         },
         {
             "status": "ok",
@@ -221,7 +246,10 @@ def test_l2_regular_drain_wait_resume_and_restart(tmp_path):
             "pending_finishes": 0,
             "running_turns": 0,
             "pooled_processes": 0,
-            "version": "0.2.0",
+            "version": "0.1.0",
+            "commit": target_commit,
+            "boot_id": "boot0002",
+            "pid": 1002,
         },
     ]
     state = {"idx": 0, "draining": False, "restarted": False}
@@ -231,7 +259,8 @@ def test_l2_regular_drain_wait_resume_and_restart(tmp_path):
         if url.endswith("/api/health"):
             if state["restarted"]:
                 return 200, health_seq[-1]
-            cur = health_seq[min(state["idx"], len(health_seq) - 2)]
+            cur = dict(health_seq[min(state["idx"], len(health_seq) - 2)])
+            cur["draining"] = state["draining"]
             state["idx"] += 1
             return 200, cur
         if url.endswith("/internal/admin/drain"):
@@ -249,7 +278,7 @@ def test_l2_regular_drain_wait_resume_and_restart(tmp_path):
     def fake_cmd(argv: list[str]):
         if argv[:3] == ["git", "-C", str(tmp_path)]:
             if "rev-parse" in argv:
-                return _cp(stdout="deadbeef1234567890\n")
+                return _cp(stdout=f"{target_commit}\n")
             return _cp(stdout="")
         if argv == ["systemctl", "--user", "restart", "agent-hub.service"]:
             events.append("restart")
@@ -296,7 +325,7 @@ def test_l2_regular_drain_wait_resume_and_restart(tmp_path):
 def test_l2_release_refuses_pending_finishes_timeout_and_allows_force(tmp_path):
     """R3-5: pending_finishes > 0 (even when active_ops == 0) blocks default release & auto-resumes; --force warns & proceeds."""
     data_dir = tmp_path / "state"
-    data_dir.mkdir()
+    data_dir.mkdir(exist_ok=True)
     (data_dir / "service.token").write_text("tok-r35", encoding="utf-8")
     empty_proc = tmp_path / "empty_proc"
     empty_proc.mkdir()
@@ -315,7 +344,10 @@ def test_l2_release_refuses_pending_finishes_timeout_and_allows_force(tmp_path):
                     "pending_finishes": 0,
                     "running_turns": 0,
                     "pooled_processes": 0,
-                    "version": "0.2.0",
+                    "version": "0.1.0",
+                    "commit": "cafebabe1234",
+                    "boot_id": "boot-r35-new",
+                    "pid": 2002,
                 }
             # active_ops == 0, yet pending_finishes == 2 MUST block default release!
             return 200, {
@@ -326,13 +358,30 @@ def test_l2_release_refuses_pending_finishes_timeout_and_allows_force(tmp_path):
                 "running_turns": 0,
                 "pooled_processes": 0,
                 "version": "0.1.0",
+                "commit": "oldcommit0000",
+                "boot_id": "boot-r35-old",
+                "pid": 2001,
             }
         if url.endswith("/internal/admin/drain"):
             events.append("drain")
-            return 200, {"status": "ok", "draining": True, "active_ops": 0, "pending_finishes": 2}
+            return 200, {
+                "status": "ok",
+                "draining": True,
+                "active_ops": 0,
+                "pending_finishes": 2,
+                "boot_id": "boot-r35-old",
+                "pid": 2001,
+            }
         if url.endswith("/internal/admin/resume"):
             events.append("resume")
-            return 200, {"status": "ok", "draining": False, "active_ops": 0, "pending_finishes": 2}
+            return 200, {
+                "status": "ok",
+                "draining": False,
+                "active_ops": 0,
+                "pending_finishes": 2,
+                "boot_id": "boot-r35-old",
+                "pid": 2001,
+            }
         raise AssertionError(url)
 
     def fake_cmd(argv: list[str]):
@@ -384,22 +433,47 @@ def test_l2_release_refuses_pending_finishes_timeout_and_allows_force(tmp_path):
 def test_l2_release_timeout_while_active_ops_and_404_reject(tmp_path):
     """Active turn timeout auto-resumes; 404 /api/health redirects user to --migrate-l1."""
     data_dir = tmp_path / "state"
-    data_dir.mkdir()
+    data_dir.mkdir(exist_ok=True)
     (data_dir / "service.token").write_text("tok-busy", encoding="utf-8")
     empty_proc = tmp_path / "empty_proc"
     empty_proc.mkdir()
     events: list[str] = []
     now = [0.0]
 
+    draining = [False]
+
     def busy_http(_m: str, url: str, _h: dict[str, str] | None, _t: float):
         if url.endswith("/api/health"):
-            return 200, {"status": "ok", "draining": True, "active_ops": 1, "pending_finishes": 0}
+            return 200, {
+                "status": "ok",
+                "draining": draining[0],
+                "active_ops": 1,
+                "pending_finishes": 0,
+                "boot_id": "boot-busy",
+                "pid": 3001,
+            }
         if url.endswith("/internal/admin/drain"):
             events.append("drain")
-            return 200, {"status": "ok", "draining": True, "active_ops": 1, "pending_finishes": 0}
+            draining[0] = True
+            return 200, {
+                "status": "ok",
+                "draining": True,
+                "active_ops": 1,
+                "pending_finishes": 0,
+                "boot_id": "boot-busy",
+                "pid": 3001,
+            }
         if url.endswith("/internal/admin/resume"):
             events.append("resume")
-            return 200, {"status": "ok", "draining": False, "active_ops": 1, "pending_finishes": 0}
+            draining[0] = False
+            return 200, {
+                "status": "ok",
+                "draining": False,
+                "active_ops": 1,
+                "pending_finishes": 0,
+                "boot_id": "boot-busy",
+                "pid": 3001,
+            }
         raise AssertionError(url)
 
     def git_only(argv: list[str]):
@@ -493,13 +567,23 @@ def test_migrate_l1_port_ownership_validation(tmp_path):
     (prod_venv / "bin").mkdir(parents=True)
     # Symlink bin/python to real interpreter (testing Linux venv symlink behavior!)
     (prod_venv / "bin/python").symlink_to(Path(sys.executable))
+    target_state = tmp_path / "state"
     _write_fake_proc(
         fake_proc,
         5501,
         ppid=1,
         pgid=5501,
         starttime=12345,
-        cmdline=(str(prod_venv / "bin/python"), "-m", "agent_hub", "serve", "--port", "49123"),
+        cmdline=(
+            str(prod_venv / "bin/python"),
+            "-m",
+            "agent_hub",
+            "serve",
+            "--port",
+            "49123",
+            "--data-dir",
+            str(target_state),
+        ),
     )
     _write_fake_proc(
         fake_proc,
@@ -563,7 +647,7 @@ def test_migrate_l1_two_layer_independent_pgid_force_convergence_and_dry_run(tmp
     project = tmp_path / "proj"
     project.mkdir()
     data_dir = tmp_path / "state"
-    data_dir.mkdir()
+    data_dir.mkdir(exist_ok=True)
     other_data = tmp_path / "other_state"
     other_data.mkdir()
 
@@ -575,7 +659,15 @@ def test_migrate_l1_two_layer_independent_pgid_force_convergence_and_dry_run(tmp
 
     # Fake L1 serve daemon process (so verify_port_ownership checks a real /proc/<pid>!)
     fake_serve = subprocess.Popen(
-        [str(prod_venv / "bin/python"), "-c", "import time; time.sleep(60)", "agent-hub", "serve"],
+        [
+            str(prod_venv / "bin/python"),
+            "-c",
+            "import time; time.sleep(60)",
+            "agent-hub",
+            "serve",
+            "--data-dir",
+            str(data_dir),
+        ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -641,13 +733,18 @@ def test_migrate_l1_two_layer_independent_pgid_force_convergence_and_dry_run(tmp
             raise AssertionError(f"Unexpected cmd {argv}")
 
         def fake_http(_m: str, url: str, _h: dict[str, str] | None, _t: float):
-            if url.endswith("/api/health") and restarted[0]:
+            if url.endswith("/api/health"):
+                if not restarted[0]:
+                    return 404, None
                 return 200, {
                     "status": "ok",
                     "draining": False,
                     "active_ops": 0,
                     "pending_finishes": 0,
-                    "version": "0.2.0",
+                    "version": "0.1.0",
+                    "commit": "b2edee5abcde",
+                    "boot_id": "boot-l2-new",
+                    "pid": fake_serve.pid + 10000,
                 }
             raise AssertionError(url)
 
@@ -741,13 +838,21 @@ def test_migrate_l1_step3a_wait_and_hard_recheck_refuses_restart_on_survivor(tmp
     project = tmp_path / "proj"
     project.mkdir()
     data_dir = tmp_path / "state"
-    data_dir.mkdir()
+    data_dir.mkdir(exist_ok=True)
     prod_venv = tmp_path / "prod_venv"
     (prod_venv / "bin").mkdir(parents=True)
     (prod_venv / "bin/python").symlink_to(Path(sys.executable))
 
     fake_serve = subprocess.Popen(
-        [str(prod_venv / "bin/python"), "-c", "import time; time.sleep(60)", "agent-hub", "serve"],
+        [
+            str(prod_venv / "bin/python"),
+            "-c",
+            "import time; time.sleep(60)",
+            "agent-hub",
+            "serve",
+            "--data-dir",
+            str(data_dir),
+        ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -799,14 +904,21 @@ def test_migrate_l1_step3a_wait_and_hard_recheck_refuses_restart_on_survivor(tmp
             port=49223,
             run_cmd=fake_cmd,
             http_request=lambda _m, _u, _h, _t: (
-                200,
-                {
-                    "status": "ok",
-                    "draining": False,
-                    "active_ops": 0,
-                    "pending_finishes": 0,
-                    "version": "0.2.0",
-                },
+                (
+                    200,
+                    {
+                        "status": "ok",
+                        "draining": False,
+                        "active_ops": 0,
+                        "pending_finishes": 0,
+                        "version": "0.1.0",
+                        "commit": "aabbccdd1122",
+                        "boot_id": "boot-step3a-new",
+                        "pid": fake_serve.pid + 10000,
+                    },
+                )
+                if restarted[0]
+                else (404, None)
             ),
             install_fn=lambda _c, _r, v: str(v / "pkg"),
             kill_pid=lambda p, s: signals.append(("kill", p, s)),
@@ -833,7 +945,15 @@ def test_migrate_l1_step3a_wait_and_hard_recheck_refuses_restart_on_survivor(tmp
             ppid=1,
             pgid=fake_serve.pid,
             starttime=777,
-            cmdline=(str(prod_venv / "bin/python"), "-c", "x", "agent-hub", "serve"),
+            cmdline=(
+                str(prod_venv / "bin/python"),
+                "-c",
+                "x",
+                "agent-hub",
+                "serve",
+                "--data-dir",
+                str(data_dir),
+            ),
         )
         _write_fake_proc(
             fake_proc,
@@ -861,6 +981,7 @@ def test_migrate_l1_step3a_wait_and_hard_recheck_refuses_restart_on_survivor(tmp
             port=49223,
             proc_root=fake_proc,
             run_cmd=fake_cmd,
+            http_request=lambda _m, _u, _h, _t: (404, None),
             install_fn=lambda _c, _r, v: str(v / "pkg"),
             kill_pid=lambda _p, _s: None,
             kill_pgid=lambda _g, _s: None,
@@ -888,7 +1009,7 @@ def test_fingerprint_mismatch_prevents_pid_reuse_collateral_kill(tmp_path):
     project = tmp_path / "proj"
     project.mkdir()
     data_dir = tmp_path / "state"
-    data_dir.mkdir()
+    data_dir.mkdir(exist_ok=True)
     fake_proc = tmp_path / "fp_proc"
     fake_proc.mkdir()
 
@@ -1054,3 +1175,939 @@ def test_fingerprint_mismatch_prevents_pid_reuse_collateral_kill(tmp_path):
     parsed = release.read_proc(fake_proc, 61099)
     assert parsed is not None
     assert (parsed.pid, parsed.ppid, parsed.pgid, parsed.starttime) == (61099, 61001, 61099, 445566)
+
+
+def test_f1_4_drain_timeout_recovers_and_resume_503_fails_on_real_serve(paths, tmp_path):
+    """F1-4: real isolated serve daemon — uncertain drain timeout resumes & verifies draining=false;
+    resume 503 or unverified draining=true fails loudly with manual recovery steps."""
+    proc, port = start_test_serve(paths)
+    empty_proc = tmp_path / "empty_proc"
+    empty_proc.mkdir()
+    try:
+        commit = "f14aabbccdd00112233445566778899aabbccdd0"
+
+        def git_cmd(argv: list[str]):
+            if argv[0] == "git":
+                return _cp(stdout=f"{commit}\n" if "rev-parse" in argv else "")
+            raise AssertionError(f"Unexpected cmd {argv}")
+
+        # 4a: drain ACTUALLY applies on the real server, then response times out!
+        seen_paths: list[str] = []
+
+        def timeout_after_real_drain(
+            method: str, url: str, headers: dict[str, str] | None, timeout: float
+        ):
+            seen_paths.append(f"{method} {url}")
+            res = release._default_http_request(method, url, headers, timeout)
+            if url.endswith("/internal/admin/drain"):
+                assert res[0] == 200 and res[1] is not None and res[1]["draining"] is True
+                raise TimeoutError("simulated read timeout after drain took effect")
+            return res
+
+        err_4a = io.StringIO()
+        env_4a = ReleaseEnv(
+            root=ROOT,
+            prod_venv=tmp_path / "venv",
+            data_dir=paths.data,
+            port=port,
+            proc_root=empty_proc,
+            http_request=timeout_after_real_drain,
+            run_cmd=git_cmd,
+            install_fn=lambda *_: (_ for _ in ()).throw(AssertionError("must not install")),
+            out=io.StringIO(),
+            err=err_4a,
+        )
+        with pytest.raises(ReleaseError, match="排空状态未知"):
+            release.execute_release(env_4a, restart=True, wait_timeout=5.0)
+        assert any(p.endswith("/internal/admin/resume") for p in seen_paths)
+        assert "draining=false 已核实" in err_4a.getvalue()
+        st, h = release._default_http_request(
+            "GET", f"http://127.0.0.1:{port}/api/health", None, 2.0
+        )
+        assert st == 200 and h is not None and h["draining"] is False
+
+        # 4b: non-restart path where POST /internal/admin/resume returns 503 leaving real serve draining=true!
+        def resume_returns_503(
+            method: str, url: str, headers: dict[str, str] | None, timeout: float
+        ):
+            if url.endswith("/internal/admin/resume"):
+                return 503, {"error": {"code": "UNAVAILABLE", "message": "injected 503"}}
+            return release._default_http_request(method, url, headers, timeout)
+
+        err_4b = io.StringIO()
+        env_4b = ReleaseEnv(
+            root=ROOT,
+            prod_venv=tmp_path / "venv",
+            data_dir=paths.data,
+            port=port,
+            proc_root=empty_proc,
+            http_request=resume_returns_503,
+            run_cmd=git_cmd,
+            install_fn=lambda _c, _r, v: str(v / "pkg"),
+            out=io.StringIO(),
+            err=err_4b,
+        )
+        with pytest.raises(ReleaseError) as exc_4b:
+            release.execute_release(env_4b, restart=False, wait_timeout=5.0)
+        assert "503" in str(exc_4b.value)
+        assert "/internal/admin/resume" in str(exc_4b.value)
+        assert "/api/health" in str(exc_4b.value)
+        assert "人工恢复步骤" in err_4b.getvalue()
+        # Confirm server really was left draining (503 did not un-drain), then restore cleanly.
+        st_d, h_d = release._default_http_request(
+            "GET", f"http://127.0.0.1:{port}/api/health", None, 2.0
+        )
+        assert st_d == 200 and h_d is not None and h_d["draining"] is True
+        tok = (paths.data / "service.token").read_text(encoding="utf-8").strip()
+        st_r, _ = release._default_http_request(
+            "POST",
+            f"http://127.0.0.1:{port}/internal/admin/resume",
+            {"X-Agent-Token": tok},
+            2.0,
+        )
+        assert st_r == 200
+
+        # 4c: resume returns 200 (lied!), yet GET /api/health still shows draining=True!
+        def resume_lies_200(method: str, url: str, headers: dict[str, str] | None, timeout: float):
+            if url.endswith("/internal/admin/resume"):
+                return 200, {"status": "ok", "draining": False}
+            return release._default_http_request(method, url, headers, timeout)
+
+        err_4c = io.StringIO()
+        env_4c = ReleaseEnv(
+            root=ROOT,
+            prod_venv=tmp_path / "venv",
+            data_dir=paths.data,
+            port=port,
+            proc_root=empty_proc,
+            http_request=resume_lies_200,
+            run_cmd=git_cmd,
+            install_fn=lambda _c, _r, v: str(v / "pkg"),
+            out=io.StringIO(),
+            err=err_4c,
+        )
+        with pytest.raises(ReleaseError, match="未确认 draining=false"):
+            release.execute_release(env_4c, restart=False, wait_timeout=5.0)
+        assert "人工恢复步骤" in err_4c.getvalue()
+        st_r2, _ = release._default_http_request(
+            "POST",
+            f"http://127.0.0.1:{port}/internal/admin/resume",
+            {"X-Agent-Token": tok},
+            2.0,
+        )
+        assert st_r2 == 200
+
+        # 4d: wait timeout when resume ALSO returns 503 must NOT falsely say "已自动恢复接单"!
+        now = [0.0]
+
+        def busy_and_resume_503(_m: str, url: str, _h: dict[str, str] | None, _t: float):
+            if url.endswith("/api/health"):
+                return 200, {
+                    "status": "ok",
+                    "draining": True,
+                    "active_ops": 1,
+                    "pending_finishes": 0,
+                    "boot_id": "b1",
+                    "pid": 100,
+                }
+            if url.endswith("/internal/admin/drain"):
+                return 200, {
+                    "status": "ok",
+                    "draining": True,
+                    "active_ops": 1,
+                    "pending_finishes": 0,
+                    "boot_id": "b1",
+                    "pid": 100,
+                }
+            if url.endswith("/internal/admin/resume"):
+                return 503, {"error": {"code": "UNAVAILABLE"}}
+            raise AssertionError(url)
+
+        env_4d = ReleaseEnv(
+            root=ROOT,
+            prod_venv=tmp_path / "venv",
+            data_dir=paths.data,
+            port=port,
+            proc_root=empty_proc,
+            http_request=busy_and_resume_503,
+            run_cmd=git_cmd,
+            install_fn=lambda *_: (_ for _ in ()).throw(AssertionError("must not install")),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + max(dt, 0.5)),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        with pytest.raises(ReleaseError) as exc_4d:
+            release.execute_release(env_4d, restart=True, wait_timeout=1.0)
+        msg_4d = str(exc_4d.value)
+        assert "已自动恢复接单" not in msg_4d
+        assert "自动恢复接单失败" in msg_4d
+        assert "人工恢复步骤" in msg_4d
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_f1_5_migrate_l1_refuses_already_l2_and_mismatched_data_dir(paths, tmp_path):
+    """F1-5: --migrate-l1 rejects already-running L2 (even with pending_finishes=1) and enforces effective data_dir."""
+    prod_venv = tmp_path / "prod_venv"
+    (prod_venv / "bin").mkdir(parents=True)
+    (prod_venv / "bin/python").symlink_to(Path(sys.executable))
+    data_dir = tmp_path / "state"
+    data_dir.mkdir(exist_ok=True)
+    other_data = tmp_path / "other_state"
+    other_data.mkdir()
+
+    fake_proc = tmp_path / "fake_proc"
+    fake_proc.mkdir()
+    _write_fake_proc(
+        fake_proc,
+        5510,
+        ppid=1,
+        pgid=5510,
+        starttime=12345,
+        cmdline=(
+            str(prod_venv / "bin/python"),
+            "-m",
+            "agent_hub",
+            "serve",
+            "--port",
+            "49130",
+            "--data-dir",
+            str(data_dir),
+        ),
+    )
+
+    def make_cmd(main_pid: int, *, unit_env: str = "", unit_wd: str = ""):
+        def fake_cmd(argv: list[str]):
+            if argv[0] == "git":
+                return _cp(stdout="abcdef0123456789\n" if "rev-parse" in argv else "")
+            if argv == ["systemctl", "--user", "is-active", "agent-hub.service"]:
+                return _cp(stdout="active\n")
+            if argv == [
+                "systemctl",
+                "--user",
+                "show",
+                "-p",
+                "MainPID",
+                "--value",
+                "agent-hub.service",
+            ]:
+                return _cp(stdout=f"{main_pid}\n")
+            if argv == [
+                "systemctl",
+                "--user",
+                "show",
+                "-p",
+                "Environment",
+                "--value",
+                "agent-hub.service",
+            ]:
+                return _cp(stdout=unit_env + ("\n" if unit_env else ""))
+            if argv == [
+                "systemctl",
+                "--user",
+                "show",
+                "-p",
+                "WorkingDirectory",
+                "--value",
+                "agent-hub.service",
+            ]:
+                return _cp(stdout=unit_wd + ("\n" if unit_wd else ""))
+            if argv == ["ss", "-ltnp", "sport = :49130"]:
+                return _cp(
+                    stdout=f'LISTEN 0 128 127.0.0.1:49130 0.0.0.0:* users:(("python",pid={main_pid},fd=3))\n'
+                )
+            if argv == ["systemctl", "--user", "restart", "agent-hub.service"]:
+                raise AssertionError("MUST NOT restart when precondition fails")
+            raise AssertionError(argv)
+
+        return fake_cmd
+
+    # 5a-1: Simulated L2 with pending_finishes=1 -> --migrate-l1 --restart MUST be refused!
+    env_l2 = ReleaseEnv(
+        root=tmp_path,
+        prod_venv=prod_venv,
+        data_dir=data_dir,
+        port=49130,
+        proc_root=fake_proc,
+        run_cmd=make_cmd(5510),
+        http_request=lambda _m, _u, _h, _t: (
+            200,
+            {
+                "status": "ok",
+                "draining": False,
+                "active_ops": 0,
+                "pending_finishes": 1,
+                "version": "0.1.0",
+                "commit": "oldcommit",
+                "boot_id": "b-old",
+                "pid": 5510,
+            },
+        ),
+        install_fn=lambda *_: (_ for _ in ()).throw(AssertionError("must not install")),
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    with pytest.raises(ReleaseError, match="已运行 L2 服务"):
+        release.execute_release(env_l2, migrate_l1=True, restart=True)
+
+    # 5a-2: Real isolated L2 serve daemon -> --migrate-l1 --restart MUST be refused!
+    proc, port = start_test_serve(paths)
+    try:
+        env_real_l2 = ReleaseEnv(
+            root=ROOT,
+            prod_venv=prod_venv,
+            data_dir=paths.data,
+            port=port,
+            run_cmd=make_cmd(proc.pid),
+            install_fn=lambda *_: (_ for _ in ()).throw(AssertionError("must not install")),
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        with pytest.raises(ReleaseError, match="改用常规发布"):
+            release.execute_release(env_real_l2, migrate_l1=True, restart=True)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+    # 5b-1: Explicit --data-dir mismatch in cmdline -> refused before install/restart!
+    env_bad_dir = ReleaseEnv(
+        root=tmp_path,
+        prod_venv=prod_venv,
+        data_dir=other_data,
+        port=49130,
+        proc_root=fake_proc,
+        run_cmd=make_cmd(5510),
+        http_request=lambda _m, _u, _h, _t: (404, None),
+        install_fn=lambda *_: (_ for _ in ()).throw(AssertionError("must not install")),
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    with pytest.raises(ReleaseError, match="实际生效的数据目录"):
+        release.execute_release(env_bad_dir, migrate_l1=True, restart=True)
+
+    # 5b-2: Omitted --data-dir resolved via /proc/<pid>/environ HOME (mismatch rejected, match accepted)
+    home_a = tmp_path / "home_a"
+    home_b = tmp_path / "home_b"
+    state_a = home_a / ".local/state/agent-hub"
+    state_b = home_b / ".local/state/agent-hub"
+    state_a.mkdir(parents=True)
+    state_b.mkdir(parents=True)
+    _write_fake_proc(
+        fake_proc,
+        5511,
+        ppid=1,
+        pgid=5511,
+        starttime=12346,
+        cmdline=(str(prod_venv / "bin/python"), "-m", "agent_hub", "serve", "--port", "49130"),
+        environ={"HOME": str(home_a), "PATH": "/usr/bin"},
+    )
+    env_home_mismatch = ReleaseEnv(
+        root=tmp_path,
+        prod_venv=prod_venv,
+        data_dir=state_b,
+        port=49130,
+        proc_root=fake_proc,
+        run_cmd=make_cmd(5511),
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    with pytest.raises(ReleaseError, match="实际生效的数据目录"):
+        release.verify_port_ownership(env_home_mismatch)
+
+    env_home_match = ReleaseEnv(
+        root=tmp_path,
+        prod_venv=prod_venv,
+        data_dir=state_a,
+        port=49130,
+        proc_root=fake_proc,
+        run_cmd=make_cmd(5511),
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    pid_ok, _ = release.verify_port_ownership(env_home_match)
+    assert pid_ok == 5511
+
+    # 5b-3: Relative --data-dir resolved via /proc/<pid>/cwd symlink
+    rel_base = tmp_path / "rel_cwd"
+    rel_state = rel_base / "my_state"
+    rel_state.mkdir(parents=True)
+    _write_fake_proc(
+        fake_proc,
+        5512,
+        ppid=1,
+        pgid=5512,
+        starttime=12347,
+        cmdline=(
+            str(prod_venv / "bin/python"),
+            "-m",
+            "agent_hub",
+            "serve",
+            "--data-dir=my_state",
+        ),
+        cwd=rel_base,
+    )
+    env_rel_ok = ReleaseEnv(
+        root=tmp_path,
+        prod_venv=prod_venv,
+        data_dir=rel_state,
+        port=49130,
+        proc_root=fake_proc,
+        run_cmd=make_cmd(5512),
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    assert release.verify_port_ownership(env_rel_ok)[0] == 5512
+
+    # 5b-4: Omitted --data-dir with unreadable /proc/environ falls back to unit Environment; missing HOME rejected!
+    _write_fake_proc(
+        fake_proc,
+        5513,
+        ppid=1,
+        pgid=5513,
+        starttime=12348,
+        cmdline=(str(prod_venv / "bin/python"), "-m", "agent_hub", "serve"),
+    )
+    env_unit_ok = ReleaseEnv(
+        root=tmp_path,
+        prod_venv=prod_venv,
+        data_dir=state_a,
+        port=49130,
+        proc_root=fake_proc,
+        run_cmd=make_cmd(5513, unit_env=f"HOME={home_a}"),
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    assert release.verify_port_ownership(env_unit_ok)[0] == 5513
+
+    env_unknown_home = ReleaseEnv(
+        root=tmp_path,
+        prod_venv=prod_venv,
+        data_dir=state_a,
+        port=49130,
+        proc_root=fake_proc,
+        run_cmd=make_cmd(5513, unit_env=""),
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    with pytest.raises(ReleaseError, match="无法核实实际生效的数据目录"):
+        release.verify_port_ownership(env_unknown_home)
+
+
+def test_f1_5_post_restart_verification_failures_and_real_isolated_restart(paths, tmp_path):
+    """F1-5: post-restart fails on non-zero pending_finishes, commit mismatch, or unchanged instance;
+    succeeds end-to-end against two real isolated PEP-405 serve instances."""
+    data_dir = tmp_path / "mock_state"
+    data_dir.mkdir()
+    (data_dir / "service.token").write_text("tok-v", encoding="utf-8")
+    empty_proc = tmp_path / "empty_proc"
+    empty_proc.mkdir()
+    target_commit = "1234567890abcdef1234567890abcdef12345678"
+
+    def run_case(post_health: dict[str, object]) -> tuple[ReleaseError, list[str]]:
+        restarted = [False]
+        draining = [False]
+        events: list[str] = []
+        now = [0.0]
+
+        def fake_http(_m: str, url: str, _h: dict[str, str] | None, _t: float):
+            if url.endswith("/api/health"):
+                if restarted[0]:
+                    return 200, dict(post_health)
+                return 200, {
+                    "status": "ok",
+                    "draining": draining[0],
+                    "active_ops": 0,
+                    "pending_finishes": 0,
+                    "version": "0.1.0",
+                    "commit": "0000000000000000000000000000000000000000",
+                    "boot_id": "boot-old",
+                    "pid": 4001,
+                }
+            if url.endswith("/internal/admin/drain"):
+                events.append("drain")
+                draining[0] = True
+                return 200, {
+                    "status": "ok",
+                    "draining": True,
+                    "active_ops": 0,
+                    "pending_finishes": 0,
+                    "boot_id": "boot-old",
+                    "pid": 4001,
+                }
+            if url.endswith("/internal/admin/resume"):
+                events.append("resume")
+                draining[0] = False
+                return 200, {
+                    "status": "ok",
+                    "draining": False,
+                    "active_ops": 0,
+                    "pending_finishes": 0,
+                }
+            raise AssertionError(url)
+
+        def fake_cmd(argv: list[str]):
+            if argv[0] == "git":
+                return _cp(stdout=f"{target_commit}\n" if "rev-parse" in argv else "")
+            if argv == ["systemctl", "--user", "restart", "agent-hub.service"]:
+                events.append("restart")
+                restarted[0] = True
+                return _cp()
+            raise AssertionError(argv)
+
+        env = ReleaseEnv(
+            root=tmp_path,
+            prod_venv=tmp_path / "venv",
+            data_dir=data_dir,
+            port=49131,
+            proc_root=empty_proc,
+            http_request=fake_http,
+            run_cmd=fake_cmd,
+            install_fn=lambda _c, _r, v: str(v / "pkg"),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + max(dt, 0.5)),
+            health_wait_sec=1.5,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        with pytest.raises(ReleaseError) as exc:
+            release.execute_release(env, restart=True, wait_timeout=5.0)
+        return exc.value, events
+
+    # Case 1: pending_finishes > 0 after restart -> MUST fail!
+    err_pending, _ = run_case(
+        {
+            "status": "ok",
+            "draining": False,
+            "active_ops": 0,
+            "pending_finishes": 1,
+            "version": "0.1.0",
+            "commit": target_commit,
+            "boot_id": "boot-new",
+            "pid": 4002,
+        }
+    )
+    assert "pending_finishes" in str(err_pending)
+
+    # Case 2: commit mismatch after restart -> MUST fail!
+    err_commit, _ = run_case(
+        {
+            "status": "ok",
+            "draining": False,
+            "active_ops": 0,
+            "pending_finishes": 0,
+            "version": "0.1.0",
+            "commit": "wrongcommit99999999999999999999999999999",
+            "boot_id": "boot-new",
+            "pid": 4002,
+        }
+    )
+    assert "提交不匹配" in str(err_commit)
+
+    # Case 3: unchanged boot_id after restart (no-op restart!) -> MUST fail AND resume old instance!
+    err_same, ev_same = run_case(
+        {
+            "status": "ok",
+            "draining": False,
+            "active_ops": 0,
+            "pending_finishes": 0,
+            "version": "0.1.0",
+            "commit": target_commit,
+            "boot_id": "boot-old",
+            "pid": 4001,
+        }
+    )
+    assert "boot_id 未变化" in str(err_same)
+    assert "resume" in ev_same
+
+    # Case 3b: L1 -> L2 migration with unchanged MainPID after restart MUST fail!
+    l1_proc = tmp_path / "l1_same_pid_proc"
+    l1_proc.mkdir()
+    l1_venv = tmp_path / "l1_venv"
+    (l1_venv / "bin").mkdir(parents=True)
+    (l1_venv / "bin/python").symlink_to(Path(sys.executable))
+    _write_fake_proc(
+        l1_proc,
+        5599,
+        ppid=1,
+        pgid=5599,
+        starttime=5599,
+        cmdline=(
+            str(l1_venv / "bin/python"),
+            "-m",
+            "agent_hub",
+            "serve",
+            "--data-dir",
+            str(data_dir),
+        ),
+    )
+    l1_restarted = [False]
+    l1_now = [0.0]
+
+    def l1_cmd(argv: list[str]):
+        if argv[0] == "git":
+            return _cp(stdout=f"{target_commit}\n" if "rev-parse" in argv else "")
+        if argv == ["systemctl", "--user", "is-active", "agent-hub.service"]:
+            return _cp(stdout="active\n")
+        if argv == [
+            "systemctl",
+            "--user",
+            "show",
+            "-p",
+            "MainPID",
+            "--value",
+            "agent-hub.service",
+        ]:
+            return _cp(stdout="5599\n")
+        if argv == ["ss", "-ltnp", "sport = :49132"]:
+            return _cp(
+                stdout='LISTEN 0 128 127.0.0.1:49132 0.0.0.0:* users:(("python",pid=5599,fd=3))\n'
+            )
+        if argv == ["systemctl", "--user", "restart", "agent-hub.service"]:
+            l1_restarted[0] = True
+            return _cp()
+        raise AssertionError(argv)
+
+    env_l1_same_pid = ReleaseEnv(
+        root=tmp_path,
+        prod_venv=l1_venv,
+        data_dir=data_dir,
+        port=49132,
+        proc_root=l1_proc,
+        run_cmd=l1_cmd,
+        http_request=lambda _m, _u, _h, _t: (
+            (
+                200,
+                {
+                    "status": "ok",
+                    "draining": False,
+                    "active_ops": 0,
+                    "pending_finishes": 0,
+                    "version": "0.1.0",
+                    "commit": target_commit,
+                    "boot_id": "boot-x",
+                    "pid": 5599,
+                },
+            )
+            if l1_restarted[0]
+            else (404, None)
+        ),
+        install_fn=lambda _c, _r, v: str(v / "pkg"),
+        clock=lambda: l1_now[0],
+        sleep=lambda dt: l1_now.__setitem__(0, l1_now[0] + max(dt, 0.5)),
+        health_wait_sec=1.5,
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    with pytest.raises(ReleaseError, match="PID 未变化"):
+        release.execute_release(env_l1_same_pid, migrate_l1=True, restart=True)
+
+    # Case 4: Real isolated PEP-405 venv + two real agent-hub serve processes verifying boot_id, pid, commit!
+    import socket
+
+    iso_venv = tmp_path / "isolated_prod_venv"
+    (iso_venv / "bin").mkdir(parents=True)
+    sp = iso_venv / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+    sp.mkdir(parents=True)
+    base_py = Path(sys.executable).resolve()
+    (iso_venv / "pyvenv.cfg").write_text(
+        f"home = {base_py.parent}\ninclude-system-site-packages = false\n", encoding="utf-8"
+    )
+    iso_py = iso_venv / "bin/python"
+    iso_py.symlink_to(base_py)
+    dev_sp = (
+        Path(sys.prefix)
+        / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+    )
+    (sp / "wt.pth").write_text(f"{dev_sp}\n{ROOT / 'src'}\n", encoding="utf-8")
+
+    old_commit = "0000000000000000000000000000000000000001"
+    (iso_venv / "agent-hub-release").write_text(
+        f"{old_commit}\n2026-12-13T00:00:00\n", encoding="utf-8"
+    )
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    from conftest import TEST_ENTRY
+
+    def launch_iso_serve() -> subprocess.Popen:
+        child_env = {k: v for k, v in os.environ.items() if k != "AGENT_HUB_CHILD"}
+        proc = subprocess.Popen(
+            [
+                str(iso_py),
+                "-c",
+                TEST_ENTRY,
+                "serve",
+                "--project",
+                str(paths.project),
+                "--port",
+                str(port),
+                "--data-dir",
+                str(paths.data),
+            ],
+            env=child_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise AssertionError(f"isolated serve exited early rc={proc.returncode}")
+            try:
+                st, payload = release._default_http_request(
+                    "GET", f"http://127.0.0.1:{port}/api/health", None, 0.5
+                )
+                if st == 200 and payload and (paths.data / "service.token").is_file():
+                    return proc
+            except Exception:
+                pass
+            time.sleep(0.05)
+        proc.terminate()
+        raise AssertionError("isolated serve failed to become healthy")
+
+    procs: list[subprocess.Popen] = [launch_iso_serve()]
+    try:
+        st1, h1 = release._default_http_request(
+            "GET", f"http://127.0.0.1:{port}/api/health", None, 2.0
+        )
+        assert st1 == 200 and h1 is not None
+        assert h1["commit"] == old_commit
+        old_boot, old_pid = h1["boot_id"], h1["pid"]
+
+        def fake_iso_install(commit: str, _root: Path, venv: Path) -> str:
+            (venv / "agent-hub-release").write_text(
+                f"{commit}\n2026-12-13T00:01:00\n", encoding="utf-8"
+            )
+            return str(venv / "lib/agent_hub/__init__.py")
+
+        def fake_systemctl(argv: list[str]):
+            if argv[0] == "git":
+                return _cp(stdout=f"{target_commit}\n" if "rev-parse" in argv else "")
+            if argv == ["systemctl", "--user", "restart", "agent-hub.service"]:
+                procs[0].terminate()
+                procs[0].wait(timeout=10)
+                procs.append(launch_iso_serve())
+                return _cp()
+            raise AssertionError(argv)
+
+        out = io.StringIO()
+        env_iso = ReleaseEnv(
+            root=ROOT,
+            prod_venv=iso_venv,
+            data_dir=paths.data,
+            port=port,
+            proc_root=empty_proc,
+            run_cmd=fake_systemctl,
+            install_fn=fake_iso_install,
+            out=out,
+            err=io.StringIO(),
+        )
+        assert release.execute_release(env_iso, restart=True, wait_timeout=10.0) == 0
+        st2, h2 = release._default_http_request(
+            "GET", f"http://127.0.0.1:{port}/api/health", None, 2.0
+        )
+        assert st2 == 200 and h2 is not None
+        assert h2["commit"] == target_commit
+        assert h2["boot_id"] != old_boot
+        assert h2["pid"] != old_pid
+        assert h2["draining"] is False and h2["pending_finishes"] == 0
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+
+
+def test_f1_6_cmdline_mutated_survivor_not_killed_and_refuses_restart(tmp_path):
+    """F1-6: process keeping (pid, starttime) after exec/cmdline change is NEVER SIGKILLed AND NEVER treated as exited."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    data_dir = tmp_path / "state"
+    data_dir.mkdir(exist_ok=True)
+    prod_venv = tmp_path / "prod_venv"
+    (prod_venv / "bin").mkdir(parents=True)
+    (prod_venv / "bin/python").symlink_to(Path(sys.executable))
+
+    fake_proc = tmp_path / "mut_proc"
+    fake_proc.mkdir()
+    _write_fake_proc(
+        fake_proc,
+        62000,
+        ppid=1,
+        pgid=62000,
+        starttime=1000,
+        cmdline=(
+            str(prod_venv / "bin/python"),
+            "-m",
+            "agent_hub",
+            "serve",
+            "--port",
+            "49135",
+            "--data-dir",
+            str(data_dir),
+        ),
+    )
+    _write_fake_proc(
+        fake_proc,
+        62001,
+        ppid=1,
+        pgid=62001,
+        starttime=1001,
+        cmdline=(
+            str(prod_venv / "bin/python"),
+            "-I",
+            "-m",
+            "agent_hub.biz.worker",
+            str(project),
+            str(data_dir),
+            "a1",
+            "t1",
+        ),
+    )
+    _write_fake_proc(
+        fake_proc,
+        62002,
+        ppid=62001,
+        pgid=62002,
+        starttime=2002,
+        cmdline=("/usr/bin/agy", "acp", "--stdio"),
+    )
+
+    sent: list[tuple[str, int, int]] = []
+    restarted = [False]
+    now = [0.0]
+
+    def sim_kill_pgid(pgid: int, sig: int) -> None:
+        sent.append(("killpg", pgid, sig))
+        if pgid == 62001 and sig == signal.SIGTERM:
+            # Worker 62001 exits cleanly on SIGTERM.
+            for f in (fake_proc / "62001").iterdir():
+                f.unlink()
+            (fake_proc / "62001").rmdir()
+        if pgid == 62002 and sig == signal.SIGTERM:
+            # Independent-PGID CLI 62002 responds to SIGTERM by exec()ing another binary:
+            # SAME pid=62002, SAME starttime=2002, DIFFERENT cmdline!
+            _write_fake_proc(
+                fake_proc,
+                62002,
+                ppid=1,
+                pgid=62002,
+                starttime=2002,
+                cmdline=("/usr/bin/mutated-helper", "--still-alive"),
+            )
+
+    def sim_kill_pid(pid: int, sig: int) -> None:
+        sent.append(("kill", pid, sig))
+
+    def fake_cmd(argv: list[str]):
+        if argv[0] == "git":
+            return _cp(stdout="ff0011223344\n" if "rev-parse" in argv else "")
+        if argv == ["systemctl", "--user", "is-active", "agent-hub.service"]:
+            return _cp(stdout="active\n")
+        if argv == [
+            "systemctl",
+            "--user",
+            "show",
+            "-p",
+            "MainPID",
+            "--value",
+            "agent-hub.service",
+        ]:
+            return _cp(stdout="62000\n")
+        if argv == ["ss", "-ltnp", "sport = :49135"]:
+            return _cp(
+                stdout='LISTEN 0 128 127.0.0.1:49135 0.0.0.0:* users:(("python",pid=62000,fd=3))\n'
+            )
+        if argv == ["systemctl", "--user", "restart", "agent-hub.service"]:
+            restarted[0] = True
+            return _cp()
+        raise AssertionError(argv)
+
+    env = ReleaseEnv(
+        root=tmp_path,
+        prod_venv=prod_venv,
+        data_dir=data_dir,
+        port=49135,
+        proc_root=fake_proc,
+        run_cmd=fake_cmd,
+        http_request=lambda _m, _u, _h, _t: (404, None),
+        install_fn=lambda _c, _r, v: str(v / "pkg"),
+        kill_pid=sim_kill_pid,
+        kill_pgid=sim_kill_pgid,
+        clock=lambda: now[0],
+        sleep=lambda dt: now.__setitem__(0, now[0] + max(dt, 0.2)),
+        sigterm_grace_sec=0.4,
+        recheck_timeout_sec=0.6,
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    with pytest.raises(ReleaseError) as exc:
+        release.execute_release(env, migrate_l1=True, force=True, restart=True)
+    assert "identity_changed=[62002]" in str(exc.value)
+    assert restarted[0] is False, "MUST refuse restart when mutated survivor is still alive"
+    assert ("killpg", 62002, signal.SIGTERM) in sent
+    # After cmdline mutated, 62002 MUST NOT receive SIGKILL via killpg or kill!
+    assert not any(target == 62002 and sig == signal.SIGKILL for _, target, sig in sent)
+
+    # Also verify Step 3A (no --force) refuses to treat a cmdline-mutated tracked process as exited!
+    step3a_proc = tmp_path / "mut_proc_3a"
+    step3a_proc.mkdir()
+    _write_fake_proc(
+        step3a_proc,
+        63001,
+        ppid=1,
+        pgid=63001,
+        starttime=3001,
+        cmdline=(
+            str(prod_venv / "bin/python"),
+            "-I",
+            "-m",
+            "agent_hub.biz.worker",
+            str(project),
+            str(data_dir),
+            "a1",
+            "t1",
+        ),
+    )
+    _write_fake_proc(
+        step3a_proc,
+        63002,
+        ppid=63001,
+        pgid=63001,
+        starttime=3002,
+        cmdline=("/usr/bin/helper", "--v1"),
+    )
+    _, tracked_3a, pgids_3a = release.discover_worker_tree(step3a_proc, data_dir)
+    # Member 63002 mutates cmdline while sharing pgid=63001 with leader 63001!
+    _write_fake_proc(
+        step3a_proc,
+        63002,
+        ppid=63001,
+        pgid=63001,
+        starttime=3002,
+        cmdline=("/usr/bin/helper", "--v2-exec"),
+    )
+    sent_grp: list[tuple[str, int, int]] = []
+    env_grp = ReleaseEnv(
+        root=tmp_path,
+        prod_venv=prod_venv,
+        data_dir=data_dir,
+        proc_root=step3a_proc,
+        kill_pid=lambda p, s: sent_grp.append(("kill", p, s)),
+        kill_pgid=lambda g, s: sent_grp.append(("killpg", g, s)),
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    release._signal_verified_targets(env_grp, tracked_3a, pgids_3a, signal.SIGKILL)
+    # Shared PGID must NOT receive killpg (which would hit mutated 63002); only matched 63001 gets kill_pid!
+    assert ("killpg", 63001, signal.SIGKILL) not in sent_grp
+    assert ("kill", 63001, signal.SIGKILL) in sent_grp
+    assert not any(t == 63002 for _, t, _ in sent_grp)
+    assert release._alive_tracked_pids(step3a_proc, tracked_3a) == [63001, 63002]

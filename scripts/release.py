@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -45,6 +46,10 @@ POLL_INTERVAL_SEC = 0.5
 
 class ReleaseError(RuntimeError):
     """Expected release precondition or safety gate failure."""
+
+
+class _PostRestartVerifyError(ReleaseError):
+    """Raised after a new non-draining instance is live, yet commit/pending verification failed."""
 
 
 @dataclass(frozen=True)
@@ -242,6 +247,31 @@ def fingerprint_matches(expected: ProcInfo, current: ProcInfo | None) -> bool:
     )
 
 
+def process_still_alive(expected: ProcInfo, current: ProcInfo | None) -> bool:
+    """Liveness check by (pid, starttime) only so exec/cmdline mutation is never misjudged as exited."""
+    if current is None or current.state == "Z":
+        return False
+    return current.pid == expected.pid and current.starttime == expected.starttime
+
+
+def _partition_alive_tracked(
+    proc_root: Path, tracked: dict[int, ProcInfo]
+) -> tuple[list[int], list[int]]:
+    """Split still-living tracked processes into fingerprint-matched vs cmdline-mutated lists."""
+    matched: list[int] = []
+    mutated: list[int] = []
+    for pid in sorted(tracked):
+        expected = tracked[pid]
+        current = read_proc(proc_root, pid)
+        if not process_still_alive(expected, current):
+            continue
+        if fingerprint_matches(expected, current):
+            matched.append(pid)
+        else:
+            mutated.append(pid)
+    return matched, mutated
+
+
 def discover_worker_tree(
     proc_root: Path, data_dir: Path
 ) -> tuple[list[int], dict[int, ProcInfo], set[int]]:
@@ -306,7 +336,7 @@ def _expand_tracked_tree(
     seeds: list[int] = []
     for pid, exp in list(tracked.items()):
         cur = all_procs.get(pid)
-        if fingerprint_matches(exp, cur):
+        if process_still_alive(exp, cur):
             seeds.append(pid)
     for pid, info in all_procs.items():
         if pid not in tracked and is_legacy_worker(info.cmdline, data_dir):
@@ -358,6 +388,19 @@ def _signal_verified_targets(
         current = read_proc(env.proc_root, pgid)
         if not fingerprint_matches(expected, current):
             continue
+        # Refuse group-wide signal if any tracked member in this PGID mutated its cmdline;
+        # individual matched members are still signaled below.
+        group_has_mutated = any(
+            p.pgid == pgid
+            and (
+                (mcur := read_proc(env.proc_root, mpid)) is not None
+                and process_still_alive(p, mcur)
+                and not fingerprint_matches(p, mcur)
+            )
+            for mpid, p in tracked.items()
+        )
+        if group_has_mutated:
+            continue
         try:
             env.kill_pgid(pgid, sig)
         except ProcessLookupError:
@@ -381,12 +424,134 @@ def _alive_tracked_pids(proc_root: Path, tracked: dict[int, ProcInfo]) -> list[i
     return sorted(
         pid
         for pid, expected in tracked.items()
-        if fingerprint_matches(expected, read_proc(proc_root, pid))
+        if process_still_alive(expected, read_proc(proc_root, pid))
     )
 
 
+def _read_proc_environ(proc_root: Path, pid: int) -> dict[str, str] | None:
+    try:
+        raw = (proc_root / str(pid) / "environ").read_bytes()
+    except OSError:
+        return None
+    env_map: dict[str, str] = {}
+    for entry in raw.split(b"\x00"):
+        if not entry or b"=" not in entry:
+            continue
+        k, v = entry.split(b"=", 1)
+        env_map[k.decode("utf-8", errors="replace")] = v.decode("utf-8", errors="replace")
+    return env_map
+
+
+def _read_unit_property(env: ReleaseEnv, prop: str) -> str | None:
+    res = env.cmd(["systemctl", "--user", "show", "-p", prop, "--value", env.service])
+    if res.returncode != 0:
+        return None
+    val = res.stdout.strip()
+    return val or None
+
+
+def _read_systemd_main_pid(env: ReleaseEnv) -> int | None:
+    raw = _read_unit_property(env, "MainPID")
+    if not raw:
+        return None
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def _extract_service_home(env: ReleaseEnv, main_pid: int) -> str | None:
+    proc_env = _read_proc_environ(env.proc_root, main_pid)
+    if proc_env is not None and proc_env.get("HOME"):
+        return proc_env["HOME"]
+    unit_env = _read_unit_property(env, "Environment")
+    if unit_env:
+        try:
+            tokens = shlex.split(unit_env)
+        except ValueError:
+            tokens = unit_env.split()
+        for tok in tokens:
+            if tok.startswith("HOME="):
+                val = tok.split("=", 1)[1]
+                if val:
+                    return val
+    return None
+
+
+def _extract_data_dir_arg(cmdline: tuple[str, ...]) -> tuple[bool, str | None]:
+    found = False
+    raw_val: str | None = None
+    idx = 1
+    while idx < len(cmdline):
+        tok = cmdline[idx]
+        if tok == "--":
+            break
+        if tok == "--data-dir":
+            if idx + 1 >= len(cmdline) or not cmdline[idx + 1]:
+                raise ReleaseError(f"MainPID 命令行中 --data-dir 缺少参数：{list(cmdline)}")
+            found = True
+            raw_val = cmdline[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--data-dir="):
+            val = tok.split("=", 1)[1]
+            if not val:
+                raise ReleaseError(f"MainPID 命令行中 --data-dir= 为空：{list(cmdline)}")
+            found = True
+            raw_val = val
+            idx += 1
+            continue
+        idx += 1
+    return found, raw_val
+
+
+def resolve_service_data_dir(env: ReleaseEnv, main_pid: int, cmdline: tuple[str, ...]) -> Path:
+    """Resolve the running service's actual effective data_dir from /proc and systemd unit."""
+    found, raw_val = _extract_data_dir_arg(cmdline)
+    if found:
+        assert raw_val is not None
+        if raw_val == "~" or raw_val.startswith("~/"):
+            proc_home = _extract_service_home(env, main_pid)
+            if not proc_home:
+                raise ReleaseError(
+                    f"MainPID={main_pid} 使用了 {raw_val!r}，但无法从 /proc/environ 或 unit 确认 HOME，拒绝迁移。"
+                )
+            candidate = (
+                Path(proc_home) / raw_val[2:] if raw_val.startswith("~/") else Path(proc_home)
+            )
+        else:
+            p = Path(raw_val)
+            if p.is_absolute():
+                candidate = p
+            else:
+                cwd_str: str | None = None
+                try:
+                    cwd_str = os.readlink(env.proc_root / str(main_pid) / "cwd")
+                except OSError:
+                    cwd_str = _read_unit_property(env, "WorkingDirectory")
+                if not cwd_str or not Path(cwd_str).is_absolute():
+                    raise ReleaseError(
+                        f"MainPID={main_pid} 使用相对 --data-dir={raw_val!r}，但无法读取工作目录，拒绝迁移。"
+                    )
+                candidate = Path(cwd_str) / p
+    else:
+        proc_home = _extract_service_home(env, main_pid)
+        if not proc_home:
+            raise ReleaseError(
+                f"MainPID={main_pid} 未显式传入 --data-dir，且无法从 /proc/{main_pid}/environ 或 systemd unit "
+                "确认 HOME，无法核实实际生效的数据目录，拒绝迁移。"
+            )
+        candidate = Path(proc_home) / ".local/state/agent-hub"
+
+    resolved = _resolve_path_safe(str(candidate))
+    if resolved is None:
+        raise ReleaseError(f"无法解析 MainPID={main_pid} 的有效数据目录：{candidate}")
+    return resolved
+
+
 def verify_port_ownership(env: ReleaseEnv) -> tuple[int, tuple[str, ...]]:
-    """R3-6: Verify port listener belongs exclusively to systemd service MainPID in prod_venv."""
+    """R3-6 + F1-5: Verify port listener belongs to service MainPID in prod_venv and matches data_dir."""
     active_res = env.cmd(["systemctl", "--user", "is-active", env.service])
     if active_res.returncode != 0 or active_res.stdout.strip() != "active":
         detail = (active_res.stdout or active_res.stderr or "").strip()
@@ -416,6 +581,14 @@ def verify_port_ownership(env: ReleaseEnv) -> tuple[int, tuple[str, ...]]:
         raise ReleaseError(
             f"MainPID={main_pid} 的命令行不属于生产 venv ({venv_resolved}) 的 agent-hub serve："
             f"{list(proc_info.cmdline)}"
+        )
+
+    effective_data_dir = resolve_service_data_dir(env, main_pid, proc_info.cmdline)
+    target_data_dir = _resolve_path_safe(str(env.data_dir))
+    if target_data_dir is None or effective_data_dir != target_data_dir:
+        raise ReleaseError(
+            f"MainPID={main_pid} 实际生效的数据目录 ({effective_data_dir}) "
+            f"与目标 --data-dir ({target_data_dir or env.data_dir}) 不一致，拒绝迁移以免遗漏旧 worker。"
         )
 
     ss_res = env.cmd(["ss", "-ltnp", f"sport = :{env.port}"])
@@ -515,7 +688,91 @@ def _is_l2_health(payload: dict[str, Any] | None) -> bool:
     )
 
 
-def _restart_and_verify_health(env: ReleaseEnv) -> dict[str, Any]:
+def _verify_l1_identity(env: ReleaseEnv) -> None:
+    """Confirm the service on env.port is legacy L1 (404 on /api/health); reject L2 or uncertain state."""
+    try:
+        status, payload = env.request("GET", "/api/health", timeout=2.0)
+    except Exception as exc:
+        raise ReleaseError(
+            f"探测端口 {env.port} /api/health 失败，无法核实是否为旧版 L1 服务"
+            f"（{type(exc).__name__}: {exc}），拒绝执行 --migrate-l1。"
+        ) from exc
+    if status == 200 and _is_l2_health(payload):
+        assert payload is not None
+        raise ReleaseError(
+            f"端口 {env.port} 当前已运行 L2 服务（version={payload.get('version')} "
+            f"commit={payload.get('commit')} active_ops={payload.get('active_ops')} "
+            f"pending_finishes={payload.get('pending_finishes')}），"
+            "拒绝执行 --migrate-l1 以免绕过排空；请改用常规发布（去掉 --migrate-l1）。"
+        )
+    if status != 404:
+        raise ReleaseError(
+            f"端口 {env.port} 的 /api/health 返回 HTTP {status}（payload={payload}），"
+            "无法确认其为旧版 L1 服务，拒绝执行 --migrate-l1。"
+        )
+
+
+def _health_boot_and_pid(payload: dict[str, Any] | None) -> tuple[str | None, int | None]:
+    if not isinstance(payload, dict):
+        return None, None
+    raw_boot = payload.get("boot_id")
+    boot_id = raw_boot.strip() if isinstance(raw_boot, str) and raw_boot.strip() else None
+    raw_pid = payload.get("pid")
+    pid = (
+        raw_pid
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+        else None
+    )
+    return boot_id, pid
+
+
+def _verify_new_instance(
+    payload: dict[str, Any],
+    *,
+    was_running: bool,
+    prev_boot_id: str | None,
+    prev_pid: int | None,
+) -> str | None:
+    new_boot, new_pid = _health_boot_and_pid(payload)
+    if not new_boot and new_pid is None:
+        return "健康响应缺少实例标识（boot_id / pid）"
+    if not was_running:
+        return None
+    if prev_boot_id is None and prev_pid is None:
+        return "无法获取重启前实例标识（boot_id / MainPID），无法确认已切换为新实例"
+    if prev_boot_id is not None:
+        if new_boot == prev_boot_id:
+            return f"boot_id 未变化（仍为 {new_boot}），疑似未切换为新实例"
+        if not new_boot:
+            if prev_pid is not None and new_pid is not None and new_pid != prev_pid:
+                return None
+            return "健康响应缺少 boot_id，无法确认已切换为新实例"
+        return None
+    assert prev_pid is not None
+    if new_pid is None:
+        return "健康响应缺少 pid，无法与重启前 MainPID 比对"
+    if new_pid == prev_pid:
+        return f"PID 未变化（仍为 {new_pid}），疑似未切换为新实例"
+    return None
+
+
+def _verify_target_commit(payload: dict[str, Any], expected_commit: str) -> str | None:
+    observed = payload.get("commit")
+    if not isinstance(observed, str) or not observed.strip():
+        return f"健康响应缺少运行提交标识（commit={observed!r}，期望 {expected_commit}）"
+    if observed.strip() != expected_commit:
+        return f"重启后运行提交不匹配（实际 {observed.strip()}，期望 {expected_commit}）"
+    return None
+
+
+def _restart_and_verify_health(
+    env: ReleaseEnv,
+    *,
+    expected_commit: str,
+    was_running: bool,
+    prev_boot_id: str | None = None,
+    prev_pid: int | None = None,
+) -> dict[str, Any]:
     res = env.cmd(["systemctl", "--user", "restart", env.service])
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or "").strip()
@@ -529,22 +786,71 @@ def _restart_and_verify_health(env: ReleaseEnv) -> dict[str, Any]:
             if status == 200 and _is_l2_health(payload):
                 assert payload is not None
                 if payload.get("draining"):
-                    token = _read_service_token(env.data_dir)
-                    if token:
-                        env.request(
-                            "POST", "/internal/admin/resume", headers={"X-Agent-Token": token}
-                        )
-                        status, payload = env.request("GET", "/api/health", timeout=2.0)
-                if status == 200 and _is_l2_health(payload) and not payload.get("draining"):
-                    return payload
-                last_detail = f"HTTP {status} payload={payload}"
+                    last_detail = f"服务仍处于 draining=true（payload={payload}）"
+                else:
+                    inst_err = _verify_new_instance(
+                        payload,
+                        was_running=was_running,
+                        prev_boot_id=prev_boot_id,
+                        prev_pid=prev_pid,
+                    )
+                    if inst_err is not None:
+                        last_detail = inst_err
+                    else:
+                        commit_err = _verify_target_commit(payload, expected_commit)
+                        if commit_err is not None:
+                            raise _PostRestartVerifyError(f"重启后版本核实失败：{commit_err}")
+                        pending = int(payload.get("pending_finishes", 0))
+                        if pending != 0:
+                            raise _PostRestartVerifyError(
+                                f"重启后 pending_finishes 异常（实际 {pending}，期望 0），请检查服务状态与本地数据库。"
+                            )
+                        return payload
             else:
                 last_detail = f"HTTP {status} payload={payload}"
+        except _PostRestartVerifyError:
+            raise
         except Exception as exc:
             last_detail = f"{type(exc).__name__}: {exc}"
         if env.clock() >= deadline:
-            raise ReleaseError(f"重启后等待 /api/health 就绪超时：{last_detail}")
+            raise ReleaseError(f"重启后核实新实例 /api/health 失败：{last_detail}")
         env.sleep(min(env.poll_interval_sec, max(0.0, deadline - env.clock())))
+
+
+def _manual_resume_hint(env: ReleaseEnv) -> str:
+    token_file = env.data_dir / "service.token"
+    return (
+        "人工恢复步骤："
+        f"1) 执行 curl -sS -X POST http://127.0.0.1:{env.port}/internal/admin/resume "
+        f'-H "X-Agent-Token: $(cat {token_file})"；'
+        f"2) 执行 curl -sS http://127.0.0.1:{env.port}/api/health 确认 draining=false；"
+        f"3) 若服务异常，可执行 systemctl --user restart {env.service}。"
+    )
+
+
+def _resume_and_verify(env: ReleaseEnv, fallback_token: str | None) -> str | None:
+    """Attempt POST /internal/admin/resume and independently confirm GET /api/health has draining=false."""
+    cur_token = _read_service_token(env.data_dir) or fallback_token
+    if not cur_token:
+        return f"无法读取 {env.data_dir / 'service.token'}，无法发送 resume"
+    try:
+        r_status, r_payload = env.request(
+            "POST",
+            "/internal/admin/resume",
+            headers={"X-Agent-Token": cur_token},
+            timeout=2.0,
+        )
+    except Exception as exc:
+        return f"POST /internal/admin/resume 失败（{type(exc).__name__}: {exc}）"
+    if r_status != 200:
+        return f"POST /internal/admin/resume 返回 HTTP {r_status}（payload={r_payload}）"
+    try:
+        h_status, h_payload = env.request("GET", "/api/health", timeout=2.0)
+    except Exception as exc:
+        return f"resume 后读取 /api/health 失败（{type(exc).__name__}: {exc}）"
+    if h_status != 200 or not _is_l2_health(h_payload) or h_payload.get("draining") is not False:
+        return f"resume 后核实 /api/health 未确认 draining=false（HTTP {h_status} payload={h_payload}）"
+    return None
 
 
 def _format_tree_lines(
@@ -581,14 +887,16 @@ def _converge_legacy_workers(
         last_report = -10.0
         while True:
             _expand_tracked_tree(env.proc_root, env.data_dir, tracked, owned_pgids)
-            alive = _alive_tracked_pids(env.proc_root, tracked)
+            matched_alive, mutated_alive = _partition_alive_tracked(env.proc_root, tracked)
+            alive = sorted(set(matched_alive) | set(mutated_alive))
             if not alive:
                 print("存量旧 worker 及后代已全部退出。", file=env.out)
                 return
             now_t = env.clock()
             if now_t >= deadline:
+                extra = f"（其中身份已变化：{mutated_alive}）" if mutated_alive else ""
                 raise ReleaseError(
-                    f"等待旧 worker 退出超时（仍有 {len(alive)} 个存活：{alive}）；"
+                    f"等待旧 worker 退出超时（仍有 {len(alive)} 个存活：{alive}{extra}）；"
                     "请等回合结束后重试，或加 --force 执行步骤 3B 强制收敛。"
                 )
             if now_t - last_report >= 5.0:
@@ -613,8 +921,8 @@ def _converge_legacy_workers(
             _signal_verified_targets(
                 env, tracked, owned_pgids, signal.SIGTERM, only_pids=set(newly_added)
             )
-        alive = _alive_tracked_pids(env.proc_root, tracked)
-        if not alive:
+        matched_alive, mutated_alive = _partition_alive_tracked(env.proc_root, tracked)
+        if not matched_alive and not mutated_alive:
             break
         now_t = env.clock()
         if now_t >= grace_deadline:
@@ -622,27 +930,39 @@ def _converge_legacy_workers(
         env.sleep(min(0.1, max(0.0, grace_deadline - now_t)))
 
     _expand_tracked_tree(env.proc_root, env.data_dir, tracked, owned_pgids)
-    still_alive = _alive_tracked_pids(env.proc_root, tracked)
-    if still_alive:
+    matched_alive, mutated_alive = _partition_alive_tracked(env.proc_root, tracked)
+    if matched_alive:
         print(
-            f"SIGTERM 宽限到期仍有存活进程 {still_alive}，执行 SIGKILL 强杀。",
+            f"SIGTERM 宽限到期仍有存活进程 {matched_alive}，执行 SIGKILL 强杀。",
             file=env.err,
         )
         _signal_verified_targets(env, tracked, owned_pgids, signal.SIGKILL)
+    if mutated_alive:
+        print(
+            f"警告：以下已跟踪进程 pid/starttime 未变但命令行已变化，拒绝误杀并将阻断重启：{mutated_alive}",
+            file=env.err,
+        )
 
-    # Hard-gate full recheck: refuse to start new service if ANY tracked process or legacy worker remains.
+    # Hard-gate full recheck: refuse to start new service if ANY tracked process (matched or mutated) or legacy worker remains.
     recheck_deadline = env.clock() + env.recheck_timeout_sec
     while True:
-        left_tracked = _alive_tracked_pids(env.proc_root, tracked)
+        matched_left, mutated_left = _partition_alive_tracked(env.proc_root, tracked)
         fresh_roots, _, _ = discover_worker_tree(env.proc_root, env.data_dir)
-        if not left_tracked and not fresh_roots:
+        if not matched_left and not mutated_left and not fresh_roots:
             print("全量复查通过：所有旧 worker 及其独立进程组后代均已退出。", file=env.out)
             return
         now_t = env.clock()
         if now_t >= recheck_deadline:
-            raise ReleaseError(
-                f"强制收敛后仍有残留进程（tracked={left_tracked}, workers={fresh_roots}），拒绝启动新服务。"
-            )
+            parts: list[str] = []
+            if matched_left:
+                parts.append(f"tracked={matched_left}")
+            if mutated_left:
+                parts.append(
+                    f"identity_changed={mutated_left}（pid/starttime 未变但 cmdline 已变化，未误杀）"
+                )
+            if fresh_roots:
+                parts.append(f"workers={fresh_roots}")
+            raise ReleaseError(f"强制收敛后仍有残留进程（{', '.join(parts)}），拒绝启动新服务。")
         env.sleep(min(0.1, max(0.0, recheck_deadline - now_t)))
 
 
@@ -655,14 +975,15 @@ def _run_migrate_l1(
     dry_run: bool,
     wait_timeout: float,
 ) -> int:
+    _verify_l1_identity(env)
     main_pid, main_cmd = verify_port_ownership(env)
     roots, tracked, owned_pgids = discover_worker_tree(env.proc_root, env.data_dir)
 
     if dry_run:
         print(f"[DRY-RUN] 模式：首次 L1 -> L2 维护窗口升级（提交 {commit[:9]}）", file=env.out)
         print(
-            f"  1. 端口归属已核实：port={env.port} service={env.service} MainPID={main_pid} "
-            f"cmd={' '.join(main_cmd)}",
+            f"  1. 端口归属与 L1 身份已核实：port={env.port} service={env.service} MainPID={main_pid} "
+            f"data_dir={env.data_dir.resolve()} cmd={' '.join(main_cmd)}",
             file=env.out,
         )
         print(
@@ -678,7 +999,7 @@ def _run_migrate_l1(
         for line in _format_tree_lines(roots, tracked, owned_pgids):
             print(line, file=env.out)
         print(
-            f"  4. 计划重启：{'重启 ' + env.service + ' 并校验 /api/health' if restart else '未传 --restart（仅安装并收敛，稍后手工重启服务）'}",
+            f"  4. 计划重启：{'重启 ' + env.service + ' 并校验新实例 /api/health' if restart else '未传 --restart（仅安装并收敛，稍后手工重启服务）'}",
             file=env.out,
         )
         print("  5. 升级后须刷新控制台并重连所有旧 MCP 会话。", file=env.out)
@@ -691,9 +1012,16 @@ def _run_migrate_l1(
     _converge_legacy_workers(env, force=force, wait_timeout=wait_timeout)
 
     if restart:
-        health = _restart_and_verify_health(env)
+        health = _restart_and_verify_health(
+            env,
+            expected_commit=commit,
+            was_running=True,
+            prev_boot_id=None,
+            prev_pid=main_pid,
+        )
         print(
             f"服务已重启，/api/health 正常（version={health.get('version')} "
+            f"commit={health.get('commit')} boot_id={health.get('boot_id')} pid={health.get('pid')} "
             f"active_ops={health.get('active_ops')} pending_finishes={health.get('pending_finishes')}）。",
             file=env.out,
         )
@@ -800,12 +1128,22 @@ def _run_regular_l2(
         where = _install_commit(env, commit)
         print(f"已发布 {commit[:9]} → {where}", file=env.out)
         if restart:
-            new_health = _restart_and_verify_health(env)
+            new_health = _restart_and_verify_health(
+                env,
+                expected_commit=commit,
+                was_running=False,
+            )
             print(
-                f"服务已启动，/api/health 正常（version={new_health.get('version')}）。",
+                f"服务已启动，/api/health 正常（version={new_health.get('version')} "
+                f"commit={new_health.get('commit')} boot_id={new_health.get('boot_id')} pid={new_health.get('pid')}）。",
                 file=env.out,
             )
         return 0
+
+    prev_boot_id, prev_pid = _health_boot_and_pid(health)
+    if prev_boot_id is None and prev_pid is None:
+        prev_pid = _read_systemd_main_pid(env)
+    initial_draining = bool(health.get("draining")) if health is not None else False
 
     token = _read_service_token(env.data_dir)
     if not token:
@@ -816,25 +1154,24 @@ def _run_regular_l2(
             file=env.err,
         )
 
-    drained = False
-
-    def _safe_resume() -> None:
-        nonlocal drained
-        if not drained or not token:
-            return
-        try:
-            env.request("POST", "/internal/admin/resume", headers={"X-Agent-Token": token})
-        except Exception as exc:
-            print(f"警告：自动 resume 失败（{type(exc).__name__}: {exc}）", file=env.err)
-        finally:
-            drained = False
+    drain_attempted = False
+    restarted = False
+    pending_exc: BaseException | None = None
 
     try:
         if token:
-            d_status, d_payload = env.request(
-                "POST", "/internal/admin/drain", headers={"X-Agent-Token": token}
-            )
+            drain_attempted = True
+            try:
+                d_status, d_payload = env.request(
+                    "POST", "/internal/admin/drain", headers={"X-Agent-Token": token}
+                )
+            except Exception as exc:
+                raise ReleaseError(
+                    f"POST /internal/admin/drain 请求失败，排空状态未知（{type(exc).__name__}: {exc}）"
+                ) from exc
             if d_status != 200:
+                if d_status in (401, 403) and not initial_draining:
+                    drain_attempted = False
                 if not force:
                     raise ReleaseError(
                         f"POST /internal/admin/drain 失败：HTTP {d_status} {d_payload}"
@@ -843,10 +1180,8 @@ def _run_regular_l2(
                     f"警告(--force)：drain 失败（HTTP {d_status}），强制继续。",
                     file=env.err,
                 )
-            else:
-                drained = True
-                if _is_l2_health(d_payload):
-                    health = d_payload
+            elif _is_l2_health(d_payload):
+                health = d_payload
 
         deadline = env.clock() + wait_timeout
         last_report = -10.0
@@ -891,7 +1226,7 @@ def _run_regular_l2(
                 if cur_roots:
                     reasons.append(f"old_workers={cur_roots}")
                 raise ReleaseError(
-                    f"等待排空超时（{', '.join(reasons)}），已自动恢复接单；请处理后重试或加 --force。"
+                    f"等待排空超时（{', '.join(reasons)}）；请处理后重试或加 --force。"
                 )
 
             if now_t - last_report >= 5.0:
@@ -911,23 +1246,46 @@ def _run_regular_l2(
         print(f"已发布 {commit[:9]} → {where}", file=env.out)
 
         if restart:
-            new_health = _restart_and_verify_health(env)
-            drained = False
+            try:
+                new_health = _restart_and_verify_health(
+                    env,
+                    expected_commit=commit,
+                    was_running=True,
+                    prev_boot_id=prev_boot_id,
+                    prev_pid=prev_pid,
+                )
+            except _PostRestartVerifyError:
+                restarted = True
+                raise
+            restarted = True
             print(
                 f"控制台已重启，/api/health 正常（version={new_health.get('version')} "
+                f"commit={new_health.get('commit')} boot_id={new_health.get('boot_id')} pid={new_health.get('pid')} "
                 f"draining={new_health.get('draining')} pending_finishes={new_health.get('pending_finishes')}）。",
                 file=env.out,
             )
-        else:
-            _safe_resume()
-            print(
-                "已安装并自动恢复接单（resume）；运行中的常驻服务将在执行 --restart 后加载新版本。",
-                file=env.out,
-            )
         return 0
-    except BaseException:
-        _safe_resume()
+    except BaseException as exc:
+        pending_exc = exc
         raise
+    finally:
+        if drain_attempted and not restarted:
+            resume_err = _resume_and_verify(env, token)
+            if resume_err is not None:
+                hint = _manual_resume_hint(env)
+                print(f"错误：自动恢复接单未通过核实（{resume_err}）。\n{hint}", file=env.err)
+                if pending_exc is None:
+                    raise ReleaseError(f"自动恢复接单失败：{resume_err}。{hint}")
+                raise ReleaseError(
+                    f"{pending_exc}；且自动恢复接单失败：{resume_err}。{hint}"
+                ) from pending_exc
+            if pending_exc is None:
+                print(
+                    "已安装并自动恢复接单（draining=false 已核实）；运行中的常驻服务将在执行 --restart 后加载新版本。",
+                    file=env.out,
+                )
+            else:
+                print("已自动恢复接单（draining=false 已核实）。", file=env.err)
 
 
 def execute_release(
@@ -1019,8 +1377,8 @@ def main(argv: list[str] | None = None, *, env: ReleaseEnv | None = None) -> int
         sys.exit("--wait-timeout 不能小于 0")
     active_env = env or ReleaseEnv(
         root=ROOT,
-        prod_venv=args.prod_venv,
-        data_dir=args.data_dir,
+        prod_venv=args.prod_venv.expanduser(),
+        data_dir=args.data_dir.expanduser(),
         port=args.port,
         service=args.service,
     )

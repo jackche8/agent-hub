@@ -6,6 +6,7 @@ import importlib.metadata
 import os
 import secrets
 import sqlite3
+import sys
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -37,6 +38,17 @@ def _package_version() -> str:
         return importlib.metadata.version("agent-hub")
     except importlib.metadata.PackageNotFoundError:
         return "0.1.0"
+
+
+def _release_commit() -> str | None:
+    """Read the installed commit stamp once at startup (immutable for this process lifetime)."""
+    stamp = Path(sys.prefix) / "agent-hub-release"
+    try:
+        lines = stamp.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    first = lines[0].strip() if lines else ""
+    return first or None
 
 
 def _write_token_file(path: Path, token: str) -> None:
@@ -119,6 +131,8 @@ def http_app(
     auth_token = token if token is not None else secrets.token_hex(32)
     token_path = projects.start.data / "service.token"
     version = _package_version()
+    release_commit = _release_commit()
+    server_pid = os.getpid()
     pending_shared: dict[tuple[str, str, str], asyncio.Task] = {}
     pending_probes: set[asyncio.Task] = set()
     probes_shutting_down = False
@@ -134,6 +148,9 @@ def http_app(
             "pending_finishes": r.pending_finishes,
             "pooled_processes": r.pooled_processes,
             "version": version,
+            "commit": release_commit,
+            "boot_id": projects.events.boot_id,
+            "pid": server_pid,
         }
 
     def require_internal_token(request: Request) -> None:

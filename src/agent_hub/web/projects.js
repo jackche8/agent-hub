@@ -11,7 +11,7 @@ import {
   sourceOf,
   title,
 } from './shared.js'
-import { land } from './live.js'
+import { newer } from './live.js'
 
 export const addProject = (path) => post('operator/project_add', { path })
 
@@ -106,7 +106,7 @@ export function projectTree({ load, labels }) {
 
   // A quiet refresh keeps the loaded list on screen until the new one arrives. A branch counts
   // its writes (update): a reply, or its failure, lands only if none came after it was asked
-  // (live.js land), since the page keeps the lists of open branches current meanwhile.
+  // (live.js newer), since the page keeps the lists of open branches current meanwhile.
   function fetch(key, quiet = false) {
     if (pending.has(key)) return pending.get(key)
     const n = node(key),
@@ -118,10 +118,10 @@ export function projectTree({ load, labels }) {
     const job = load(key)
       .then(
         (agents) => {
-          if (land(n, 'writes', asked)) Object.assign(n, { agents: [...agents].sort(newestFirst), status: 'ok', error: '' })
+          if (newer(n, 'writes', asked)) Object.assign(n, { agents: [...agents].sort(newestFirst), status: 'ok', error: '' })
         },
         (e) => {
-          if (land(n, 'writes', asked)) Object.assign(n, { status: 'error', error: e.message })
+          if (newer(n, 'writes', asked)) Object.assign(n, { status: 'error', error: e.message })
         },
       )
       .finally(() => {

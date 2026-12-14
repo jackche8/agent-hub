@@ -57,7 +57,10 @@ async function loadModel(backend, selected, target) {
   }
 }
 // hooks come from the page: it owns routing, project switching and the selection.
-export function drawers(state, { reload, go, addAndOpen, created, closed, rail, token, fresh }) {
+export function drawers(
+  state,
+  { reload, go, addAndOpen, created, closed, rail, token, fresh, readSettings, saveSettings },
+) {
   const dialog = $('#drawer'),
     panel = $('#panel')
   let save,
@@ -122,10 +125,12 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     presets
       .map((p) => option(p.preset_id, roleTitle(p) + (p.scope === 'global' ? '（全局）' : ''), id))
       .join('')
+  // A save replaces every setting (the server keeps no field it is not sent). Settings changed
+  // elsewhere since the drawer loaded them load again instead, and nothing is saved over them.
   async function settings() {
     const t = enter()
-    state.operator = await ask(t, post('operator/settings', {}, t.key))
-    const data = state.operator.settings
+    const base = await ask(t, readSettings(t.key, true))
+    const data = base.settings
     open(
       t,
       '全局设置',
@@ -137,14 +142,13 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
       button('dismiss', '取消') + submit('保存设置'),
       async () => {
         if (!current(t)) stale(t)
-        state.operator = await ask(
-          t,
-          post(
-            'operator/settings',
-            { settings: { mcp_only: $('#only').checked, mode: $('#mode').value, permissions: read() } },
-            t.key,
-          ),
-        )
+        const now = await ask(t, readSettings(t.key, true))
+        if (JSON.stringify(now.settings) !== JSON.stringify(data)) {
+          await settings()
+          return notice('全局设置已在别处修改，已载入最新设置，请确认后再保存', true)
+        }
+        const value = { mcp_only: $('#only').checked, mode: $('#mode').value, permissions: read() }
+        await ask(t, saveSettings(t.key, value))
         dismiss()
         await reload(undefined, true)
         notice('已更新全局设置，下一回合生效')
@@ -153,7 +157,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     let read = () => data.permissions
     const paint = () => {
       const only = $('#only').checked
-      read = permissionEditor($('#permissions'), state.operator, read(), {
+      read = permissionEditor($('#permissions'), base, read(), {
         operatorMode: true,
         only,
       })
@@ -232,11 +236,7 @@ export function drawers(state, { reload, go, addAndOpen, created, closed, rail, 
     if (project && project !== state.key && !(await go(project))) return
     // The drawer belongs to this project and navigation. It never creates elsewhere.
     const t = enter()
-    const [operator, roles] = await ask(
-      t,
-      Promise.all([post('operator/settings', {}, t.key), presetsOf(t.key)]),
-    )
-    state.operator = operator
+    const [operator, roles] = await ask(t, Promise.all([readSettings(t.key, true), presetsOf(t.key)]))
     presets = roles
     const p = byId(id)
     const backend = () => $('#backend input:checked').value

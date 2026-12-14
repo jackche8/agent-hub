@@ -24,7 +24,7 @@ import { behind, imageFailed, imageGap, keepOnly, markdown, overdue } from './ma
 import { drawers } from './drawers.js'
 import { entryOf, layout, size, traceHTML } from './trace.js'
 import { choose, forget, keepOnly as keepFolds, measure, partHTML, resize, setNewest } from './fold.js'
-import { RESTART, TITLE_RETRY, begin, commit, connect, halt, land, queue, retry, scope } from './live.js'
+import { RESTART, TITLE_RETRY, asked, begin, commit, connect, halt, land, queue, retry, scope } from './live.js'
 
 document
   .querySelectorAll('[data-icon]')
@@ -604,25 +604,44 @@ function track(l) {
   )
     syncConversation(fresh.active_session_id)
 }
+// The settings shown (state.operator) have no place in the stream. Every read, the page's and
+// the drawers', is numbered when asked and only the newest asked lands: a later one may follow
+// a change. A read overtaken that way is dropped, success or failure; a reader that shows the
+// settings (a drawer, `again`) asks again. A save's reply is the newest of all and overtakes
+// every read in flight, and entering a project overtakes the reads of the one left.
+const settings = { asked: 0 }
+function takeSettings(res) {
+  state.operator = res
+  if (current() && state.sessions) header(state.sessions)
+}
+async function readSettings(key, again = false) {
+  for (;;) {
+    const mark = ++settings.asked
+    let res, error
+    try {
+      res = await post('operator/settings', {}, key)
+    } catch (e) {
+      error = e
+    }
+    // The caller's project is gone: its view drops the reply.
+    if (key !== state.key || mark === settings.asked) {
+      if (error) throw error
+      if (key === state.key) takeSettings(res)
+      return res
+    }
+    if (!again) return null
+  }
+}
+async function saveSettings(key, value) {
+  const res = await post('operator/settings', { settings: value }, key)
+  settings.asked++
+  if (key === state.key) takeSettings(res)
+  return res
+}
 // The server sends no event when the settings change; it sends every agent's summary again. So
 // a new summary of the shown agent that starts or ends no turn loads the settings again, for
-// the policy button. A reply lands only if it is the newest asked and the settings shown are
-// still those shown when it was asked; a failure leaves them.
-let settingsAsked = 0
-async function settingsAgain() {
-  const key = state.key,
-    was = state.operator,
-    mark = ++settingsAsked
-  let res
-  try {
-    res = await post('operator/settings', {}, key)
-  } catch {
-    return
-  }
-  if (mark !== settingsAsked || key !== state.key || state.operator !== was || !current()) return
-  state.operator = res
-  header(state.sessions)
-}
+// the policy button. A failure leaves them.
+const settingsAgain = () => readSettings(state.key).catch(() => {})
 // The shown agent was closed or deleted, or vanished before its view loaded. Its last view
 // stays read-only, never another agent's turns, and the stream lets go of its turns.
 function lost() {
@@ -737,7 +756,8 @@ function takeConversation({ sessions, history }) {
     a.active_session_id !== conv.session &&
     l.seq > Math.min(conv.sessionSeq, conv.msgSeq)
   )
-    syncConversation(a.active_session_id)
+    return void syncConversation(a.active_session_id)
+  if (gen === conv.gen) fill()
 }
 function applyConv(type, e) {
   if (type === 'session.changed') {
@@ -840,9 +860,13 @@ function catchUp() {
 // trace: it loads by turn (contract §6.1) and replaces the outline, unless the trace shown is
 // newer: an event or a newer snapshot wrote it after the reply's sync_seq (live.js land). Then
 // the reply, or its failure, is dropped and the trace loads again while a card still needs it.
-const filling = new Set()
+// Traces load only for a conversation in sync, whose turns are the stream's instance; one
+// loading again fills its turns once it is (takeConversation). A load in flight holds off
+// another for the same turn only in its own view, the stream and connection it was asked on:
+// a reply for an earlier view is dropped, since every view fills its own turns.
+const filling = new Map()
 function fill() {
-  if (state.missing || !current()) return
+  if (state.missing || !current() || conv.state !== 'synced') return
   for (const m of state.turns) {
     const v = opened.get(m.turn_id)
     const open = m.status === 'running' || (v && [...v.cards.values()].some(Boolean))
@@ -850,22 +874,24 @@ function fill() {
   }
 }
 async function whole(id) {
-  if (filling.has(id)) return
-  filling.add(id)
   const s = stream,
-    asked = state.turns.find((t) => t.turn_id === id)?.traceSeq
+    busy = filling.get(id)
+  if (!s || conv.state !== 'synced' || (busy && busy.s === s && busy.epoch === s.epoch)) return
+  const from = asked(s),
+    at = state.turns.find((t) => t.turn_id === id)?.traceSeq
+  filling.set(id, from)
   let res, error
   try {
     res = await invoke('agent/messages', { session_id: state.session, turn_id: id, include_trace: true })
   } catch (e) {
     error = e
   }
-  filling.delete(id)
-  if (s !== stream) return
+  if (filling.get(id) === from) filling.delete(id)
+  if (s !== stream || from.epoch !== s.epoch) return
   if (res && res.boot_id !== s.boot) return restart()
   const m = state.turns.find((t) => t.turn_id === id)
   if (!m?.lite) return
-  if (!land(m, 'traceSeq', res ? res.sync_seq : asked)) return fill()
+  if (!land(from, stream, m, 'traceSeq', res ? res.sync_seq : at)) return fill()
   if (error) return notice(error.message, true)
   m.trace = res.items[0].trace || []
   m.lite = false
@@ -1047,8 +1073,7 @@ async function navigate(key, id = null, { mode = 'pick', push = true } = {}) {
   landed = new Promise((resolve) => (end = resolve))
   saveDraft()
   setBusy(true)
-  const entering = key !== state.key,
-    was = state.operator
+  const entering = key !== state.key
   try {
     const [operator, view] = await Promise.all([
       entering || !state.operator ? post('operator/settings', {}, key) : state.operator,
@@ -1056,9 +1081,12 @@ async function navigate(key, id = null, { mode = 'pick', push = true } = {}) {
     ])
     if (token !== nav) return false
     const gone = view.lost ? known(key, id) : null
-    if (entering) enter(key, push)
-    // Settings loaded again meanwhile (settingsAgain) are newer than these.
-    if (entering || state.operator === was) state.operator = operator
+    if (entering) {
+      enter(key, push)
+      settings.asked++
+    }
+    // Not entering, settings loaded meanwhile (settingsAgain) are newer than none.
+    if (entering || !state.operator) state.operator = operator
     state.trouble = null
     apply(view, gone)
     if (entering) closeDrawers()
@@ -1203,9 +1231,14 @@ async function send() {
     id = a.agent_id,
     session = state.session,
     l = lists.get(key + '\0' + a.backend),
-    gen = conv.gen
-  // The reply carries no sync_seq: it sits where the list and the conversation were now.
-  const asked = { list: l?.seq, conv: conv.msgSeq }
+    gen = conv.gen,
+    from = asked(s)
+  // The reply carries no sync_seq: it sits where the list and the conversation were now, if
+  // they were in sync.
+  const at = {
+    list: l?.state === 'synced' ? l.seq : NaN,
+    conv: conv.state === 'synced' ? conv.msgSeq : NaN,
+  }
   const job = await invoke('agent/send', { prompt, wait: false })
   if (session === state.session && draft.value === prompt) setDraft('')
   const ours =
@@ -1218,17 +1251,17 @@ async function send() {
   if (!ours) return
   // Show the running state and the message at once, each only where the stream wrote nothing
   // since the send was asked (live.js land): it may have started, or even ended, the turn.
-  const at = new Date().toISOString()
+  const started = new Date().toISOString()
   const old = l?.agents?.find((x) => x.agent_id === id)
-  if (old && lists.get(l.key + '\0' + l.backend) === l && land(l, 'seq', asked.list)) {
-    const running = { ...old, status: 'running', active_turn_id: job.turn_id, active_started_at: at }
+  if (old && lists.get(l.key + '\0' + l.backend) === l && land(from, stream, l, 'seq', at.list)) {
+    const running = { ...old, status: 'running', active_turn_id: job.turn_id, active_started_at: started }
     l.agents = l.agents.map((x) => (x === old ? running : x))
     showList(key)
   }
-  if (gen !== conv.gen || !land(conv, 'msgSeq', asked.conv) || state.turns.some((t) => t.turn_id === job.turn_id))
+  if (gen !== conv.gen || !land(from, stream, conv, 'msgSeq', at.conv) || state.turns.some((t) => t.turn_id === job.turn_id))
     return
-  const turn = { turn_id: job.turn_id, action: 'send', source: 'console', prompt, status: 'running', created_at: at }
-  state.turns = [...state.turns, { ...turn, answer: '', trace: [], traceSeq: asked.conv }]
+  const turn = { turn_id: job.turn_id, action: 'send', source: 'console', prompt, status: 'running', created_at: started }
+  state.turns = [...state.turns, { ...turn, answer: '', trace: [], traceSeq: at.conv }]
   renderTurns(state.turns)
   thread.scrollTop = thread.scrollHeight
 }
@@ -1388,6 +1421,8 @@ const drawn = drawers(state, {
     // Drawers may act only in the project and navigation they were opened for.
     token: () => nav,
     fresh: (key, token) => token === nav && !navigating && key === state.key,
+    readSettings,
+    saveSettings,
 })
 const actions = {
   ...drawn,

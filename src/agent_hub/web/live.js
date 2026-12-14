@@ -24,13 +24,24 @@ const TYPES = [
 // One rule for every reply that lands after an await: it writes only if its data is at least as
 // new as what the page shows. The lists, the conversation and each turn's trace know the place
 // in the event stream of what they show (a snapshot's sync_seq, or the seq of the last event
-// applied); a branch of the project tree, fed from two lists, counts its writes instead. A reply
-// with a sync_seq sits at that place. One without (agent/send, any failure) sits where the page
-// was when it was asked, so it writes only if nothing was written since. A reply behind what is
-// shown is dropped, success or failure, and the caller asks again if it still needs the data.
-// `land` answers, and moves the place to the reply's when it writes. An event is newer than
-// what is shown only if its seq is past the place (`e.seq > place`).
-export function land(slot, field, at) {
+// applied). A reply with a sync_seq sits at that place. One without (agent/send, any failure)
+// sits where the page was when it was asked, so it writes only if nothing was written since; a
+// scope that was not in sync then had no place, and such a reply writes nothing to it. A reply
+// behind what is shown is dropped, success or failure, and the caller asks again if it still
+// needs the data. An event is newer than what is shown only if its seq is past the place
+// (`e.seq > place`).
+// Places count within one server instance, and a reconnect may reach another one: a reply
+// asked before the stream's current connection (`asked`: its stream, boot and epoch) is
+// dropped whatever its numbers. The scopes load again on every connection anyway.
+export const asked = (s) => ({ s, boot: s?.boot, epoch: s?.epoch })
+export function land(from, now, slot, field, at) {
+  if (!now || from.s !== now || from.boot !== now.boot || from.epoch !== now.epoch) return false
+  return newer(slot, field, at)
+}
+// The same comparison for what has no place in the stream and counts its writes or requests
+// instead: a branch of the project tree, fed from two lists, and the settings. `newer` answers,
+// and moves the count to the reply's when it writes.
+export function newer(slot, field, at) {
   if (!(at >= slot[field])) return false
   slot[field] = at
   return true

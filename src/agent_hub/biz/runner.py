@@ -1637,6 +1637,25 @@ class Runner:
     def _emit_turn_finished(self, pending: PendingFinish) -> None:
         if self.events is None:
             return
+        try:
+            with _fast_lock(pending.store):
+                turn_row = pending.store.turn(
+                    pending.agent_id, pending.turn_id, include_trace=False
+                )
+        except (HubError, sqlite3.Error, OSError):
+            self.events.resync(
+                "storage_error", project_key=pending.project_key, agent_id=pending.agent_id
+            )
+            self._emit_agent_summary(
+                pending.store,
+                pending.project_key,
+                pending.agent_id,
+                status="idle",
+                active_turn_id=None,
+                active_started_at=None,
+                last_finished_at=pending.finished_at,
+            )
+            return
         self.events.publish(
             "turn.finished",
             {
@@ -1650,6 +1669,8 @@ class Runner:
                 "error": pending.error,
                 "workspace_changed": bool(pending.workspace_changed),
                 "workspace_note": pending.workspace_note,
+                "inherited": bool(turn_row["inherited"]),
+                "rollbackable": bool(turn_row["rollbackable"]),
                 "finished_at": pending.finished_at,
                 "last_finished_at": pending.finished_at,
             },
@@ -1958,7 +1979,7 @@ class Runner:
         try:
             with _fast_lock(store, ms=10), store.write():
                 turn_id = store.reserve(agent_id, prompt, action, source=source)
-            job = store.turn(agent_id, turn_id)
+            job = store.turn(agent_id, turn_id, include_trace=False)
             agent = store.agent(agent_id)
         except BaseException:
             await self.release_op(key, handle)
@@ -1990,6 +2011,8 @@ class Runner:
                     "prompt": prompt,
                     "source": source,
                     "status": "running",
+                    "inherited": bool(job["inherited"]),
+                    "rollbackable": bool(job["rollbackable"]),
                     "created_at": job["created_at"],
                     "active_started_at": job["created_at"],
                 },

@@ -68,7 +68,6 @@ class FakeRpc:
     name: str
     on_exit: Any = None
     on_commands: Any = None
-    on_skills_changed: Any = None
     is_alive: bool = True
     closed: bool = False
     close_started: asyncio.Event = field(default_factory=asyncio.Event)
@@ -855,7 +854,7 @@ async def test_runner_no_turn_timeout_and_events_commands_bridge():
     task = asyncio.create_task(runner.prepare_and_run_turn(key, h, store, "a1", "s1", long_turn))
     await asyncio.wait_for(send_started.wait(), timeout=1.0)
 
-    # Confirm on_commands caches the latest available_commands_update for agy_commands_for().
+    # Confirm Rpc caches the latest available_commands_update for agy_commands_for().
     rpcs[0].set_commands("s1", [{"name": "plan"}])
     cmds = runner.agy_commands_for(key)
     assert cmds is not None and [c["name"] for c in cmds] == ["plan"]
@@ -2518,5 +2517,299 @@ async def test_l3_1b_exclusive_prepare_shutdown_aborts_ensure_process(paths, mon
             # Confirm subprocess is completely dead (zero orphan).
             with pytest.raises(ProcessLookupError):
                 os.kill(child_pid, 0)
+    finally:
+        store.close()
+
+
+async def test_turn_events_carry_inherited_and_rollbackable(paths):
+    """turn.started & turn.finished carry inherited/rollbackable matching HTTP snapshots."""
+    import json
+    import sqlite3
+
+    from agent_hub.biz.runner import PendingFinish
+    from agent_hub.logic.backends.base import Result
+    from agent_hub.logic.sessions import Sessions
+
+    store = Sessions(paths)
+    try:
+        # 1. Codex: normal 1st turn, 2nd turn (with and without native_turn), compact, forked + inherited.
+        bus_c = EventBus()
+        codex_mode = {"bind_native": True, "fail": False, "native_seq": 0}
+
+        class _CodexEventsBackend(FakeBackend):
+            async def run_turn(
+                self,
+                rpc,
+                session_id,
+                plan,
+                prompt,
+                *,
+                compact=False,
+                seen_turn_ids=None,
+                bind_turn=None,
+                progress=None,
+                on_ops=None,
+            ):
+                _ = (rpc, session_id, plan, prompt, compact, seen_turn_ids, progress, on_ops)
+                if codex_mode["bind_native"] and bind_turn is not None:
+                    codex_mode["native_seq"] += 1
+                    bind_turn(f"nt-{codex_mode['native_seq']}")
+                if codex_mode["fail"]:
+                    raise HubError("CLI_RPC_ERROR", "boom before turn")
+                return Result(status="completed", answer="ok", trace=[], usage=None)
+
+        codex_backend = _CodexEventsBackend(
+            "codex", rpc_factory=lambda name, **kw: FakeRpc(name=name, **kw)
+        )
+        runner_c = Runner(
+            events=bus_c,
+            backend_factory=lambda _s, _b, _a: codex_backend,
+            plan_compiler=lambda _s, _a: _make_plan("codex"),
+        )
+        codex_agent = store.create("CodexEv", {"backend": "codex", "deny_write": False})
+        caid = codex_agent["agent_id"]
+        ckey = (paths.key, caid)
+
+        stream_c = bus_c.stream(project_key=paths.key, agent_id=caid)
+        assert "connected" in await anext(stream_c)
+
+        async def _collect_turn_events(stream) -> dict[str, Object]:
+            found: dict[str, Object] = {}
+            while True:
+                raw = await asyncio.wait_for(anext(stream), timeout=2.0)
+                ev_name = [ln[7:] for ln in raw.splitlines() if ln.startswith("event: ")][0]
+                ev_data = json.loads(
+                    [ln[6:] for ln in raw.splitlines() if ln.startswith("data: ")][0]
+                )
+                if ev_name in ("turn.started", "turn.finished"):
+                    found[ev_name] = ev_data
+                if ev_name == "agent.updated" and ev_data.get("status") == "idle":
+                    return found
+
+        # 1a. First turn in blank session (previous=NULL): started & finished both rollbackable=True.
+        d1 = await runner_c.dispatch_turn(ckey, store, caid, "first", "send", source="console")
+        r1 = await asyncio.wait_for(runner_c.wait_turn(ckey, store, caid, d1["turn_id"], 2.0), 2.5)
+        assert r1["status"] == "completed"
+        ev1 = await _collect_turn_events(stream_c)
+        db1 = store.turn(caid, d1["turn_id"])
+        assert "trace" not in store.turn(caid, d1["turn_id"], include_trace=False)
+        assert ev1["turn.started"]["inherited"] is False
+        assert ev1["turn.started"]["rollbackable"] is True
+        assert ev1["turn.finished"]["inherited"] is False
+        assert ev1["turn.finished"]["rollbackable"] is True
+        assert (ev1["turn.finished"]["inherited"], ev1["turn.finished"]["rollbackable"]) == (
+            db1["inherited"],
+            db1["rollbackable"],
+        )
+
+        # 1b. Second turn (previous!=NULL) with native_turn: started False -> finished True.
+        d2 = await runner_c.dispatch_turn(ckey, store, caid, "second", "send", source="console")
+        r2 = await asyncio.wait_for(runner_c.wait_turn(ckey, store, caid, d2["turn_id"], 2.0), 2.5)
+        assert r2["status"] == "completed"
+        ev2 = await _collect_turn_events(stream_c)
+        db2 = store.turn(caid, d2["turn_id"])
+        assert ev2["turn.started"]["inherited"] is False
+        assert ev2["turn.started"]["rollbackable"] is False
+        assert ev2["turn.finished"]["inherited"] is False
+        assert ev2["turn.finished"]["rollbackable"] is True
+        assert (ev2["turn.finished"]["inherited"], ev2["turn.finished"]["rollbackable"]) == (
+            db2["inherited"],
+            db2["rollbackable"],
+        )
+
+        # 1c. Third turn (previous!=NULL) failing BEFORE native_turn binds: finished rollbackable=False.
+        codex_mode["bind_native"] = False
+        codex_mode["fail"] = True
+        d3 = await runner_c.dispatch_turn(ckey, store, caid, "fail", "send", source="console")
+        r3 = await asyncio.wait_for(runner_c.wait_turn(ckey, store, caid, d3["turn_id"], 2.0), 2.5)
+        assert r3["status"] == "error"
+        ev3 = await _collect_turn_events(stream_c)
+        db3 = store.turn(caid, d3["turn_id"])
+        assert ev3["turn.started"]["rollbackable"] is False
+        assert ev3["turn.finished"]["inherited"] is False
+        assert ev3["turn.finished"]["rollbackable"] is False
+        assert db3["rollbackable"] is False
+
+        # 1d. Compact turn: always inherited=False, rollbackable=False.
+        codex_mode["bind_native"] = True
+        codex_mode["fail"] = False
+        d_cmp = await runner_c.dispatch_turn(ckey, store, caid, "", "compact", source="console")
+        r_cmp = await asyncio.wait_for(
+            runner_c.wait_turn(ckey, store, caid, d_cmp["turn_id"], 2.0), 2.5
+        )
+        assert r_cmp["status"] == "completed"
+        ev_cmp = await _collect_turn_events(stream_c)
+        assert ev_cmp["turn.started"]["inherited"] is False
+        assert ev_cmp["turn.started"]["rollbackable"] is False
+        assert ev_cmp["turn.finished"]["inherited"] is False
+        assert ev_cmp["turn.finished"]["rollbackable"] is False
+
+        # 1e. Forked session (copied turns are inherited=True, rollbackable=False); new turn on fork
+        # starts rollbackable=False (previous=fork_thread) and finishes rollbackable=True once bound.
+        cur_sid = store.agent(caid)["active_session_id"]
+        forked = store.fork_session(caid, cur_sid, "thr-forked", title="Forked")
+        copied = store.messages(caid, forked["session_id"], None, 20, False)["items"]
+        assert copied and all(t["inherited"] is True and t["rollbackable"] is False for t in copied)
+        d_fk = await runner_c.dispatch_turn(
+            ckey, store, caid, "after fork", "send", source="console"
+        )
+        r_fk = await asyncio.wait_for(
+            runner_c.wait_turn(ckey, store, caid, d_fk["turn_id"], 2.0), 2.5
+        )
+        assert r_fk["status"] == "completed"
+        ev_fk = await _collect_turn_events(stream_c)
+        db_fk = store.turn(caid, d_fk["turn_id"])
+        assert ev_fk["turn.started"]["inherited"] is False
+        assert ev_fk["turn.started"]["rollbackable"] is False
+        assert ev_fk["turn.finished"]["inherited"] is False
+        assert ev_fk["turn.finished"]["rollbackable"] is True
+        assert (ev_fk["turn.finished"]["inherited"], ev_fk["turn.finished"]["rollbackable"]) == (
+            db_fk["inherited"],
+            db_fk["rollbackable"],
+        )
+
+        # 1f. Inherited turn row (inherited=1 in SQLite): turn.finished MUST report inherited=True, rollbackable=False.
+        with store.write():
+            t_inh = store.reserve(caid, "inherited-row", "send", source="console")
+            store.db.execute(
+                "UPDATE turns SET inherited=1, previous=NULL, native_turn='nt-inh' WHERE turn_id=?",
+                (t_inh,),
+            )
+        runner_c.slot(ckey).dirty_finish = PendingFinish(
+            store=store,
+            project_key=paths.key,
+            agent_id=caid,
+            session_id=forked["session_id"],
+            turn_id=t_inh,
+            status="completed",
+            answer="inherited-ans",
+            trace=[],
+            usage=None,
+            error=None,
+            workspace_changed=None,
+            workspace_note=None,
+            finished_at="2026-12-14T00:00:00+00:00",
+            is_lock_error=True,
+            last_error="locked",
+            next_retry_at=0.0,
+            native_turn="nt-inh",
+        )
+        assert await runner_c.flush_dirty_finish(ckey, force=True) is True
+        ev_inh = await _collect_turn_events(stream_c)
+        db_inh = store.turn(caid, t_inh)
+        assert ev_inh["turn.finished"]["inherited"] is True
+        assert ev_inh["turn.finished"]["rollbackable"] is False
+        assert (ev_inh["turn.finished"]["inherited"], ev_inh["turn.finished"]["rollbackable"]) == (
+            db_inh["inherited"],
+            db_inh["rollbackable"],
+        )
+
+        # 1g. DB read error in _emit_turn_finished triggers resync instead of fabricating rollbackable=False.
+        with store.write():
+            t_err = store.reserve(caid, "read-glitch", "send", source="console")
+        orig_turn = store.turn
+
+        def _failing_turn(aid_arg, tid_arg, *, include_trace=True):
+            if tid_arg == t_err:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_turn(aid_arg, tid_arg, include_trace=include_trace)
+
+        store.turn = _failing_turn  # type: ignore[method-assign]
+        try:
+            runner_c.slot(ckey).dirty_finish = PendingFinish(
+                store=store,
+                project_key=paths.key,
+                agent_id=caid,
+                session_id=forked["session_id"],
+                turn_id=t_err,
+                status="completed",
+                answer="glitch",
+                trace=[],
+                usage=None,
+                error=None,
+                workspace_changed=None,
+                workspace_note=None,
+                finished_at="2026-12-14T00:00:01+00:00",
+                is_lock_error=True,
+                last_error="locked",
+                next_retry_at=0.0,
+            )
+            assert await runner_c.flush_dirty_finish(ckey, force=True) is True
+        finally:
+            store.turn = orig_turn  # type: ignore[method-assign]
+        resync_raw = await asyncio.wait_for(anext(stream_c), timeout=2.0)
+        assert "event: resync" in resync_raw and '"storage_error"' in resync_raw
+        bus_c.publish(
+            "agent.updated", {"project_key": paths.key, "agent_id": caid, "status": "idle"}
+        )
+        sentinel_raw = await asyncio.wait_for(anext(stream_c), timeout=2.0)
+        assert "event: agent.updated" in sentinel_raw and "turn.finished" not in resync_raw
+        await stream_c.aclose()
+        await runner_c.shutdown(grace_sec=0.2)
+
+        # 2. AGY: turn.started and turn.finished BOTH report inherited=False, rollbackable=False.
+        bus_a = EventBus()
+
+        class _AgyEventsBackend(FakeBackend):
+            async def run_turn(
+                self,
+                rpc,
+                session_id,
+                prompt,
+                *,
+                compact=False,
+                commands_verified=False,
+                progress=None,
+                on_ops=None,
+                cancel_event=None,
+                commands_timeout=5.0,
+                cancel_timeout=3.0,
+                boundary_state=None,
+            ):
+                _ = (
+                    rpc,
+                    session_id,
+                    prompt,
+                    compact,
+                    commands_verified,
+                    progress,
+                    on_ops,
+                    cancel_event,
+                    commands_timeout,
+                    cancel_timeout,
+                )
+                if boundary_state is not None:
+                    boundary_state["confirmed"] = True
+                return Result(status="completed", answer="agy-ok", trace=[], usage=None)
+
+        agy_backend = _AgyEventsBackend(
+            "agy", rpc_factory=lambda name, **kw: FakeRpc(name=name, **kw), session_prefix="agy-ns"
+        )
+        runner_a = Runner(
+            events=bus_a,
+            backend_factory=lambda _s, _b, _a: agy_backend,
+            plan_compiler=lambda _s, _a: _make_plan("agy"),
+        )
+        agy_agent = store.create("AgyEv", {"backend": "agy", "deny_write": False})
+        aaid = agy_agent["agent_id"]
+        akey = (paths.key, aaid)
+        stream_a = bus_a.stream(project_key=paths.key, agent_id=aaid)
+        assert "connected" in await anext(stream_a)
+
+        da = await runner_a.dispatch_turn(akey, store, aaid, "hello agy", "send", source="console")
+        ra = await asyncio.wait_for(runner_a.wait_turn(akey, store, aaid, da["turn_id"], 2.0), 2.5)
+        assert ra["status"] == "completed", ra
+        ev_a = await _collect_turn_events(stream_a)
+        db_a = store.turn(aaid, da["turn_id"])
+        assert ev_a["turn.started"]["inherited"] is False
+        assert ev_a["turn.started"]["rollbackable"] is False
+        assert ev_a["turn.finished"]["inherited"] is False
+        assert ev_a["turn.finished"]["rollbackable"] is False
+        assert (ev_a["turn.finished"]["inherited"], ev_a["turn.finished"]["rollbackable"]) == (
+            db_a["inherited"],
+            db_a["rollbackable"],
+        )
+        await stream_a.aclose()
+        await runner_a.shutdown(grace_sec=0.2)
     finally:
         store.close()

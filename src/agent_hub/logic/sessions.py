@@ -602,14 +602,15 @@ class Sessions(Store):
         )
         return turn_id
 
-    def turn(self, agent_id: str, turn_id: str) -> Record:
+    def turn(self, agent_id: str, turn_id: str, *, include_trace: TraceMode = True) -> Record:
+        cols = _TURN_COLS_NO_TRACE if include_trace is False else _TURN_COLS_WITH_TRACE
         row = self.db.execute(
-            f"SELECT {_TURN_COLS_WITH_TRACE} FROM turns WHERE agent_id=? AND turn_id=?",
+            f"SELECT {cols} FROM turns WHERE agent_id=? AND turn_id=?",
             (agent_id, turn_id),
         ).fetchone()
         if row is None:
             raise HubError("TURN_NOT_FOUND", "No such turn for this agent.")
-        return _turn(row, backend=self._agent_backend(agent_id))
+        return _turn(row, include_trace, backend=self._agent_backend(agent_id))
 
     def last_turn(self, agent_id: str, session_id: str | None = None) -> Record | None:
         """Return the latest turn in the agent's active (or given) session, without prompt/trace."""

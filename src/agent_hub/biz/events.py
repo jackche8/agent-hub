@@ -25,7 +25,6 @@ DETAIL_EVENTS = frozenset(
         "turn.trace",
         "turn.finished",
         "session.changed",
-        "agent.commands",
     }
 )
 BUSINESS_EVENTS = SUMMARY_EVENTS | DETAIL_EVENTS

@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from agent_hub.biz.events import (
+    DETAIL_EVENTS,
     HEARTBEAT_FRAME,
     HEARTBEAT_SEC,
     MAX_QUEUE_BYTES,
@@ -135,31 +136,27 @@ async def test_event_bus_scoped_fanout_and_summary_boundary():
             },
         )
         bus.publish_session_changed("p1", "a1", "ses-2", "switched")
-        bus.publish(
-            "agent.commands",
-            {
-                "project_key": "p1",
-                "agent_id": "a1",
-                "backend": "agy",
-                "commands": [{"name": "plan"}],
-            },
-        )
+        assert "agent.commands" not in DETAIL_EVENTS
+        with pytest.raises(ValueError, match="Unknown SSE event type"):
+            bus.publish(
+                "agent.commands",
+                {"project_key": "p1", "agent_id": "a1", "backend": "agy", "commands": []},
+            )
         # Follow with a summary marker so other subscribers receive it immediately if detail leaked.
         bus.publish("agent.updated", {"project_key": "p2", "agent_id": "a1", "status": "idle"})
 
         p1_events = [
-            _parse_sse(await asyncio.wait_for(anext(sub_p1_a1), timeout=1.0)) for _ in range(4)
+            _parse_sse(await asyncio.wait_for(anext(sub_p1_a1), timeout=1.0)) for _ in range(3)
         ]
         assert [e["event"] for e in p1_events] == [
             "turn.started",
             "session.changed",
-            "agent.commands",
             "agent.updated",
         ]
         assert p1_events[1]["data"]["active_session_id"] == "ses-2"
         assert p1_events[1]["data"]["reason"] == "switched"
 
-        # Summary-only, project-only, and p2/a1 MUST skip all three p1/a1 detail events.
+        # Summary-only, project-only, and p2/a1 MUST skip all p1/a1 detail events.
         for s in (sub_all, sub_proj_only, sub_p2_a1):
             ev = _parse_sse(await asyncio.wait_for(anext(s), timeout=1.0))
             assert ev["event"] == "agent.updated"

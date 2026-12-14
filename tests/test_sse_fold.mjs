@@ -85,7 +85,6 @@ export function createSyncEngine(deps) {
     sessionId: null,
     msgSeq: -1,
     sessionSeq: -1,
-    cmdSeq: -1,
     buffer: [],
     overflowed: false,
     retryAttempt: 0,
@@ -99,7 +98,6 @@ export function createSyncEngine(deps) {
     missing: null,
     sessions: null,
     turns: [],
-    commands: null,
     paintLog: [],
   }
 
@@ -185,11 +183,9 @@ export function createSyncEngine(deps) {
       convScope.sessionId = null
       convScope.msgSeq = -1
       convScope.sessionSeq = -1
-      convScope.cmdSeq = -1
       state.current = null
       state.sessions = null
       state.turns = []
-      state.commands = null
       if (agentId) state.missing = null
     }
 
@@ -528,14 +524,6 @@ export function createSyncEngine(deps) {
       return
     }
 
-    if (type === 'agent.commands') {
-      if (e.seq > convScope.cmdSeq) {
-        convScope.cmdSeq = e.seq
-        state.commands = e.commands
-      }
-      return
-    }
-
     if (e.session_id !== convScope.sessionId) return
     if (e.seq <= convScope.msgSeq) return
     convScope.msgSeq = e.seq
@@ -549,6 +537,8 @@ export function createSyncEngine(deps) {
           prompt: e.prompt,
           source: e.source,
           status: 'running',
+          inherited: Boolean(e.inherited),
+          rollbackable: Boolean(e.rollbackable),
           created_at: e.created_at,
           answer: '',
           trace: [],
@@ -587,6 +577,8 @@ export function createSyncEngine(deps) {
         error: e.error,
         workspace_changed: e.workspace_changed,
         workspace_note: e.workspace_note,
+        ...(Object.hasOwn(e, 'inherited') ? { inherited: Boolean(e.inherited) } : {}),
+        ...(Object.hasOwn(e, 'rollbackable') ? { rollbackable: Boolean(e.rollbackable) } : {}),
         finished_at: e.finished_at,
       })
     }
@@ -1007,7 +999,7 @@ async function test_agy_at_offset_codepoints_and_codex_non_at() {
   await flushMicrotasks()
 
   // Stream: "正文一🚀" (4 Unicode code points, 5 UTF-16 code units!) -> Tool A (at: 4) -> Update A -> "正文二🔥" (+4 code points -> 8) -> Tool B (at: 8) -> "正文三"
-  emit('turn.started', { boot_id: BOOT, seq: 2, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', action: 'send', prompt: 'hi', source: 'console', status: 'running', created_at: '2026-12-13T00:00:00Z', active_started_at: '2026-12-13T00:00:00Z' })
+  emit('turn.started', { boot_id: BOOT, seq: 2, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', action: 'send', prompt: 'hi', source: 'console', status: 'running', inherited: false, rollbackable: false, created_at: '2026-12-13T00:00:00Z', active_started_at: '2026-12-13T00:00:00Z' })
   emit('turn.delta', { boot_id: BOOT, seq: 3, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', delta: '正文一🚀' })
   // Python len("正文一🚀") == 4; JS "正文一🚀".length == 5!
   emit('turn.trace', { boot_id: BOOT, seq: 4, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', index: 0, deleteCount: 0, entries: [{ id: 'tcA', tool: 'read', status: 'running', at: 4 }] })
@@ -1015,7 +1007,9 @@ async function test_agy_at_offset_codepoints_and_codex_non_at() {
   emit('turn.delta', { boot_id: BOOT, seq: 6, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', delta: '正文二🔥' })
   emit('turn.trace', { boot_id: BOOT, seq: 7, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', index: 1, deleteCount: 0, entries: [{ id: 'tcB', tool: 'edit', status: 'completed', at: 8 }] })
   emit('turn.delta', { boot_id: BOOT, seq: 8, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', delta: '正文三' })
-  emit('turn.finished', { boot_id: BOOT, seq: 9, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', status: 'completed', answer: '正文一🚀正文二🔥正文三', usage: null, error: null, workspace_changed: false, workspace_note: null, finished_at: '2026-12-13T00:01:00Z', last_finished_at: '2026-12-13T00:01:00Z' })
+  emit('turn.finished', { boot_id: BOOT, seq: 9, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', status: 'completed', answer: '正文一🚀正文二🔥正文三', usage: null, error: null, workspace_changed: false, workspace_note: null, inherited: false, rollbackable: false, finished_at: '2026-12-13T00:01:00Z', last_finished_at: '2026-12-13T00:01:00Z' })
+  assert.equal(engine.state.turns[0].inherited, false)
+  assert.equal(engine.state.turns[0].rollbackable, false)
 
   // Verify EVERY single paint frame has ZERO duplicated text and exact code-point order!
   for (const frame of engine.state.paintLog.filter((p) => p.blocks)) {
@@ -1151,7 +1145,9 @@ async function test_r4_2_codex_candidate_switch_single_paint_no_duplicate() {
   await flushMicrotasks()
 
   engine.state.paintLog.length = 0
-  emit('turn.started', { boot_id: BOOT, seq: 2, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', action: 'send', prompt: 'hi', source: 'console', status: 'running', created_at: '2026-12-13T00:00:00Z', active_started_at: '2026-12-13T00:00:00Z' })
+  emit('turn.started', { boot_id: BOOT, seq: 2, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', action: 'send', prompt: 'hi', source: 'console', status: 'running', inherited: false, rollbackable: false, created_at: '2026-12-13T00:00:00Z', active_started_at: '2026-12-13T00:00:00Z' })
+  assert.equal(engine.state.turns[0].inherited, false)
+  assert.equal(engine.state.turns[0].rollbackable, false)
   // 1) 甲 streams as candidate
   emit('turn.delta', { boot_id: BOOT, seq: 3, project_key: P, agent_id: A, session_id: 'ses_A', turn_id: 't1', delta: '甲' })
   // 2) 乙 replaces 甲 -> single turn.trace with optional answer atomically inserts 甲 into trace and sets answer='乙'
@@ -1203,6 +1199,26 @@ async function test_r4_2_codex_candidate_switch_single_paint_no_duplicate() {
   for (const frame of paintedTexts) {
     assert.equal(new Set(frame).size, frame.length, `duplicate text rendered in frame: ${JSON.stringify(frame)}`)
   }
+  emit('turn.finished', {
+    boot_id: BOOT,
+    seq: 7,
+    project_key: P,
+    agent_id: A,
+    session_id: 'ses_A',
+    turn_id: 't1',
+    status: 'completed',
+    answer: '终',
+    usage: null,
+    error: null,
+    workspace_changed: false,
+    workspace_note: null,
+    inherited: false,
+    rollbackable: true,
+    finished_at: '2026-12-13T00:01:00Z',
+    last_finished_at: '2026-12-13T00:01:00Z',
+  })
+  assert.equal(engine.state.turns[0].inherited, false)
+  assert.equal(engine.state.turns[0].rollbackable, true)
 }
 
 // ---- Test 8: R4-3 Switch Agent A -> B must NEVER carry Agent A's session_id or show A's history under B ----

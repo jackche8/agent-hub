@@ -2391,7 +2391,7 @@ footer button {
 }
 #toast {
   position: fixed;
-  bottom: 28px;
+  top: 8px;
   left: 50%;
   transform: translateX(-50%);
   background: #253731;

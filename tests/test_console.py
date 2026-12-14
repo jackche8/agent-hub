@@ -4350,23 +4350,9 @@ async def test_long_text_fits(agy_commands, fake_codex, page, paths, console):
         await page.set_viewport_size({"width": width, "height": height})
         await open_agent(page, console, "Coder")
         await say(page, f"/rename {title}")
-        # The backend keeps 72 characters for now (final review F1 #3); either way it begins so.
-        chosen = page.locator("#session option:checked")
-        await expect(chosen).to_have_text(re.compile("^" + re.escape(title[:72])))
+        await expect(page.locator("#session option:checked")).to_have_text(title)
         assert await page.evaluate(TITLE_FITS)
     await shot(page, "long-title-phone")
-
-    # The backend still folds the spaces in CLI text (L3 final review F1 #2). Until it passes
-    # them through, the reply gets the CLI's own text back.
-    async def as_written(route):
-        response = await route.fetch()
-        body = await response.json()
-        for c in body.get("commands") or []:
-            if c["name"] == "label":
-                c.update(description=LABEL["description"], argument_hint=LABEL["input"]["hint"])
-        await route.fulfill(response=response, json=body)
-
-    await page.route("**/api/agent/commands", as_written)
     await page.locator("#menu").click()
     await page.locator("#agents .agent").filter(has_text="Agy").click()
     await say(page, "你好")
@@ -4382,3 +4368,36 @@ async def test_long_text_fits(agy_commands, fake_codex, page, paths, console):
         assert hint == '/label --label "a  b"'
         assert await page.evaluate(SLASH_WRAPS)
         await shot(page, f"long-command-{'phone' if width < 640 else 'desktop'}")
+
+
+# A notice shows under the conversation's top bar and leaves the draft and the send button free.
+NOTICE_CLEAR = """() => {
+    const box = (id) => document.getElementById(id).getBoundingClientRect()
+    const t = box('toast'), bar = box('chatbar')
+    const apart = (o) => t.right <= o.left || o.right <= t.left || t.bottom <= o.top || o.bottom <= t.top
+    return t.height > 0 && t.top >= bar.bottom && t.left >= 0 && t.right <= innerWidth &&
+        apart(box('composer')) && apart(box('draft')) && apart(box('send'))
+}"""
+
+
+async def test_notice_leaves_the_draft_free(fake_codex, page, paths, console):
+    """An error, and a success after it, show under the top bar: on a phone and on a desktop the
+    draft and the send button stay free to use while the notice shows."""
+    api = await api_for(page, console)
+    await api("agent/create", name="Coder")
+    draft, toast = page.locator("#draft"), page.locator("#toast")
+    for width, height in ((390, 760), (1280, 820)):
+        await page.set_viewport_size({"width": width, "height": height})
+        await open_agent(page, console, "Coder")
+        await draft.fill("/status")
+        await page.keyboard.press("Escape")
+        await page.locator("#send").click()
+        await expect(toast).to_have_class("bad")
+        await expect(toast).to_contain_text("Hub 暂不支持")
+        assert await page.evaluate(NOTICE_CLEAR)
+        await shot(page, f"notice-{'phone' if width < 640 else 'desktop'}")
+        # The draft is still there to fix, and sends while the notice shows.
+        await draft.fill("/rename 结算页复查")
+        await page.locator("#send").click(timeout=2000)
+        await expect(toast).to_have_text("已将会话重命名为「结算页复查」")
+        assert await page.evaluate(NOTICE_CLEAR)

@@ -5107,3 +5107,112 @@ async def test_operator_settings_broadcasts_agent_updated_across_projects(paths,
         await runner.shutdown(grace_sec=0.2)
         app.state.projects.close()
         store.close()
+
+
+async def test_l3_1a_effort_relaxed_validation_in_agent_create_and_run(paths, monkeypatch):
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.runtime import plan_for
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    async def _approve(_msg: str) -> bool:
+        return True
+
+    bus = EventBus()
+    runner = Runner(bus)
+    dispatched: list[tuple[str, str]] = []
+
+    async def _fake_dispatch(key, store, agent_id, prompt, action, **kwargs):
+        dispatched.append((agent_id, prompt))
+        return {"turn_id": f"trn-{len(dispatched)}"}
+
+    monkeypatch.setattr(runner, "dispatch_turn", _fake_dispatch)
+
+    store = Sessions(paths)
+    svc = Service(store, confirm=_approve, runner=runner, events=bus)
+    app = http_app(svc, token="tok-l3-1a", write_token=False)
+    mcp_headers = {"X-Agent-Project": paths.key, "X-Agent-Token": "tok-l3-1a"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+            # 1. agent.create accepts relaxed non-empty efforts (e.g. ultra, trimmed persistent).
+            r_create_ultra = await http.post(
+                "/api/agent/create",
+                json={"backend": "codex", "params": {"name": "c-ultra", "effort": "ultra"}},
+                headers={"X-Agent-Project": paths.key},
+            )
+            assert r_create_ultra.status_code == 200, r_create_ultra.text
+            c_ultra = r_create_ultra.json()
+            assert c_ultra["profile"]["effort"] == "ultra"
+            plan_ultra = plan_for(store, store.agent(c_ultra["agent_id"]))
+            assert plan_ultra.codex_params()["config"]["model_reasoning_effort"] == "ultra"
+
+            r_create_trim = await http.post(
+                "/api/agent/create",
+                json={"backend": "codex", "params": {"name": "c-trim", "effort": "  persistent  "}},
+                headers={"X-Agent-Project": paths.key},
+            )
+            assert r_create_trim.status_code == 200, r_create_trim.text
+            assert r_create_trim.json()["profile"]["effort"] == "persistent"
+
+            # 2. agent.run via internal MCP route accepts relaxed efforts too.
+            r_run = await http.post(
+                "/internal/mcp/agent/run",
+                json={
+                    "backend": "codex",
+                    "params": {
+                        "name": "r-ultra",
+                        "prompt": "hello",
+                        "effort": "  ultra  ",
+                        "wait": False,
+                    },
+                },
+                headers=mcp_headers,
+            )
+            assert r_run.status_code == 200, r_run.text
+            run_data = r_run.json()
+            assert run_data["status"] == "running"
+            run_agent = store.agent(run_data["agent_id"])
+            assert run_agent["profile"]["effort"] == "ultra"
+            assert dispatched == [(run_data["agent_id"], "hello")]
+
+            # 3. Both agent.create and agent.run reject empty / whitespace / non-str / >160-char effort with zero orphans.
+            count_before = len(store.agents(True))
+            for bad_effort in ("", "   ", 123, "x" * 161):
+                rc = await http.post(
+                    "/api/agent/create",
+                    json={"backend": "codex", "params": {"name": "bad-c", "effort": bad_effort}},
+                    headers={"X-Agent-Project": paths.key},
+                )
+                assert rc.status_code == 400 and rc.json()["error"]["code"] == "INVALID_PARAMS"
+
+                rr = await http.post(
+                    "/internal/mcp/agent/run",
+                    json={
+                        "backend": "codex",
+                        "params": {
+                            "name": "bad-r",
+                            "prompt": "hi",
+                            "effort": bad_effort,
+                            "wait": False,
+                        },
+                    },
+                    headers=mcp_headers,
+                )
+                assert rr.status_code == 400 and rr.json()["error"]["code"] == "INVALID_PARAMS"
+            assert len(store.agents(True)) == count_before
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()

@@ -11,7 +11,7 @@ import signal
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +25,7 @@ from ..logic.backends.base import (
     TraceSpliceOp,
     diff_trace_splice,
 )
+from ..logic.backends.codex import ThreadInfo
 from ..logic.common import Engine, HubError, Object
 from ..logic.sessions import Sessions, TraceMode, outline_trace
 from ..logic.sessions import now as sessions_now
@@ -74,18 +75,46 @@ DAEMON_RESTARTED_ERROR: Object = {
 
 type SlotKey = tuple[str, str]
 type SlotState = Literal["IDLE", "PREPARING", "RUNNING", "FINALIZING", "EXCLUSIVE"]
-type OpKind = Literal[
-    "send",
-    "compact",
+TURN_OP_KINDS: frozenset[str] = frozenset({"send", "compact", "review"})
+type TurnOpKind = Literal["send", "compact", "review"]
+type ExclusiveOpKind = Literal[
     "rollback",
     "switch",
     "lifecycle",
     "restrict",
     "evict",
     "idle_reap",
+    "fork",
+    "rename",
+    "model",
+    "inspect",
 ]
-type TurnOpKind = Literal["send", "compact"]
-type ExclusiveOpKind = Literal["rollback", "switch", "lifecycle", "restrict", "evict", "idle_reap"]
+type OpKind = Literal[
+    "send",
+    "compact",
+    "review",
+    "rollback",
+    "switch",
+    "lifecycle",
+    "restrict",
+    "evict",
+    "idle_reap",
+    "fork",
+    "rename",
+    "model",
+    "inspect",
+]
+
+
+@dataclass(frozen=True)
+class TurnDispatchPayload:
+    """Pre-parsed Codex turn payload passed from Service to Runner (zero re-parsing; D4-3)."""
+
+    input_items: Sequence[Object] | None = None
+    review_target: Object | None = None
+    skill_gen: int | None = None
+    skill_name: str | None = None
+    skill_path: str | None = None
 
 
 async def _await_cancellable[T](coro: Awaitable[T], cancel_event: asyncio.Event) -> T:
@@ -456,6 +485,8 @@ class PooledCli:
     dirty: bool = False
     installed: bool = False
     close_task: asyncio.Task[None] | None = None
+    runtime_model: str | None = None
+    runtime_effort: str | None = None
 
     def is_reusable(self, launch_config: tuple[Any, ...], session_id: str | None) -> bool:
         return (
@@ -487,6 +518,10 @@ class OpHandle:
     cancel_persisted: bool = False
     native_cancel_sent: bool = False
     finished_at: str | None = None
+
+    @property
+    def is_turn(self) -> bool:
+        return self.kind in TURN_OP_KINDS
 
     def bind_native_turn(self, native_turn_id: str) -> None:
         self.native_turn_id = native_turn_id
@@ -599,9 +634,7 @@ class Runner:
     @property
     def running_turns(self) -> int:
         return sum(
-            1
-            for slot in self._slots.values()
-            if slot.owner is not None and slot.owner.kind in ("send", "compact")
+            1 for slot in self._slots.values() if slot.owner is not None and slot.owner.is_turn
         )
 
     @property
@@ -869,7 +902,7 @@ class Runner:
             return None
         async with slot.lock:
             owner = slot.owner
-            if owner is None or owner.kind not in ("send", "compact"):
+            if owner is None or not owner.is_turn:
                 return None
             return self._trigger_cancel_locked(slot, owner, persist_cancel=persist_cancel)
 
@@ -1142,6 +1175,8 @@ class Runner:
                 on_exit=lambda err: self._on_cli_exit(slot.key, box, err),
             )
 
+        runtime_model: str | None = None
+        runtime_effort: str | None = None
         entered = False
         try:
             await _await_cancellable(cli.__aenter__(), handle.cancel_event)
@@ -1151,9 +1186,15 @@ class Runner:
                     backend.open_session(cli, plan, session_id), handle.cancel_event
                 )
             else:
-                native_sid = await _await_cancellable(
+                opened = await _await_cancellable(
                     backend.open_thread(cli, plan, session_id), handle.cancel_event
                 )
+                if isinstance(opened, ThreadInfo):
+                    native_sid = opened.thread_id
+                    runtime_model = opened.model
+                    runtime_effort = opened.reasoning_effort
+                else:
+                    native_sid = opened
             if handle.cancel_event.is_set():
                 raise asyncio.CancelledError()
             if not session_id and bind_session is not None:
@@ -1179,6 +1220,8 @@ class Runner:
             launch_config=actual_config,
             native_session_id=native_sid,
             last_used=self._clock(),
+            runtime_model=runtime_model,
+            runtime_effort=runtime_effort,
         )
         box[0] = pooled
 
@@ -2182,7 +2225,7 @@ class Runner:
         for slot in list(self._slots.values()):
             async with slot.lock:
                 owner = slot.owner
-                if owner is not None and owner.kind in ("send", "compact"):
+                if owner is not None and owner.is_turn:
                     self._trigger_cancel_locked(slot, owner, grace_sec=grace_sec)
                 elif owner is None and slot.pooled is not None:
                     handle = OpHandle(kind="evict", state="EXCLUSIVE")

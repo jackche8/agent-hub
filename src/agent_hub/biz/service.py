@@ -591,7 +591,7 @@ class Service:
         key = self._slot_key(agent_id)
         slot = self.runner.slot(key)
         owner = slot.owner
-        active_in_runner = owner.turn_id if owner and owner.kind in ("send", "compact") else None
+        active_in_runner = owner.turn_id if owner and owner.is_turn else None
         active_in_db = self.store.agent(agent_id)["active_turn_id"]
         active = active_in_runner or active_in_db
         if turn_id and active != turn_id:

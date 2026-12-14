@@ -253,7 +253,8 @@ async def test_myai_real_cli_and_proxy(managed):
     assert plan.codex_params()["config"]["features"]["shell_tool"] is False
     assert plan.codex_params()["developerInstructions"] == "only MCP"
     async with codex.connect() as rpc:
-        tid = await codex.thread(rpc, plan, ephemeral=True)
+        info = await codex.thread(rpc, plan, ephemeral=True)
+        tid = info.thread_id
         names = await codex.tool_names(rpc, tid, list(catalog))
         assert "fs_read" in names["myai_tools"] and "fs_write" not in names["myai_tools"]
         assert "task" in names["ppwiki"]
@@ -4684,7 +4685,8 @@ async def test_codex_resident_two_turns_separate_bind_and_launch_config(paths, m
             await backend.open_thread(cli, plan1, "thr-missing")
         assert res_exc.value.code == "SESSION_RESUME_FAILED"
 
-        tid = await backend.open_thread(cli, plan1, None, bind_session=bound_sessions.append)
+        info = await backend.open_thread(cli, plan1, None, bind_session=bound_sessions.append)
+        tid = info.thread_id
         assert tid == "thr-res-1"
         assert bound_sessions == ["thr-res-1"]
 
@@ -4891,7 +4893,8 @@ async def test_rpc_exits_promptly_when_grandchild_holds_stdout(paths):
             resident=True,
             on_exit=exits_codex.append,
         ) as cli:
-            tid = await codex.open_thread(cli, plan, None)
+            info = await codex.open_thread(cli, plan, None)
+            tid = info.thread_id
             with pytest.raises(HubError) as exc2:
                 await asyncio.wait_for(codex.run_turn(cli, tid, plan, "go"), timeout=2.0)
             assert exc2.value.code == "CLI_EXITED"
@@ -6142,3 +6145,364 @@ def test_messages_outline_trace_and_runner_overlay(paths):
         assert "C" * 100 in dirty_full["items"][0]["trace"][2]["output"]
     finally:
         store.close()
+
+
+def test_l3_1a_effort_codex_params_and_launch_config(paths):
+    from pydantic import ValidationError
+
+    from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.tool_policy import Plan, Profile
+
+    assert Profile(name="p", effort="ultra").effort == "ultra"
+    assert Profile(name="p", effort="  persistent  ").effort == "persistent"
+    for bad in ("", "   ", "x" * 161, 123):
+        with pytest.raises(ValidationError):
+            Profile(name="p", effort=bad)  # type: ignore[arg-type]
+
+    base = dict(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5.5",
+        native=["web_search"],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+    p_none = Plan(effort=None, **base)
+    p_med = Plan(effort="medium", **base)
+    p_ultra = Plan(effort="ultra", **base)
+
+    assert "model_reasoning_effort" not in p_none.codex_params()["config"]
+    assert p_med.codex_params()["config"]["model_reasoning_effort"] == "medium"
+    assert p_ultra.codex_params()["config"]["model_reasoning_effort"] == "ultra"
+
+    codex = Codex(paths, "agt-effort")
+    assert codex.launch_config(p_none, None) != codex.launch_config(p_med, None)
+    assert codex.launch_config(p_med, None) != codex.launch_config(p_ultra, None)
+
+
+async def test_l3_1a_thread_info_unpacking_and_rewind(paths, monkeypatch):
+    import sys
+
+    from agent_hub.biz.runner import Runner
+    from agent_hub.logic.backends.codex import Codex, ThreadInfo
+    from agent_hub.logic.backends.rpc import Rpc
+    from agent_hub.logic.sessions import Sessions
+    from agent_hub.logic.tool_policy import Plan
+
+    driver = paths.project / "fake_codex_l3_1a.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "cwd = os.getcwd()",
+                "def emit(obj):",
+                "    sys.stdout.write(json.dumps(obj) + '\\n')",
+                "    sys.stdout.flush()",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    mid, method, params = msg.get('id'), msg.get('method'), msg.get('params', {})",
+                "    if method == 'initialize':",
+                "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif method == 'thread/start':",
+                "        eff = (params.get('config') or {}).get('model_reasoning_effort')",
+                "        emit({'id': mid, 'result': {",
+                "            'thread': {'id': 'thr-start-1', 'turns': []},",
+                "            'model': params.get('model') or 'gpt-5.5',",
+                "            'reasoningEffort': eff,",
+                "            'sandbox': {'type': 'readOnly'},",
+                "            'cwd': cwd,",
+                "        }})",
+                "    elif method == 'thread/resume':",
+                "        emit({'id': mid, 'result': {",
+                "            'thread': {'id': params['threadId'], 'turns': []},",
+                "            'model': 'gpt-5.5',",
+                "            'reasoningEffort': None,",
+                "            'sandbox': {'type': 'readOnly'},",
+                "            'cwd': cwd,",
+                "        }})",
+                "    elif method == 'thread/fork':",
+                "        emit({'id': mid, 'result': {",
+                "            'thread': {'id': 'thr-forked-1', 'turns': []},",
+                "            'model': 'gpt-5.5',",
+                "            'reasoningEffort': 'ultra',",
+                "            'sandbox': {'type': 'readOnly'},",
+                "            'cwd': cwd,",
+                "        }})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    codex = Codex(paths, "agt-ti")
+    profile, _ = codex.prepare_home()
+    env = codex._env_for(profile)
+    plan_ultra = Plan(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5.5",
+        effort="ultra",
+        native=[],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+    plan_none = Plan(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5.5",
+        effort=None,
+        native=[],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+
+    # 1. Codex.thread & Codex.open_thread return ThreadInfo and bind plain str thread_id.
+    async with Rpc([sys.executable, str(driver)], str(paths.project), env, resident=True) as cli:
+        info = await codex.thread(cli, plan_ultra)
+        assert info == ThreadInfo(
+            thread_id="thr-start-1", model="gpt-5.5", reasoning_effort="ultra"
+        )
+
+        bound: list[str] = []
+        opened = await codex.open_thread(cli, plan_ultra, None, bind_session=bound.append)
+        assert opened == ThreadInfo(
+            thread_id="thr-start-1", model="gpt-5.5", reasoning_effort="ultra"
+        )
+        assert bound == ["thr-start-1"] and isinstance(bound[0], str)
+
+        resumed = await codex.open_thread(cli, plan_none, "thr-start-1")
+        assert resumed == ThreadInfo(
+            thread_id="thr-start-1", model="gpt-5.5", reasoning_effort=None
+        )
+
+    # 2. Codex.rewind unpacks ThreadInfo and returns plain str (never ThreadInfo).
+    monkeypatch.setattr(
+        codex,
+        "connect",
+        lambda: Rpc([sys.executable, str(driver)], str(paths.project), env),
+    )
+    forked_tid = await codex.rewind(plan_ultra, "thr-start-1", "turn-1")
+    assert forked_tid == "thr-forked-1" and isinstance(forked_tid, str)
+
+    # 3. Runner.ensure_process unpacks ThreadInfo into SQLite bind_session (str) + PooledCli fields.
+    monkeypatch.setattr(
+        codex,
+        "connect_resident",
+        lambda *, on_exit=None, on_skills_changed=None: Rpc(
+            [sys.executable, str(driver)],
+            str(paths.project),
+            env,
+            resident=True,
+            on_exit=on_exit,
+            on_skills_changed=on_skills_changed,
+        ),
+    )
+    store = Sessions(paths)
+    runner = Runner(backend_factory=lambda _s, _b, _a: codex)
+    try:
+        agent = store.create("ti-agent", {"backend": "codex", "profile": {"name": "ti-agent"}})
+        aid = agent["agent_id"]
+        sid = agent["active_session_id"]
+        turn_id = store.reserve(aid, "hello", "send")
+        key = (paths.key, aid)
+        handle = await runner.acquire_turn(key, "send")
+        try:
+            _cli, pooled = await runner.ensure_process(
+                runner.slot(key),
+                handle,
+                store,
+                agent,
+                plan_ultra,
+                None,
+                bind_session=lambda tid: store.bind_session(turn_id, tid),
+            )
+            assert pooled.native_session_id == "thr-start-1"
+            assert isinstance(pooled.native_session_id, str)
+            assert pooled.runtime_model == "gpt-5.5"
+            assert pooled.runtime_effort == "ultra"
+            row = store.db.execute(
+                "SELECT thread_id FROM sessions WHERE session_id=?", (sid,)
+            ).fetchone()
+            assert row["thread_id"] == "thr-start-1"
+        finally:
+            await runner.release_op(key, handle)
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+
+async def test_l3_1a_codex_models_default_effort_skills_and_notifications(paths, monkeypatch):
+    import sys
+
+    from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.backends.rpc import Rpc
+
+    fake_home = paths.directory / "fake-home"
+    fake_codex_home = paths.directory / "fake-codex-home"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    fake_codex_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(fake_codex_home))
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    codex = Codex(paths, "agt-proto")
+    roots = codex.extra_skill_roots()
+    assert roots == (
+        str((fake_codex_home / "skills").resolve(strict=False)),
+        str((fake_home / ".agents" / "skills").resolve(strict=False)),
+    )
+
+    driver = paths.project / "fake_codex_proto.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "seen_roots = []",
+                "def emit(obj):",
+                "    sys.stdout.write(json.dumps(obj) + '\\n')",
+                "    sys.stdout.flush()",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    mid, method, params = msg.get('id'), msg.get('method'), msg.get('params', {})",
+                "    if method == 'initialize':",
+                "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif method == 'model/list':",
+                "        if not params.get('cursor'):",
+                "            emit({'id': mid, 'result': {",
+                "                'data': [{",
+                "                    'id': 'gpt-5.5', 'model': 'gpt-5.5', 'displayName': 'GPT-5.5',",
+                "                    'isDefault': True, 'defaultReasoningEffort': 'ultra',",
+                "                    'supportedReasoningEfforts': [{'reasoningEffort': 'low'}, {'reasoningEffort': 'ultra'}],",
+                "                }],",
+                "                'nextCursor': 'p2',",
+                "            }})",
+                "        else:",
+                "            emit({'id': mid, 'result': {",
+                "                'data': [{",
+                "                    'id': 'gpt-legacy', 'displayName': 'Legacy',",
+                "                    'isDefault': False, 'supportedReasoningEfforts': [],",
+                "                }],",
+                "            }})",
+                "    elif method == 'skills/extraRoots/set':",
+                "        seen_roots = list(params.get('extraRoots', []))",
+                "        emit({'id': mid, 'result': {}})",
+                "    elif method == 'skills/list':",
+                "        emit({'method': 'skills/changed', 'params': {}})",
+                "        emit({'id': mid, 'result': {",
+                "            'data': [{",
+                "                'cwd': (params.get('cwds') or [''])[0],",
+                "                'errors': [],",
+                "                'skills': [{",
+                "                    'name': 'demo',",
+                "                    'description': json.dumps({'roots': seen_roots, 'force': params.get('forceReload')}),",
+                "                    'path': '/proj/demo/SKILL.md',",
+                "                    'scope': 'repo',",
+                "                    'enabled': True,",
+                "                }],",
+                "            }],",
+                "        }})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    profile, _ = codex.prepare_home()
+    env = codex._env_for(profile)
+    monkeypatch.setattr(
+        codex,
+        "connect",
+        lambda: Rpc([sys.executable, str(driver)], str(paths.project), env),
+    )
+
+    # 1. Codex.models() extracts default_effort across pages (str or None).
+    models = await codex.models()
+    assert models["total"] == 2
+    assert models["models"][0]["id"] == "gpt-5.5"
+    assert models["models"][0]["default_effort"] == "ultra"
+    assert models["models"][0]["efforts"] == ["low", "ultra"]
+    assert models["models"][1]["id"] == "gpt-legacy"
+    assert models["models"][1]["default_effort"] is None
+
+    # 2. Cold skills_list configures extraRoots then lists skills.
+    cold_skills = await codex.skills_list(force_reload=True)
+    assert len(cold_skills) == 1 and cold_skills[0]["name"] == "demo"
+    meta = json.loads(cold_skills[0]["description"])
+    assert meta == {"roots": list(roots), "force": True}
+
+    # 3. Resident Rpc receives skills/changed notification synchronously without breaking requests or sink.
+    changed_events: list[int] = []
+    async with Rpc(
+        [sys.executable, str(driver)],
+        str(paths.project),
+        env,
+        resident=True,
+        on_skills_changed=lambda: changed_events.append(1),
+    ) as cli:
+        with cli.turn_sink() as sink:
+            warm_skills = await codex.skills_list(
+                cli, force_reload=False, configure_extra_roots=False
+            )
+            assert len(warm_skills) == 1
+            meta2 = json.loads(warm_skills[0]["description"])
+            assert meta2 == {"roots": [], "force": False}
+            assert changed_events == [1]
+            assert sink.empty()
+
+    # 4. Codex.connect_resident forwards on_skills_changed to Rpc.
+    cb = lambda: None  # noqa: E731
+    res_rpc = codex.connect_resident(on_skills_changed=cb)
+    assert res_rpc.on_skills_changed is cb
+
+
+async def test_l3_1a_op_kind_is_turn_and_dispatch_payload():
+    from dataclasses import FrozenInstanceError
+
+    from agent_hub.biz.runner import TURN_OP_KINDS, OpHandle, Runner, TurnDispatchPayload
+
+    assert TURN_OP_KINDS == frozenset({"send", "compact", "review"})
+    for tk in ("send", "compact", "review"):
+        assert OpHandle(kind=tk, state="RUNNING").is_turn is True
+    for ek in (
+        "rollback",
+        "switch",
+        "lifecycle",
+        "restrict",
+        "evict",
+        "idle_reap",
+        "fork",
+        "rename",
+        "model",
+        "inspect",
+    ):
+        assert OpHandle(kind=ek, state="EXCLUSIVE").is_turn is False
+
+    payload = TurnDispatchPayload(
+        input_items=[{"type": "skill", "name": "s", "path": "/p/SKILL.md"}],
+        review_target={"type": "uncommittedChanges"},
+        skill_gen=3,
+        skill_name="s",
+        skill_path="/p/SKILL.md",
+    )
+    assert (
+        payload.skill_gen == 3 and payload.skill_name == "s" and payload.skill_path == "/p/SKILL.md"
+    )
+    with pytest.raises(FrozenInstanceError):
+        payload.skill_gen = 4  # type: ignore[misc]
+
+    runner = Runner()
+    try:
+        review_h = await runner.acquire_turn(("p", "a1"), "review")
+        review_h.turn_id = "trn-review-1"
+        fork_h = await runner.acquire_exclusive(("p", "a2"), "fork")
+        assert runner.running_turns == 1
+        assert await runner.request_cancel(("p", "a2")) is None
+        cancelled = await runner.request_cancel(("p", "a1"))
+        assert cancelled == "trn-review-1" and review_h.cancel_event.is_set()
+        await runner.release_op(("p", "a1"), review_h)
+        await runner.release_op(("p", "a2"), fork_h)
+    finally:
+        await runner.shutdown(grace_sec=0.2)

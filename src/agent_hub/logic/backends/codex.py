@@ -464,9 +464,31 @@ class Turn:
                 )
 
 
+@dataclass(frozen=True)
+class ThreadInfo:
+    thread_id: str
+    model: str | None = None
+    reasoning_effort: str | None = None
+
+
 class Codex(Backend):
     def _auth_source(self) -> Path:
         return Path(os.getenv("CODEX_HOME", Path.home() / ".codex"))
+
+    def extra_skill_roots(self) -> tuple[str, ...]:
+        """Host personal skill directories for Codex discovery (discovery only, not a sandbox rule)."""
+        candidates = (
+            self._auth_source() / "skills",
+            Path.home() / ".agents" / "skills",
+        )
+        roots: list[str] = []
+        seen: set[str] = set()
+        for raw in candidates:
+            normalized = str(raw.expanduser().resolve(strict=False))
+            if normalized not in seen:
+                seen.add(normalized)
+                roots.append(normalized)
+        return tuple(roots)
 
     def auth_version(self) -> str | None:
         auth = self._auth_source() / "auth.json"
@@ -536,17 +558,64 @@ class Codex(Backend):
             self._env_for(profile),
         )
 
-    def connect_resident(self, *, on_exit: Callable[[HubError], None] | None = None) -> Rpc:
+    def connect_resident(
+        self,
+        *,
+        on_exit: Callable[[HubError], None] | None = None,
+        on_skills_changed: Callable[[], None] | None = None,
+    ) -> Rpc:
         profile, version = self.prepare_home()
         rpc = Rpc(
             ["codex", "app-server", "--listen", "stdio://"],
             str(self.paths.project),
             self._env_for(profile),
             resident=True,
+            on_skills_changed=on_skills_changed,
             on_exit=on_exit,
         )
         rpc.spawn_auth_version = version  # type: ignore[attr-defined]
         return rpc
+
+    async def set_extra_skill_roots(
+        self,
+        cli: Rpc,
+        roots: tuple[str, ...] | list[str] | None = None,
+    ) -> tuple[str, ...]:
+        """Configure extra skill discovery roots on a Codex app-server process."""
+        target = tuple(self.extra_skill_roots() if roots is None else roots)
+        await cli.request("skills/extraRoots/set", {"extraRoots": list(target)})
+        return target
+
+    async def skills_list(
+        self,
+        cli: Rpc | None = None,
+        *,
+        force_reload: bool = False,
+        extra_roots: tuple[str, ...] | list[str] | None = None,
+        configure_extra_roots: bool = True,
+    ) -> list[Object]:
+        """Query Codex skills/list for this project (reusing cli or opening a short-lived Rpc)."""
+
+        async def _query(conn: Rpc) -> list[Object]:
+            if configure_extra_roots:
+                await self.set_extra_skill_roots(conn, extra_roots)
+            response = await conn.request(
+                "skills/list",
+                {"cwds": [str(self.paths.project)], "forceReload": force_reload},
+            )
+            skills: list[Object] = []
+            for entry in response.get("data", []):
+                if not isinstance(entry, dict):
+                    continue
+                for item in entry.get("skills", []):
+                    if isinstance(item, dict):
+                        skills.append(dict(item))
+            return skills
+
+        if cli is not None:
+            return await _query(cli)
+        async with self.connect() as conn:
+            return await _query(conn)
 
     async def thread(
         self,
@@ -556,7 +625,7 @@ class Codex(Backend):
         *,
         before: str | None = None,
         ephemeral=False,
-    ):
+    ) -> ThreadInfo:
         params = plan.codex_params()
         params["cwd"] = str(self.paths.project)
         method = "thread/start"
@@ -582,7 +651,13 @@ class Codex(Backend):
             raise HubError("SANDBOX_MISMATCH", "Codex 未应用要求的沙盒")
         if response.get("cwd") and Path(response["cwd"]).resolve() != self.paths.project:
             raise HubError("PROJECT_SCOPE", "Codex 返回其他项目目录")
-        return tid
+        model = response.get("model")
+        effort = response.get("reasoningEffort")
+        return ThreadInfo(
+            thread_id=tid,
+            model=model if isinstance(model, str) and model else None,
+            reasoning_effort=effort if isinstance(effort, str) and effort else None,
+        )
 
     async def open_thread(
         self,
@@ -591,17 +666,17 @@ class Codex(Backend):
         previous: str | None = None,
         *,
         bind_session: Callable[[str], None] | None = None,
-    ) -> str:
+    ) -> ThreadInfo:
         """Open or resume a Codex thread on a resident process; binds session ID separately from turns."""
         try:
-            tid = await self.thread(cli, plan, previous)
+            info = await self.thread(cli, plan, previous)
         except HubError as exc:
             if previous and exc.code == "CLI_RPC_ERROR":
                 raise HubError("SESSION_RESUME_FAILED", f"Codex 无法续接原生会话：{exc}") from exc
             raise
         if not previous and bind_session is not None:
-            bind_session(tid)
-        return tid
+            bind_session(info.thread_id)
+        return info
 
     async def run_turn(
         self,
@@ -644,13 +719,14 @@ class Codex(Backend):
                 raise
             return Result(status, turn.answer(), turn.trace, turn.usage)
 
-    async def rewind(self, plan: Plan, previous: str | None, turn_id: str | None):
+    async def rewind(self, plan: Plan, previous: str | None, turn_id: str | None) -> str | None:
         if not previous:
             return None
         if not turn_id:
             raise HubError("ROLLBACK_UNAVAILABLE", "找不到这一轮的 Codex 原生回合 ID，无法安全回退")
         async with self.connect() as cli:
-            return await self.thread(cli, plan, previous, before=turn_id)
+            info = await self.thread(cli, plan, previous, before=turn_id)
+            return info.thread_id
 
     async def tool_names(self, cli: Rpc, tid: str, names: list[str]) -> dict[str, list[str]]:
         """Return discovered names only. Never expose provider credentials or tool content."""
@@ -672,11 +748,17 @@ class Codex(Backend):
             async with self.connect() as cli:
                 page = await cli.request("model/list", params)
             for item in page["data"]:
+                default_effort = item.get("defaultReasoningEffort")
                 entries.append(
                     {
                         "id": item.get("model") or item["id"],
                         "label": item["displayName"],
                         "is_default": item["isDefault"],
+                        "default_effort": (
+                            default_effort
+                            if isinstance(default_effort, str) and default_effort
+                            else None
+                        ),
                         "efforts": [
                             x["reasoningEffort"] for x in item.get("supportedReasoningEfforts", [])
                         ],

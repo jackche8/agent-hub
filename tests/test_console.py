@@ -717,6 +717,61 @@ async def test_policy_follows_settings(page, paths, console):
     await expect(policy).to_have_attribute("title", "工具权限")
 
 
+async def test_settings_drawer_race(page, paths, console):
+    """The settings drawer never shows or saves settings older than another page's. A read held
+    while they changed elsewhere loads them again; a save over a change made since the drawer
+    loaded loads the new settings instead of writing the old ones back."""
+    api = await api_for(page, console)
+    await api("agent/create", name="Keeper")
+
+    async def elsewhere(only):
+        saved = await page.request.post(
+            console + "/api/operator/settings", data={"settings": {"mcp_only": only}}
+        )
+        assert saved.ok and (await saved.json()).get("status") != "error"
+
+    async def stored():
+        read = await page.request.post(console + "/api/operator/settings", data={})
+        return (await read.json())["settings"]
+
+    await page.goto(console)
+    await expect(page.locator("#chatbar")).to_contain_text("Keeper")
+    await expect(page.locator("main")).to_have_attribute("aria-busy", "false")
+    policy, only = page.locator("#policy"), page.locator("#only")
+    held = Reply()
+    waiting = [held]
+
+    async def reads(route):
+        if waiting and json.loads(route.request.post_data or "{}") == {}:
+            return await waiting.pop(0)(route)
+        await route.continue_()
+
+    await page.route("**/api/operator/settings", reads)
+    await page.locator('.rail-head [data-action="settings"]').click()
+    await held.arrived()
+    await elsewhere(True)
+    await expect(policy).to_have_attribute("title", "工具权限：只用 MCP 工具")
+    async with page.expect_response("**/api/operator/settings") as late:
+        held.release.set()
+    await (await late.value).finished()
+    await expect(only).to_be_checked()
+    # Turned off elsewhere while the drawer shows it on; here only the prompt mode changes.
+    await elsewhere(False)
+    await expect(policy).to_have_attribute("title", "工具权限")
+    await page.locator("#mode").select_option("replace")
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#problem")).to_contain_text("已在别处修改")
+    await expect(only).not_to_be_checked()
+    await expect(page.locator("#mode")).to_have_value("append")
+    kept = await stored()
+    assert (kept["mcp_only"], kept["mode"]) == (False, "append"), kept
+    await page.locator("#mode").select_option("replace")
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#drawer")).not_to_be_visible()
+    saved = await stored()
+    assert (saved["mcp_only"], saved["mode"]) == (False, "replace"), saved
+
+
 async def test_add_button_visibility(page, paths, console):
     folder = paths.project.parent / "B"
     folder.mkdir()
@@ -1830,6 +1885,55 @@ async def test_whole_trace_ahead_of_events(page, paths, console, relay):
         store.close()
 
 
+async def test_trace_after_switching_back(page, paths, console):
+    """A turn's whole trace is held while the reader switches to another agent and back. The
+    card opened again loads the trace itself, not held off by the earlier load, whose late
+    reply then changes nothing."""
+    api = await api_for(page, console)
+    first = (await api("agent/create", name="First"))["agent_id"]
+    await api("agent/create", name="Second")
+    store = Sessions(paths)
+    try:
+        call = {**TOOL, "id": "c1", "status": "completed", "arguments": "ls -la", "output": "a.txt"}
+        done = finished(store, first, "看看", "好了", trace=[call])
+        held = Reply()
+
+        async def messages(route):
+            if kind_of(route.request) == done and not held.reached.is_set():
+                return await held(route)
+            await route.continue_()
+
+        await page.route("**/api/agent/messages", messages)
+        await page.goto(console)
+
+        async def pick(name):
+            await page.locator("#tree .agent").filter(has_text=name).click()
+            await expect(page.locator("#chatbar")).to_contain_text(name)
+            await expect(page.locator("main")).to_have_attribute("aria-busy", "false")
+
+        await pick("Second")
+        await pick("First")
+        turn = page.locator(f'.turn[data-turn="{done}"]')
+        head = turn.locator(".proc-head")
+        await head.click()
+        await held.arrived()
+        await pick("Second")
+        await pick("First")
+        async with page.expect_response(lambda r: kind_of(r.request) == done, timeout=5000):
+            await head.click()
+        await turn.locator(".tl-row").click()
+        detail = turn.locator(".tl-detail")
+        await expect(detail).to_contain_text("ls -la")
+        await expect(detail).to_contain_text("a.txt")
+        async with page.expect_response(lambda r: kind_of(r.request) == done) as late:
+            held.release.set()
+        await (await late.value).finished()
+        await painted(page)
+        await expect(detail).to_contain_text("ls -la")
+    finally:
+        store.close()
+
+
 async def test_late_send_reply(page, paths, console, relay):
     """A send reply that returns after the stream started and finished its turn is older than
     both the list and the conversation: the agent stays idle, ready for the next message."""
@@ -1867,6 +1971,64 @@ async def test_late_send_reply(page, paths, console, relay):
         await expect(dot).not_to_have_class(re.compile("running"))
         await expect(turn).to_have_count(1)
         await expect(page.locator(".turn.live")).to_have_count(0)
+    finally:
+        store.close()
+
+
+async def test_send_reply_across_restart(page, paths, console, relay):
+    """A send reply asked of one server instance returns after the stream reached another one,
+    whose numbers start again. It is dropped whatever its numbers: the agent stays idle, and
+    the agents the new instance announces show."""
+    api = await api_for(page, console)
+    aid = (await api("agent/create", name="Sender"))["agent_id"]
+    work = Worker(store := Sessions(paths), await relay.start(script=True))
+    # Snapshots come from the instance the stream reaches: the old one counts high, the new
+    # one from zero.
+    instance = {"boot": relay.boot, "seq": lambda n: n + 100}
+
+    async def snapshots(route):
+        response = await route.fetch()
+        body = await response.json()
+        if "sync_seq" in body:
+            body.update(boot_id=instance["boot"], sync_seq=instance["seq"](body["sync_seq"]))
+        await route.fulfill(response=response, json=body)
+
+    for path in ("agent/list", "agent/messages", "session/list"):
+        await page.route("**/api/" + path, snapshots)
+    try:
+        await page.goto(console)
+        send = page.locator("#send")
+        names = page.locator("#agents .agent .name")
+        await expect(send).to_have_attribute("data-action", "send")
+        release = asyncio.Event()
+
+        async def late_send(route):
+            prompt = json.loads(route.request.post_data)["params"]["prompt"]
+            tid = await work.start(aid, prompt, source="console")
+            await work.finish(tid, answer="已完成")
+            await release.wait()
+            await route.fulfill(json={"agent_id": aid, "turn_id": tid, "status": "running"})
+
+        await page.route("**/api/agent/send", late_send)
+        await page.fill("#draft", "跑一轮")
+        await send.click()
+        await expect(page.locator(".turn .a.md")).to_have_text("已完成")
+        # The server restarts; the page loads everything from the new instance.
+        instance.update(boot="新实例", seq=lambda n: 0)
+        relay.boot, relay.seq = "新实例", 0
+        async with page.expect_response(lambda r: r.url.endswith("/api/agent/messages")):
+            await relay.cut()
+        store.db.execute("UPDATE agents SET name=? WHERE agent_id=?", ("Sender 2", aid))
+        await work.agent(aid)
+        await expect(names).to_have_text(["Sender 2"])
+        release.set()
+        await expect(page.locator("#draft")).to_have_value("")
+        await painted(page)
+        await expect(send).to_have_attribute("data-action", "send")
+        await expect(page.locator("#chatbar .st")).to_have_text("待命")
+        later = (await api("agent/create", name="Later"))["agent_id"]
+        await work.agent(later)
+        await expect(names).to_have_count(2)
     finally:
         store.close()
 

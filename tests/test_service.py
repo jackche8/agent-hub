@@ -5107,3 +5107,884 @@ async def test_operator_settings_broadcasts_agent_updated_across_projects(paths,
         await runner.shutdown(grace_sec=0.2)
         app.state.projects.close()
         store.close()
+
+
+async def test_l3_1a_effort_relaxed_validation_in_agent_create_and_run(paths, monkeypatch):
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.runtime import plan_for
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    async def _approve(_msg: str) -> bool:
+        return True
+
+    bus = EventBus()
+    runner = Runner(bus)
+    dispatched: list[tuple[str, str]] = []
+
+    async def _fake_dispatch(key, store, agent_id, prompt, action, **kwargs):
+        dispatched.append((agent_id, prompt))
+        return {"turn_id": f"trn-{len(dispatched)}"}
+
+    monkeypatch.setattr(runner, "dispatch_turn", _fake_dispatch)
+
+    store = Sessions(paths)
+    svc = Service(store, confirm=_approve, runner=runner, events=bus)
+    app = http_app(svc, token="tok-l3-1a", write_token=False)
+    mcp_headers = {"X-Agent-Project": paths.key, "X-Agent-Token": "tok-l3-1a"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+            # 1. agent.create accepts relaxed non-empty efforts (e.g. ultra, trimmed persistent).
+            r_create_ultra = await http.post(
+                "/api/agent/create",
+                json={"backend": "codex", "params": {"name": "c-ultra", "effort": "ultra"}},
+                headers={"X-Agent-Project": paths.key},
+            )
+            assert r_create_ultra.status_code == 200, r_create_ultra.text
+            c_ultra = r_create_ultra.json()
+            assert c_ultra["profile"]["effort"] == "ultra"
+            plan_ultra = plan_for(store, store.agent(c_ultra["agent_id"]))
+            assert plan_ultra.codex_params()["config"]["model_reasoning_effort"] == "ultra"
+
+            r_create_trim = await http.post(
+                "/api/agent/create",
+                json={"backend": "codex", "params": {"name": "c-trim", "effort": "  persistent  "}},
+                headers={"X-Agent-Project": paths.key},
+            )
+            assert r_create_trim.status_code == 200, r_create_trim.text
+            assert r_create_trim.json()["profile"]["effort"] == "persistent"
+
+            # 2. agent.run via internal MCP route accepts relaxed efforts too.
+            r_run = await http.post(
+                "/internal/mcp/agent/run",
+                json={
+                    "backend": "codex",
+                    "params": {
+                        "name": "r-ultra",
+                        "prompt": "hello",
+                        "effort": "  ultra  ",
+                        "wait": False,
+                    },
+                },
+                headers=mcp_headers,
+            )
+            assert r_run.status_code == 200, r_run.text
+            run_data = r_run.json()
+            assert run_data["status"] == "running"
+            run_agent = store.agent(run_data["agent_id"])
+            assert run_agent["profile"]["effort"] == "ultra"
+            assert dispatched == [(run_data["agent_id"], "hello")]
+
+            # 3. Both agent.create and agent.run reject empty / whitespace / non-str / >160-char effort with zero orphans.
+            count_before = len(store.agents(True))
+            for bad_effort in ("", "   ", 123, "x" * 161):
+                rc = await http.post(
+                    "/api/agent/create",
+                    json={"backend": "codex", "params": {"name": "bad-c", "effort": bad_effort}},
+                    headers={"X-Agent-Project": paths.key},
+                )
+                assert rc.status_code == 400 and rc.json()["error"]["code"] == "INVALID_PARAMS"
+
+                rr = await http.post(
+                    "/internal/mcp/agent/run",
+                    json={
+                        "backend": "codex",
+                        "params": {
+                            "name": "bad-r",
+                            "prompt": "hi",
+                            "effort": bad_effort,
+                            "wait": False,
+                        },
+                    },
+                    headers=mcp_headers,
+                )
+                assert rr.status_code == 400 and rr.json()["error"]["code"] == "INVALID_PARAMS"
+            assert len(store.agents(True)) == count_before
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()
+
+
+def _write_l3_fake_codex(script_path: Path, state_dir: Path) -> Path:
+    """Fake Codex app-server covering all 8 slash commands, skills/list, review/start, and turn/start."""
+    script_path.write_text(
+        "\n".join(
+            [
+                "import json, os, sys, time",
+                "from pathlib import Path",
+                f"state = Path({str(state_dir)!r})",
+                "cwd = os.getcwd()",
+                "turn_seq = 0",
+                "fork_seq = 0",
+                "def emit(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()",
+                "def log(name, payload):",
+                "    with (state / f'{name}.log').open('a', encoding='utf-8') as f:",
+                "        f.write(json.dumps(payload, ensure_ascii=False) + '\\n')",
+                "def gate(name):",
+                "    if (state / f'arm_{name}').exists():",
+                "        (state / f'hit_{name}').write_text('1')",
+                "        dl = time.monotonic() + 5.0",
+                "        while not (state / f'go_{name}').exists() and time.monotonic() < dl:",
+                "            time.sleep(0.01)",
+                "for raw in sys.stdin:",
+                "    msg = json.loads(raw)",
+                "    mid, m, p = msg.get('id'), msg.get('method'), msg.get('params') or {}",
+                "    if m == 'initialize':",
+                "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif m == 'skills/extraRoots/set':",
+                "        emit({'id': mid, 'result': {}})",
+                "    elif m == 'skills/list':",
+                "        log('skills', {'pid': os.getpid(), 'force': p.get('forceReload')})",
+                "        if (state / 'fail_skills').exists():",
+                "            emit({'id': mid, 'error': {'code': -32000, 'message': 'skills unavailable'}})",
+                "        else:",
+                "            sf = state / 'skills.json'",
+                "            items = json.loads(sf.read_text(encoding='utf-8')) if sf.exists() else []",
+                "            emit({'id': mid, 'result': {'data': [{'cwd': cwd, 'errors': [], 'skills': items}]}})",
+                "    elif m == 'model/list':",
+                "        gate('models')",
+                "        emit({'id': mid, 'result': {'data': [",
+                "            {'id': 'gpt-5.5', 'model': 'gpt-5.5', 'displayName': 'GPT-5.5', 'isDefault': True, 'defaultReasoningEffort': 'medium', 'supportedReasoningEfforts': [{'reasoningEffort': 'low'}, {'reasoningEffort': 'medium'}, {'reasoningEffort': 'high'}, {'reasoningEffort': 'ultra'}]},",
+                "            {'id': 'gpt-lite', 'model': 'gpt-lite', 'displayName': 'GPT-Lite', 'isDefault': False, 'defaultReasoningEffort': 'low', 'supportedReasoningEfforts': [{'reasoningEffort': 'low'}, {'reasoningEffort': 'medium'}]},",
+                "        ]}})",
+                "    elif m in ('thread/start', 'thread/resume'):",
+                "        tid = p.get('threadId') or f'thr-{os.getpid()}'",
+                "        sb = 'workspaceWrite' if p.get('sandbox') == 'workspace-write' else 'readOnly'",
+                "        eff = (p.get('config') or {}).get('model_reasoning_effort')",
+                "        emit({'id': mid, 'result': {'thread': {'id': tid, 'turns': []}, 'model': p.get('model') or 'gpt-5.5', 'reasoningEffort': eff, 'sandbox': {'type': sb}, 'cwd': cwd}})",
+                "    elif m == 'thread/fork':",
+                "        fork_seq += 1",
+                "        log('fork', p)",
+                "        sb = 'workspaceWrite' if p.get('sandbox') == 'workspace-write' else 'readOnly'",
+                "        emit({'id': mid, 'result': {'thread': {'id': f'thr-fork-{os.getpid()}-{fork_seq}', 'turns': []}, 'model': p.get('model') or 'gpt-5.5', 'reasoningEffort': (p.get('config') or {}).get('model_reasoning_effort'), 'sandbox': {'type': sb}, 'cwd': cwd}})",
+                "    elif m == 'thread/name/set':",
+                "        log('rename', p)",
+                "        emit({'id': mid, 'result': {}})",
+                "    elif m == 'mcpServerStatus/list':",
+                "        log('mcp', p)",
+                "        if not p.get('cursor'):",
+                "            emit({'id': mid, 'result': {'data': [{'name': 'srv_a', 'tools': {'t_allow': {}, 't_deny': {}}, 'runtimeStatus': 'connected', 'authStatus': 'unsupported', 'toolsError': None}], 'nextCursor': 'p2'}})",
+                "        else:",
+                "            emit({'id': mid, 'result': {'data': [{'name': 'srv_b', 'tools': {'b1': {}}, 'runtimeStatus': 'connected', 'authStatus': 'oAuth', 'toolsError': None}]}})",
+                "    elif m == 'review/start':",
+                "        turn_seq += 1",
+                "        log('review', p)",
+                "        tid = p['threadId']",
+                "        turn_id = f'nt-rev-{os.getpid()}-{turn_seq}'",
+                "        emit({'id': mid, 'result': {'reviewThreadId': tid, 'turn': {'id': turn_id}}})",
+                "        emit({'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': turn_id}}})",
+                "        emit({'method': 'item/completed', 'params': {'threadId': tid, 'turnId': turn_id, 'item': {'type': 'exitedReviewMode', 'id': f'rev-{turn_seq}', 'review': f'review:{p[\"target\"][\"type\"]}'}}})",
+                "        emit({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': turn_id, 'status': 'completed'}}})",
+                "    elif m == 'turn/start':",
+                "        turn_seq += 1",
+                "        log('turn', {'pid': os.getpid(), 'params': p})",
+                "        tid = p['threadId']",
+                "        turn_id = f'nt-{os.getpid()}-{turn_seq}'",
+                "        first = p['input'][0]",
+                "        txt = first.get('text', f'skill:{first.get(\"name\")}')",
+                "        emit({'id': mid, 'result': {'turn': {'id': turn_id}}})",
+                "        emit({'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': turn_id}}})",
+                "        emit({'method': 'item/completed', 'params': {'threadId': tid, 'turnId': turn_id, 'item': {'type': 'agentMessage', 'id': f'm-{turn_seq}', 'phase': 'final_answer', 'text': f'echo:{txt}'}}})",
+                "        emit({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': turn_id, 'status': 'completed'}}})",
+                "    elif m == 'thread/compact/start':",
+                "        turn_seq += 1",
+                "        tid = p['threadId']",
+                "        turn_id = f'nt-cmp-{turn_seq}'",
+                "        emit({'id': mid, 'result': {}})",
+                "        emit({'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': turn_id}}})",
+                "        emit({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': turn_id, 'status': 'completed'}}})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return script_path
+
+
+def _write_l3_fake_agy(script_path: Path, state_dir: Path) -> Path:
+    """Fake AGY ACP server logging verbatim prompts and emitting available_commands_update."""
+    script_path.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "from pathlib import Path",
+                f"state = Path({str(state_dir)!r})",
+                "def emit(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()",
+                "for raw in sys.stdin:",
+                "    msg = json.loads(raw)",
+                "    mid, m, p = msg.get('id'), msg.get('method'), msg.get('params') or {}",
+                "    if m == 'initialize':",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'agentCapabilities': {}}})",
+                "    elif m in ('session/new', 'session/resume'):",
+                "        sid = p.get('sessionId') or 'agy-sid-1'",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': sid}})",
+                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'available_commands_update', 'availableCommands': [{'name': 'plan', 'description': 'Plan'}, {'name': 'learn', 'description': 'Learn'}]}}})",
+                "    elif m == 'session/prompt':",
+                "        sid = p['sessionId']",
+                "        txt = p['prompt'][0]['text']",
+                "        with (state / 'agy_prompt.log').open('a', encoding='utf-8') as f:",
+                "            f.write(json.dumps(txt, ensure_ascii=False) + '\\n')",
+                "        emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'text': f'agy:{txt}'}}}})",
+                "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return script_path
+
+
+def _bind_l3_fakes(codex_script: Path, agy_script: Path | None = None):
+    import sys
+
+    from agent_hub.logic.backends.agy import Agy
+    from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.backends.rpc import Rpc
+
+    def _factory(store, backend, agent_id):
+        if backend == "codex":
+            codex = Codex(store.paths, agent_id)
+            profile, _ = codex.prepare_home()
+            env = codex._env_for(profile)
+            codex.connect = lambda e=env: Rpc(
+                [sys.executable, str(codex_script)], str(store.paths.project), e
+            )  # type: ignore[method-assign]
+            codex.connect_resident = lambda *, on_exit=None, e=env: Rpc(  # type: ignore[method-assign]
+                [sys.executable, str(codex_script)],
+                str(store.paths.project),
+                e,
+                resident=True,
+                on_exit=on_exit,
+            )
+            return codex
+        if agy_script is not None:
+            agy = Agy(store.paths, agent_id)
+            agy.connect_resident = (  # type: ignore[method-assign]
+                lambda _plan, *, on_commands=None, on_exit=None: Rpc(
+                    [sys.executable, str(agy_script)],
+                    str(store.paths.project),
+                    {},
+                    acp=True,
+                    resident=True,
+                    on_commands=on_commands,
+                    on_exit=on_exit,
+                )
+            )
+            return agy
+        from agent_hub.biz.runtime import driver
+
+        return driver(store, backend, agent_id)
+
+    return _factory
+
+
+async def test_l3_codex_all_eight_commands_undo_consistency_and_agent_run_zero_orphans(paths):
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.slash import UNSUPPORTED_CODEX_COMMANDS_LIST
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    ws_mcp = paths.project / ".agents" / "mcp_config.json"
+    ws_mcp.parent.mkdir(parents=True, exist_ok=True)
+    ws_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "srv_a": {"command": "echo", "args": ["a"]},
+                    "srv_b": {"command": "echo", "args": ["b"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state_dir = paths.directory / "fake_l3_all"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    script = _write_l3_fake_codex(paths.project / "fake_codex_all.py", state_dir)
+
+    bus = EventBus()
+    runner = Runner(bus, backend_factory=_bind_l3_fakes(script))
+    store = Sessions(paths)
+    svc = Service(
+        store, confirm=lambda _m: asyncio.sleep(0, result=True), runner=runner, events=bus
+    )
+    app = http_app(svc, token="tok-l3", write_token=False)
+    h_console = {"X-Agent-Project": paths.key}
+    h_mcp = {"X-Agent-Project": paths.key, "X-Agent-Token": "tok-l3"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+
+            # 1. agent.run rejects all 64 unsupported & non-review builtins BEFORE creation (zero orphans!).
+            for unsup in ("status", "diff", "clean", "remote", UNSUPPORTED_CODEX_COMMANDS_LIST[-1]):
+                r = await http.post(
+                    "/internal/mcp/agent/run",
+                    json={"backend": "codex", "params": {"prompt": f"/{unsup}", "wait": False}},
+                    headers=h_mcp,
+                )
+                assert r.status_code == 400 and r.json()["error"]["code"] == "UNSUPPORTED_COMMAND"
+            for bad_builtin in (
+                "/compact",
+                "/new t",
+                "/fork t",
+                "/undo",
+                "/model",
+                "/mcp",
+                "/rename t",
+                "/review --base",
+            ):
+                r = await http.post(
+                    "/internal/mcp/agent/run",
+                    json={"backend": "codex", "params": {"prompt": bad_builtin, "wait": False}},
+                    headers=h_mcp,
+                )
+                assert r.status_code == 400 and r.json()["error"]["code"] == "INVALID_PARAMS"
+            assert store.agents(True) == []
+
+            # 2. agent.run plain prompt (wait=False) returns action="send"; agent.run /review returns action="review".
+            r_run = await http.post(
+                "/internal/mcp/agent/run",
+                json={
+                    "backend": "codex",
+                    "params": {
+                        "name": "C1",
+                        "prompt": "turn-one",
+                        "effort": "ultra",
+                        "permissions": {"mcp_tools": {"srv_a": ["t_allow"]}},
+                        "wait": False,
+                    },
+                },
+                headers=h_mcp,
+            )
+            assert r_run.status_code == 200 and r_run.json()["action"] == "send"
+            aid = r_run.json()["agent_id"]
+            w1 = await http.post(
+                "/internal/mcp/agent/wait",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "turn_id": r_run.json()["turn_id"]},
+                },
+                headers=h_mcp,
+            )
+            assert w1.status_code == 200 and w1.json()["status"] == "completed"
+
+            # 3. Cmd 1 (/compact) + C1 #4: after send + /compact, /undo stays available in agent/commands & agent/get!
+            r_cmp = await http.post(
+                "/api/agent/send",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "prompt": "/compact", "wait": False},
+                },
+                headers=h_console,
+            )
+            assert r_cmp.status_code == 200 and r_cmp.json()["action"] == "compact"
+            await http.post(
+                "/api/agent/wait",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "turn_id": r_cmp.json()["turn_id"]},
+                },
+                headers=h_console,
+            )
+            cmds_after_cmp = (
+                await http.post(
+                    "/api/agent/commands",
+                    json={"backend": "codex", "params": {"agent_id": aid}},
+                    headers=h_console,
+                )
+            ).json()
+            undo_item = next(c for c in cmds_after_cmp["commands"] if c["name"] == "undo")
+            assert undo_item["available"] is True
+            assert len(cmds_after_cmp["unsupported_commands"]) == 64
+
+            # 4. Cmd 2 (/review): executes review/start with delivery="inline" & exitedReviewMode report.
+            r_rev = await http.post(
+                "/api/agent/send",
+                json={
+                    "backend": "codex",
+                    "params": {"agent_id": aid, "prompt": "/review --base main"},
+                },
+                headers=h_console,
+            )
+            assert r_rev.status_code == 200, r_rev.text
+            rev = r_rev.json()
+            assert rev["action"] == "review" and rev["status"] == "completed"
+            assert rev["answer"] == "review:baseBranch" and rev["rollbackable"] is True
+            rev_calls = [
+                json.loads(ln)
+                for ln in (state_dir / "review.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert rev_calls[-1]["target"] == {"type": "baseBranch", "branch": "main"}
+            assert rev_calls[-1]["delivery"] == "inline"
+
+            # 5. Cmd 3 (/undo vs /undo 2) + C1 #4: missing native_turn disables default /undo in commands & execution, while /undo 2 works!
+            with store.write():
+                store.db.execute(
+                    "UPDATE turns SET native_turn=NULL WHERE turn_id=?", (rev["turn_id"],)
+                )
+            get_bad = (
+                await http.post(
+                    "/api/agent/get",
+                    json={"backend": "codex", "params": {"agent_id": aid}},
+                    headers=h_console,
+                )
+            ).json()
+            assert next(c for c in get_bad["commands"] if c["name"] == "undo")["available"] is False
+            r_u1 = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo"}},
+                headers=h_console,
+            )
+            assert (
+                r_u1.status_code == 400 and r_u1.json()["error"]["code"] == "ROLLBACK_UNAVAILABLE"
+            )
+            r_u2 = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo 2"}},
+                headers=h_console,
+            )
+            assert r_u2.status_code == 200 and r_u2.json()["data"]["draft"] == "turn-one"
+            assert r_u2.json()["data"]["undone_count"] == 3
+
+            # 6. Cmd 4 (/fork): excludeTurns=True, copied turns read-only inherited=1, /undo blocked until new turn.
+            for p_txt in ("alpha", "beta"):
+                assert (
+                    await http.post(
+                        "/api/agent/send",
+                        json={"backend": "codex", "params": {"agent_id": aid, "prompt": p_txt}},
+                        headers=h_console,
+                    )
+                ).status_code == 200
+            r_fork = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/fork 分支一"}},
+                headers=h_console,
+            )
+            assert r_fork.status_code == 200 and r_fork.json()["data"]["copied_turns"] == 2
+            fork_calls = [
+                json.loads(ln)
+                for ln in (state_dir / "fork.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert (
+                fork_calls[-1].get("excludeTurns") is True and "beforeTurnId" not in fork_calls[-1]
+            )
+            msgs_fk = (
+                await http.post(
+                    "/api/agent/messages",
+                    json={"backend": "codex", "params": {"agent_id": aid}},
+                    headers=h_console,
+                )
+            ).json()["items"]
+            assert all(m["inherited"] is True and m["rollbackable"] is False for m in msgs_fk)
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo"}},
+                    headers=h_console,
+                )
+            ).json()["error"]["code"] == "ROLLBACK_UNAVAILABLE"
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "gamma"}},
+                    headers=h_console,
+                )
+            ).status_code == 200
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo 2"}},
+                    headers=h_console,
+                )
+            ).json()["error"]["code"] == "ROLLBACK_UNAVAILABLE"
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/undo"}},
+                    headers=h_console,
+                )
+            ).json()["data"]["draft"] == "gamma"
+
+            # 7. Cmd 5 (/mcp): ensure_process -> 2-page mcpServerStatus/list -> allowed() filters tools.
+            r_mcp = (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/mcp"}},
+                    headers=h_console,
+                )
+            ).json()
+            assert r_mcp["kind"] == "command" and r_mcp["data"]["live"] is True
+            by_srv = {s["name"]: s for s in r_mcp["data"]["servers"]}
+            assert by_srv["srv_a"]["live_tools"] == ["t_allow"]
+            assert by_srv["srv_b"]["live_tools"] == ["b1"]
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/mcp nope"}},
+                    headers=h_console,
+                )
+            ).json()["error"]["code"] == "MCP_NOT_ALLOWED"
+
+            # 8. Cmd 6 (/rename): warm session calls thread/name/set + updates DB.
+            r_ren = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/rename 正式名"}},
+                headers=h_console,
+            )
+            assert r_ren.status_code == 200 and r_ren.json()["data"]["title"] == "正式名"
+            assert (
+                json.loads((state_dir / "rename.log").read_text(encoding="utf-8").splitlines()[-1])[
+                    "name"
+                ]
+                == "正式名"
+            )
+
+            # 9. Cmd 7 (/model): get, validation, concurrent mcp.restrict preserved via single UPDATE, next turn passes model/effort!
+            r_mget = (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/model"}},
+                    headers=h_console,
+                )
+            ).json()["data"]
+            assert r_mget["mode"] == "get" and r_mget["configured_effort"] == "ultra"
+            assert r_mget["runtime_model"] == "gpt-5.5"
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/model nope"}},
+                    headers=h_console,
+                )
+            ).json()["error"]["code"] == "MODEL_NOT_FOUND"
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "prompt": "/model gpt-lite ultra"},
+                    },
+                    headers=h_console,
+                )
+            ).json()["error"]["code"] == "EFFORT_UNSUPPORTED"
+
+            (state_dir / "arm_models").write_text("1")
+            m_task = asyncio.create_task(
+                http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "prompt": "/model gpt-lite"},
+                    },
+                    headers=h_console,
+                )
+            )
+            for _ in range(200):
+                if (state_dir / "hit_models").exists():
+                    break
+                await asyncio.sleep(0.01)
+            assert (state_dir / "hit_models").exists()
+            assert (
+                await http.post(
+                    "/api/mcp/restrict",
+                    json={
+                        "backend": "codex",
+                        "params": {
+                            "agent_id": aid,
+                            "permissions": {"builtins": {"codex": ["web_search"]}},
+                        },
+                    },
+                    headers=h_console,
+                )
+            ).status_code == 200
+            (state_dir / "go_models").write_text("1")
+            r_mset = (await asyncio.wait_for(m_task, timeout=3.0)).json()["data"]
+            assert (
+                r_mset["changed"] is True
+                and r_mset["effort_reset"] is True
+                and r_mset["configured_model"] == "gpt-lite"
+                and r_mset["configured_effort"] is None
+            )
+            saved_p = store.agent(aid)["profile"]
+            assert saved_p["permissions"]["builtins"]["codex"] == ["web_search"]
+
+            # Switch to gpt-lite medium and confirm next turn passes BOTH model & effort in turn/start!
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "prompt": "/model gpt-lite medium"},
+                    },
+                    headers=h_console,
+                )
+            ).status_code == 200
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "after-model"}},
+                    headers=h_console,
+                )
+            ).status_code == 200
+            last_turn = json.loads(
+                (state_dir / "turn.log").read_text(encoding="utf-8").splitlines()[-1]
+            )["params"]
+            assert last_turn["model"] == "gpt-lite" and last_turn["effort"] == "medium"
+
+            # 10. Cmd 8 (/new) + empty session /rename (no CLI RPC).
+            r_new = (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/new 空白页"}},
+                    headers=h_console,
+                )
+            ).json()
+            assert r_new["kind"] == "command" and r_new["data"]["title"] == "空白页"
+            rename_before = len((state_dir / "rename.log").read_text(encoding="utf-8").splitlines())
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "prompt": "/rename 空白改名"},
+                    },
+                    headers=h_console,
+                )
+            ).json()["data"]["title"] == "空白改名"
+            assert (
+                len((state_dir / "rename.log").read_text(encoding="utf-8").splitlines())
+                == rename_before
+            )
+    finally:
+        (state_dir / "go_models").write_text("1")
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()
+
+
+async def test_l3_verbatim_prompts_skills_dispatch_and_agy_passthrough(paths):
+    from httpx import ASGITransport
+
+    from agent_hub.biz.events import EventBus
+    from agent_hub.biz.runner import Runner
+    from agent_hub.biz.service import Service
+    from agent_hub.biz.transport import http_app
+    from agent_hub.logic.sessions import Sessions
+
+    state_dir = paths.directory / "fake_l3_skills"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    codex_script = _write_l3_fake_codex(paths.project / "fake_codex_sk.py", state_dir)
+    agy_script = _write_l3_fake_agy(paths.project / "fake_agy_sk.py", state_dir)
+    (state_dir / "skills.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "deploy",
+                    "path": "/proj/deploy/SKILL.md",
+                    "scope": "repo",
+                    "enabled": True,
+                    "description": "Deploy service",
+                },
+                {
+                    "name": "disabled_sk",
+                    "path": "/proj/dis/SKILL.md",
+                    "scope": "repo",
+                    "enabled": False,
+                    "description": "Disabled",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    bus = EventBus()
+    runner = Runner(bus, backend_factory=_bind_l3_fakes(codex_script, agy_script))
+    store = Sessions(paths)
+    svc = Service(
+        store, confirm=lambda _m: asyncio.sleep(0, result=True), runner=runner, events=bus
+    )
+    app = http_app(svc, token="tok-sk", write_token=False)
+    headers = {"X-Agent-Project": paths.key}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://127.0.0.1:4320",
+            trust_env=False,
+        ) as http:
+            assert (
+                await http.post("/api/operator/project_add", json={"path": str(paths.project)})
+            ).status_code == 200
+            aid = (
+                await http.post(
+                    "/api/agent/create",
+                    json={"backend": "codex", "params": {"name": "SkillAgent"}},
+                    headers=headers,
+                )
+            ).json()["agent_id"]
+
+            # 1. Cold agent/commands fetches skills via shared probe and shows enabled + disabled items.
+            cold_cmds = (
+                await http.post(
+                    "/api/agent/commands",
+                    json={"backend": "codex", "params": {"agent_id": aid}},
+                    headers=headers,
+                )
+            ).json()
+            assert cold_cmds["skills_loaded"] is True
+            by_name = {c["name"]: c for c in cold_cmds["commands"]}
+            assert by_name["deploy"]["available"] is True
+            assert by_name["disabled_sk"]["available"] is False
+
+            # 2. Plain text with leading indentation and trailing newlines is sent verbatim byte-for-byte!
+            indented = "    def foo():\n        return 42\n\n"
+            r_ind = await http.post(
+                "/api/agent/send",
+                json={"backend": "codex", "params": {"agent_id": aid, "prompt": indented}},
+                headers=headers,
+            )
+            assert r_ind.status_code == 200
+            turns = [
+                json.loads(ln)
+                for ln in (state_dir / "turn.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert turns[-1]["params"]["input"] == [{"type": "text", "text": indented}]
+
+            # 3. Escaped \/status unescapes to /status while DB retains \/status.
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": r"\/status"}},
+                    headers=headers,
+                )
+            ).status_code == 200
+            turns = [
+                json.loads(ln)
+                for ln in (state_dir / "turn.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert turns[-1]["params"]["input"] == [{"type": "text", "text": "/status"}]
+
+            # 4. /deploy hits enabled skill on this Agent's own process & preserves arg indentation/newlines!
+            skill_prompt = "/deploy\n    staging:\n      replicas: 2\n\n"
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": skill_prompt}},
+                    headers=headers,
+                )
+            ).status_code == 200
+            turns = [
+                json.loads(ln)
+                for ln in (state_dir / "turn.log").read_text(encoding="utf-8").splitlines()
+            ]
+            skills_log = [
+                json.loads(ln)
+                for ln in (state_dir / "skills.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert skills_log[-1]["pid"] == turns[-1]["pid"]  # Checked on the EXACT same process!
+            assert turns[-1]["params"]["input"] == [
+                {"type": "skill", "name": "deploy", "path": "/proj/deploy/SKILL.md"},
+                {"type": "text", "text": "    staging:\n      replicas: 2\n\n"},
+            ]
+
+            # 5. Escaped \/deploy unescapes because deploy is an enabled skill.
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={
+                        "backend": "codex",
+                        "params": {"agent_id": aid, "prompt": r"\/deploy prod"},
+                    },
+                    headers=headers,
+                )
+            ).status_code == 200
+            turns = [
+                json.loads(ln)
+                for ln in (state_dir / "turn.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert turns[-1]["params"]["input"] == [{"type": "text", "text": "/deploy prod"}]
+
+            # 6. Disabled skill, unknown /tmp, and skills/list RPC failure ALL fall back to verbatim plain text!
+            for raw_txt in ("/disabled_sk go", "/tmp   keep indent\n"):
+                assert (
+                    await http.post(
+                        "/api/agent/send",
+                        json={"backend": "codex", "params": {"agent_id": aid, "prompt": raw_txt}},
+                        headers=headers,
+                    )
+                ).status_code == 200
+                turns = [
+                    json.loads(ln)
+                    for ln in (state_dir / "turn.log").read_text(encoding="utf-8").splitlines()
+                ]
+                assert turns[-1]["params"]["input"] == [{"type": "text", "text": raw_txt}]
+
+            (state_dir / "fail_skills").write_text("1")
+            assert (
+                await http.post(
+                    "/api/agent/send",
+                    json={"backend": "codex", "params": {"agent_id": aid, "prompt": "/deploy now"}},
+                    headers=headers,
+                )
+            ).status_code == 200
+            turns = [
+                json.loads(ln)
+                for ln in (state_dir / "turn.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert turns[-1]["params"]["input"] == [{"type": "text", "text": "/deploy now"}]
+
+            # 7. AGY passes ALL prompts verbatim (including /status, /new, \/compact, indented text) & exposes latest commands.
+            agy_aid = (
+                await http.post(
+                    "/api/agent/create",
+                    json={"backend": "agy", "params": {"name": "AgyPass"}},
+                    headers=headers,
+                )
+            ).json()["agent_id"]
+            agy_samples = ["/status", "/new title", r"\/compact", "  indented\n"]
+            for sample in agy_samples:
+                r_agy = await http.post(
+                    "/api/agent/send",
+                    json={"backend": "agy", "params": {"agent_id": agy_aid, "prompt": sample}},
+                    headers=headers,
+                )
+                assert r_agy.status_code == 200 and r_agy.json()["answer"] == f"agy:{sample}"
+            agy_logged = [
+                json.loads(ln)
+                for ln in (state_dir / "agy_prompt.log").read_text(encoding="utf-8").splitlines()
+            ]
+            assert agy_logged == agy_samples
+            agy_cmds = (
+                await http.post(
+                    "/api/agent/commands",
+                    json={"backend": "agy", "params": {"agent_id": agy_aid}},
+                    headers=headers,
+                )
+            ).json()
+            assert [c["name"] for c in agy_cmds["commands"]] == ["plan", "learn"]
+            assert agy_cmds["unsupported_commands"] == []
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        app.state.projects.close()
+        store.close()

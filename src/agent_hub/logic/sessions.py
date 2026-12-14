@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -31,6 +32,7 @@ _SCHEMA_STMTS = (
         prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
         previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
         workspace_changed TEXT, workspace_note TEXT, source TEXT,
+        inherited INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL, finished_at TEXT
     )""",
     "CREATE UNIQUE INDEX IF NOT EXISTS one_turn ON turns(agent_id) WHERE status='running'",
@@ -87,14 +89,38 @@ def _agent(row: sqlite3.Row, *, idle: bool = False) -> Record:
     return result
 
 
+_TURN_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("workspace_changed", "TEXT"),
+    ("workspace_note", "TEXT"),
+    ("source", "TEXT"),
+    ("inherited", "INTEGER NOT NULL DEFAULT 0"),
+)
 _TURN_COLS_NO_TRACE = (
     "turn_id, agent_id, session_id, action, prompt, status, answer, usage, "
-    "error, workspace_changed, workspace_note, source, created_at, finished_at"
+    "error, workspace_changed, workspace_note, source, previous, native_turn, inherited, "
+    "created_at, finished_at"
 )
 _TURN_COLS_WITH_TRACE = f"{_TURN_COLS_NO_TRACE}, trace"
 TraceMode = Literal["outline"] | bool
 _OUTLINE_TOOL_KEYS = ("kind", "id", "tool", "server", "status", "at")
 _OUTLINE_MESSAGE_KEYS = ("kind", "id", "tool", "server", "status", "at", "output")
+
+
+def is_turn_rollbackable(
+    backend: str | None,
+    *,
+    action: str,
+    inherited: object,
+    previous: object,
+    native_turn: object,
+) -> bool:
+    """Single authoritative static rollbackability formula (L3 §1.3)."""
+    return (
+        backend == "codex"
+        and action in ("send", "review")
+        and not bool(inherited)
+        and (previous is None or native_turn is not None)
+    )
 
 
 def outline_trace(trace: list[Record]) -> list[Record]:
@@ -108,10 +134,22 @@ def outline_trace(trace: list[Record]) -> list[Record]:
     return out
 
 
-def _turn(row: sqlite3.Row, include_trace: TraceMode = True) -> Record:
+def _turn(
+    row: sqlite3.Row, include_trace: TraceMode = True, *, backend: str | None = None
+) -> Record:
     result = dict(row)
+    inherited = bool(result.get("inherited", 0))
+    rollbackable = is_turn_rollbackable(
+        backend,
+        action=result["action"],
+        inherited=inherited,
+        previous=result.get("previous"),
+        native_turn=result.get("native_turn"),
+    )
     for col in ("pid", "previous", "native_turn", "cancel_requested"):
         result.pop(col, None)
+    result["inherited"] = inherited
+    result["rollbackable"] = rollbackable
     if include_trace is False:
         result.pop("trace", None)
     for name in ("trace", "error", "usage", "workspace_changed"):
@@ -133,8 +171,6 @@ class Sessions(Store):
             raise
 
     def _init_schema(self):
-        turn_needed = ("workspace_changed", "workspace_note", "source")
-
         def pending():
             existing = {
                 row["name"]
@@ -149,7 +185,7 @@ class Sessions(Store):
             return (
                 False,
                 "source" in agent_cols,
-                [col for col in turn_needed if col not in turn_cols],
+                [(col, col_def) for col, col_def in _TURN_MIGRATION_COLS if col not in turn_cols],
             )
 
         need_objects, has_agent_source, missing_turns = pending()
@@ -167,8 +203,8 @@ class Sessions(Store):
                     "SELECT agent_id, source FROM agents WHERE source IS NOT NULL"
                 )
                 self.db.execute("ALTER TABLE agents DROP COLUMN source")
-            for col in missing_turns:
-                self.db.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT")
+            for col, col_def in missing_turns:
+                self.db.execute(f"ALTER TABLE turns ADD COLUMN {col} {col_def}")
 
     def recover(self):
         for row in self.db.execute(
@@ -340,34 +376,195 @@ class Sessions(Store):
             )
             return cur.rowcount > 0
 
+    def _agent_backend(self, agent_id: str) -> str | None:
+        row = self.db.execute(
+            "SELECT json_extract(config, '$.backend') FROM agents WHERE agent_id=?",
+            (agent_id,),
+        ).fetchone()
+        return row[0] if row is not None else None
+
+    def fork_session(
+        self,
+        agent_id: str,
+        source_sid: str,
+        new_thread_id: str,
+        *,
+        title: str | None = None,
+    ) -> Record:
+        """Create a forked session in one transaction, copying completed turns as read-only inherited=1."""
+        with self.write():
+            agent = self.agent(agent_id, idle=True)
+            if agent["status"] == "closed":
+                raise HubError("AGENT_CLOSED", "Reopen this agent before forking a session.")
+            src = self.session(agent_id, source_sid)
+            new_sid = ident("ses")
+            final_title = (title or f"Fork: {src['title']}")[:72]
+            self.db.execute(
+                "INSERT INTO sessions(session_id, agent_id, title, thread_id, created_at) "
+                "VALUES(?,?,?,?,?)",
+                (new_sid, agent_id, final_title, new_thread_id, now()),
+            )
+            src_turns = self.db.execute(
+                """SELECT action, prompt, status, answer, usage, trace, error,
+                          workspace_changed, workspace_note, source, created_at, finished_at
+                   FROM turns
+                   WHERE agent_id=? AND session_id=? AND status!='running'
+                   ORDER BY created_at ASC, rowid ASC""",
+                (agent_id, source_sid),
+            ).fetchall()
+            copied = 0
+            for row in src_turns:
+                self.db.execute(
+                    """INSERT INTO turns(
+                           turn_id, agent_id, session_id, action, prompt, status,
+                           pid, cancel_requested, previous, native_turn,
+                           answer, usage, trace, error, workspace_changed, workspace_note,
+                           source, inherited, created_at, finished_at
+                       ) VALUES(?,?,?,?,?,?,NULL,0,NULL,NULL,?,?,?,?,?,?,?,1,?,?)""",
+                    (
+                        ident("turn"),
+                        agent_id,
+                        new_sid,
+                        row["action"],
+                        row["prompt"],
+                        row["status"],
+                        row["answer"],
+                        row["usage"],
+                        row["trace"],
+                        row["error"],
+                        row["workspace_changed"],
+                        row["workspace_note"],
+                        row["source"],
+                        row["created_at"],
+                        row["finished_at"],
+                    ),
+                )
+                copied += 1
+            self.db.execute(
+                "UPDATE agents SET active_session_id=? WHERE agent_id=?", (new_sid, agent_id)
+            )
+        return {
+            "session_id": new_sid,
+            "title": final_title,
+            "thread_id": new_thread_id,
+            "parent_session_id": source_sid,
+            "copied_turns": copied,
+        }
+
+    def rename_session(self, agent_id: str, sid: str, title: str) -> Record:
+        """Update session title in SQLite; verifies agent is idle/open and session exists."""
+        cleaned = " ".join(title.split())[:72]
+        if not cleaned:
+            raise HubError("INVALID_PARAMS", "请提供非空标题")
+        with self.write():
+            agent = self.agent(agent_id, idle=True)
+            if agent["status"] == "closed":
+                raise HubError("AGENT_CLOSED", "Reopen this agent before renaming a session.")
+            self.session(agent_id, sid)
+            self.db.execute(
+                "UPDATE sessions SET title=? WHERE agent_id=? AND session_id=?",
+                (cleaned, agent_id, sid),
+            )
+            return self.session(agent_id, sid)
+
+    def default_undo_state(self, agent_id: str, sid: str) -> tuple[bool, str | None]:
+        """Determine /undo (default N=1) availability and reason for a Codex session (D2-3)."""
+        latest = self.db.execute(
+            "SELECT previous, native_turn FROM turns "
+            "WHERE agent_id=? AND session_id=? AND inherited=0 AND action IN ('send','review') "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (agent_id, sid),
+        ).fetchone()
+        if latest is None:
+            has_inherited = (
+                self.db.execute(
+                    "SELECT 1 FROM turns WHERE agent_id=? AND session_id=? AND inherited=1 LIMIT 1",
+                    (agent_id, sid),
+                ).fetchone()
+                is not None
+            )
+            if has_inherited:
+                return False, "当前分支尚无可撤销的新增回合（分叉继承的历史为只读）"
+            return False, "当前会话尚无可撤销的回合"
+        if latest["previous"] is not None and latest["native_turn"] is None:
+            return (
+                False,
+                "最新回合缺少 Codex 原生回合 ID，默认 /undo 不可用（可指定 /undo N 回退到更早的可回退回合）",
+            )
+        return True, None
+
+    def nth_last_rollback_turn(self, agent_id: str, sid: str, n: int) -> str:
+        """Select the N-th most recent non-inherited send/review turn_id (1-based) for /undo [N]."""
+        if n < 1:
+            raise HubError("INVALID_PARAMS", "用法：/undo [正整数 N]")
+        total = int(
+            self.db.execute(
+                "SELECT COUNT(*) FROM turns WHERE agent_id=? AND session_id=?",
+                (agent_id, sid),
+            ).fetchone()[0]
+        )
+        if total == 0:
+            raise HubError("EMPTY_SESSION", "当前会话为空，没有可撤销的回合")
+        rows = self.db.execute(
+            "SELECT turn_id FROM turns "
+            "WHERE agent_id=? AND session_id=? AND inherited=0 AND action IN ('send','review') "
+            "ORDER BY created_at DESC, rowid DESC",
+            (agent_id, sid),
+        ).fetchall()
+        has_inherited = (
+            self.db.execute(
+                "SELECT 1 FROM turns WHERE agent_id=? AND session_id=? AND inherited=1 LIMIT 1",
+                (agent_id, sid),
+            ).fetchone()
+            is not None
+        )
+        if not rows:
+            if has_inherited:
+                raise HubError(
+                    "ROLLBACK_UNAVAILABLE", "当前分支尚无可撤销的新增回合（分叉继承的历史为只读）"
+                )
+            raise HubError("ROLLBACK_UNAVAILABLE", "当前会话没有可撤销的回合")
+        if n > len(rows):
+            if has_inherited:
+                raise HubError(
+                    "ROLLBACK_UNAVAILABLE",
+                    f"当前分支仅新增 {len(rows)} 轮可回退对话，无法跨入分叉继承的只读历史",
+                )
+            raise HubError(
+                "INVALID_PARAMS", f"当前会话仅 {len(rows)} 轮可撤销对话，无法撤销 {n} 轮"
+            )
+        return str(rows[n - 1]["turn_id"])
+
     def rollback_target(self, aid, key):
-        """Read-only lookup of rollback checkpoint; concurrency is owned by Runner EXCLUSIVE."""
+        """Read-only lookup and validation of a rollback checkpoint; concurrency owned by Runner EXCLUSIVE."""
         agent = self.agent(aid, idle=True)
         sid = agent["active_session_id"]
         row = self.db.execute(
-            "SELECT rowid,* FROM turns WHERE turn_id=? AND agent_id=? AND session_id=? AND action='send'",
+            "SELECT rowid,* FROM turns "
+            "WHERE turn_id=? AND agent_id=? AND session_id=? AND action IN ('send','review')",
             (key, aid, sid),
         ).fetchone()
         if not row:
             raise HubError("TURN_NOT_FOUND", "找不到当前会话的用户消息")
+        if bool(row["inherited"]):
+            raise HubError("ROLLBACK_UNAVAILABLE", "分叉继承的历史记录为只读，不可回退")
+        if (
+            agent.get("backend") == "codex"
+            and row["previous"] is not None
+            and row["native_turn"] is None
+        ):
+            raise HubError("ROLLBACK_UNAVAILABLE", "找不到这一轮的 Codex 原生回合 ID，无法安全回退")
         return row
 
     def checkpoint(self, aid, key):
         with self.write():
-            agent = self.agent(aid, idle=True)
-            sid = agent["active_session_id"]
-            row = self.db.execute(
-                "SELECT rowid,* FROM turns WHERE turn_id=? AND agent_id=? AND session_id=? AND action='send'",
-                (key, aid, sid),
-            ).fetchone()
-            if not row:
-                raise HubError("TURN_NOT_FOUND", "找不到当前会话的用户消息")
+            row = self.rollback_target(aid, key)
             self.db.execute("UPDATE agents SET rewind_pid=? WHERE agent_id=?", (os.getpid(), aid))
             return row
 
-    def restore(self, row, branch):
+    def restore(self, row, branch) -> int:
         with self.write():
-            self.db.execute(
+            cur = self.db.execute(
                 "DELETE FROM turns WHERE session_id=? AND rowid>=?",
                 (row["session_id"], row["rowid"]),
             )
@@ -375,6 +572,7 @@ class Sessions(Store):
                 "UPDATE sessions SET thread_id=?, title=CASE WHEN ? IS NULL THEN 'New session' ELSE title END WHERE session_id=?",
                 (branch, branch, row["session_id"]),
             )
+            return int(cur.rowcount)
 
     def release(self, aid):
         self.db.execute("UPDATE agents SET rewind_pid=NULL WHERE agent_id=?", (aid,))
@@ -411,11 +609,17 @@ class Sessions(Store):
         ).fetchone()
         if row is None:
             raise HubError("TURN_NOT_FOUND", "No such turn for this agent.")
-        return _turn(row)
+        return _turn(row, backend=self._agent_backend(agent_id))
 
     def last_turn(self, agent_id: str, session_id: str | None = None) -> Record | None:
         """Return the latest turn in the agent's active (or given) session, without prompt/trace."""
-        sid = session_id if session_id is not None else self.agent(agent_id)["active_session_id"]
+        if session_id is None:
+            agent = self.agent(agent_id)
+            sid = agent["active_session_id"]
+            backend = agent.get("backend")
+        else:
+            sid = session_id
+            backend = self._agent_backend(agent_id)
         row = self.db.execute(
             f"SELECT {_TURN_COLS_NO_TRACE} FROM turns WHERE agent_id=? AND session_id=? "
             "ORDER BY rowid DESC LIMIT 1",
@@ -423,7 +627,7 @@ class Sessions(Store):
         ).fetchone()
         if row is None:
             return None
-        turn = _turn(row, include_trace=False)
+        turn = _turn(row, include_trace=False, backend=backend)
         turn.pop("prompt", None)
         return turn
 
@@ -439,6 +643,7 @@ class Sessions(Store):
         if turn_id and before:
             raise HubError("INVALID_PARAMS", "turn_id 与 before 不能同时指定")
         agent = self.agent(agent_id)
+        backend = agent.get("backend")
         cols = _TURN_COLS_NO_TRACE if include_trace is False else _TURN_COLS_WITH_TRACE
         if turn_id:
             row = self.db.execute(
@@ -449,7 +654,7 @@ class Sessions(Store):
                 raise HubError("TURN_NOT_FOUND", "No such turn for this agent.")
             if session_id and row["session_id"] != session_id:
                 raise HubError("TURN_NOT_FOUND", "No such turn in this session.")
-            return {"items": [_turn(row, include_trace)]}
+            return {"items": [_turn(row, include_trace, backend=backend)]}
         sid = session_id or agent["active_session_id"]
         self.session(agent_id, sid)
         total = int(
@@ -482,7 +687,7 @@ class Sessions(Store):
         page = rows[:limit]
         return {
             "session_id": sid,
-            "items": [_turn(row, include_trace) for row in reversed(page)],
+            "items": [_turn(row, include_trace, backend=backend) for row in reversed(page)],
             "has_more": has_more,
             "total": total,
         }
@@ -564,6 +769,57 @@ class Sessions(Store):
             "UPDATE agents SET config=json_set(config,'$.profile',json(?)) WHERE agent_id=?",
             (json.dumps(profile), agent_id),
         )
+
+    def set_model(
+        self,
+        agent_id: str,
+        backend: str,
+        model: str,
+        effort: str | None,
+        *,
+        supported_efforts: Sequence[str] | None = None,
+    ) -> tuple[str | None, str | None, str | None, bool]:
+        """Update only profile.models.<backend> and profile.effort without touching permissions."""
+        with self.write():
+            row = self.db.execute(
+                "SELECT closed, "
+                "json_extract(config, '$.profile.models.' || ?) AS prev_model, "
+                "json_extract(config, '$.profile.effort') AS prev_effort "
+                "FROM agents WHERE agent_id=?",
+                (backend, agent_id),
+            ).fetchone()
+            if row is None:
+                raise HubError("AGENT_NOT_FOUND", "No such agent in this project.")
+            if row["closed"]:
+                raise HubError("AGENT_CLOSED", "Reopen this agent before changing model.")
+            prev_model: str | None = row["prev_model"]
+            prev_effort: str | None = row["prev_effort"]
+            effort_reset = False
+            if effort is not None:
+                new_effort: str | None = effort
+            elif (
+                prev_effort is not None
+                and supported_efforts is not None
+                and prev_effort not in supported_efforts
+            ):
+                new_effort = None
+                effort_reset = True
+            else:
+                new_effort = prev_effort
+            self.db.execute(
+                """UPDATE agents
+                   SET config=json_set(
+                       CASE WHEN json_type(config, '$.profile.models') = 'object'
+                            THEN config
+                            ELSE json_set(config, '$.profile.models', json('{}'))
+                       END,
+                       '$.profile.models.' || ?, ?,
+                       '$.profile.effort', ?
+                   )
+                   WHERE agent_id=?""",
+                (backend, model, new_effort, agent_id),
+            )
+        return prev_model, prev_effort, new_effort, effort_reset
 
     def probe_result(self, server: str, digest: str) -> bool | None:
         row = self.db.execute(

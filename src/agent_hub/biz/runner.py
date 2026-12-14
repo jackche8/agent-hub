@@ -11,7 +11,7 @@ import signal
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +25,7 @@ from ..logic.backends.base import (
     TraceSpliceOp,
     diff_trace_splice,
 )
+from ..logic.backends.codex import ThreadInfo
 from ..logic.common import Engine, HubError, Object
 from ..logic.sessions import Sessions, TraceMode, outline_trace
 from ..logic.sessions import now as sessions_now
@@ -49,6 +50,7 @@ from ..logic.workspace import (
 )
 from .events import EventBus
 from .runtime import driver, plan_for, require_files, summary_conflict
+from .slash import SkillCandidate, normalize_agy_commands, resolve_skill_candidate
 
 logger = logging.getLogger(__name__)
 
@@ -74,30 +76,66 @@ DAEMON_RESTARTED_ERROR: Object = {
 
 type SlotKey = tuple[str, str]
 type SlotState = Literal["IDLE", "PREPARING", "RUNNING", "FINALIZING", "EXCLUSIVE"]
-type OpKind = Literal[
-    "send",
-    "compact",
+TURN_OP_KINDS: frozenset[str] = frozenset({"send", "compact", "review"})
+type TurnOpKind = Literal["send", "compact", "review"]
+type ExclusiveOpKind = Literal[
     "rollback",
     "switch",
     "lifecycle",
     "restrict",
     "evict",
     "idle_reap",
+    "fork",
+    "rename",
+    "model",
+    "inspect",
 ]
-type TurnOpKind = Literal["send", "compact"]
-type ExclusiveOpKind = Literal["rollback", "switch", "lifecycle", "restrict", "evict", "idle_reap"]
+type OpKind = Literal[
+    "send",
+    "compact",
+    "review",
+    "rollback",
+    "switch",
+    "lifecycle",
+    "restrict",
+    "evict",
+    "idle_reap",
+    "fork",
+    "rename",
+    "model",
+    "inspect",
+]
 
 
-async def _await_cancellable[T](coro: Awaitable[T], cancel_event: asyncio.Event) -> T:
-    """Await coro while immediately aborting if cancel_event fires."""
-    if cancel_event.is_set():
+@dataclass(frozen=True)
+class TurnDispatchPayload:
+    """Pre-parsed Codex turn payload passed from Service to Runner."""
+
+    input_items: Sequence[Object] | None = None
+    review_target: Object | None = None
+    skill_candidate: SkillCandidate | None = None
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+async def _await_cancellable[T](coro: Awaitable[T], *cancel_events: asyncio.Event) -> T:
+    """Await coro while immediately aborting if any cancel_event fires."""
+    if any(ev.is_set() for ev in cancel_events):
         if asyncio.iscoroutine(coro):
             coro.close()
         raise asyncio.CancelledError()
     main = asyncio.ensure_future(coro)
-    watcher = asyncio.create_task(cancel_event.wait())
+    watchers = [asyncio.create_task(ev.wait()) for ev in cancel_events]
     try:
-        done, _ = await asyncio.wait({main, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait({main, *watchers}, return_when=asyncio.FIRST_COMPLETED)
         if main in done:
             return main.result()
         main.cancel()
@@ -109,10 +147,11 @@ async def _await_cancellable[T](coro: Awaitable[T], cancel_event: asyncio.Event)
             main.cancel()
             with suppress(BaseException):
                 await main
-        if not watcher.done():
-            watcher.cancel()
-        with suppress(asyncio.CancelledError):
-            await watcher
+        for w in watchers:
+            if not w.done():
+                w.cancel()
+        if watchers:
+            await asyncio.gather(*watchers, return_exceptions=True)
 
 
 _FORCE_KILL_TERM_GRACE_SEC = 0.2
@@ -454,8 +493,9 @@ class PooledCli:
     commands: list[Object] | None = None
     commands_ready: asyncio.Event = field(default_factory=asyncio.Event)
     dirty: bool = False
-    installed: bool = False
     close_task: asyncio.Task[None] | None = None
+    runtime_model: str | None = None
+    runtime_effort: str | None = None
 
     def is_reusable(self, launch_config: tuple[Any, ...], session_id: str | None) -> bool:
         return (
@@ -487,6 +527,10 @@ class OpHandle:
     cancel_persisted: bool = False
     native_cancel_sent: bool = False
     finished_at: str | None = None
+
+    @property
+    def is_turn(self) -> bool:
+        return self.kind in TURN_OP_KINDS
 
     def bind_native_turn(self, native_turn_id: str) -> None:
         self.native_turn_id = native_turn_id
@@ -568,6 +612,8 @@ class Runner:
         self._reaper_task: asyncio.Task[None] | None = None
         self._turn_tasks: set[asyncio.Task[Any]] = set()
         self._bg_close_tasks: set[asyncio.Task[None]] = set()
+        self._pending_shared_probes: dict[tuple[str, str, str], asyncio.Task[Any]] = {}
+        self._pending_probes: set[asyncio.Task[Any]] = set()
         self._pending_mutations: int = 0
         self.recovered_projects: set[str] = set()
 
@@ -599,9 +645,7 @@ class Runner:
     @property
     def running_turns(self) -> int:
         return sum(
-            1
-            for slot in self._slots.values()
-            if slot.owner is not None and slot.owner.kind in ("send", "compact")
+            1 for slot in self._slots.values() if slot.owner is not None and slot.owner.is_turn
         )
 
     @property
@@ -645,23 +689,185 @@ class Runner:
         slot = self._slots.get(key)
         return slot.pooled if slot is not None else None
 
-    def check_compact_fast_reject(self, key: SlotKey) -> None:
-        """Reject AGY structured compact pre-reservation if warm pool already lacks `compact`."""
+    def agy_commands_for(self, key: SlotKey) -> list[Object] | None:
+        """Return normalized AGY commands from the latest available_commands_update on a live process."""
         slot = self._slots.get(key)
-        if slot is None or slot.pooled is None:
-            return
-        pooled = slot.pooled
-        if pooled.backend != "agy" or pooled.dirty or not pooled.rpc.is_alive:
-            return
+        pooled = slot.pooled if slot is not None else None
+        if (
+            pooled is None
+            or pooled.backend != "agy"
+            or pooled.dirty
+            or pooled.close_task is not None
+            or not pooled.rpc.is_alive
+        ):
+            return None
         cmds = (
             pooled.rpc.commands_for(pooled.native_session_id)
             if pooled.native_session_id and hasattr(pooled.rpc, "commands_for")
             else None
         )
-        if cmds is None and pooled.commands_ready.is_set():
+        if cmds is None:
             cmds = pooled.commands
+        return normalize_agy_commands(cmds) if cmds is not None else None
+
+    def check_compact_fast_reject(self, key: SlotKey) -> None:
+        """Reject AGY structured compact pre-reservation if warm pool already lacks `compact`."""
+        cmds = self.agy_commands_for(key)
         if cmds is not None and not any(c.get("name") == "compact" for c in cmds):
             raise HubError("COMPACT_UNAVAILABLE", "当前 AGY Agent 不支持原生 /compact 命令")
+
+    # ------------------------------------------------------------------
+    # L3-1b: Shared read-only probes tied directly to Runner shutdown
+    # ------------------------------------------------------------------
+
+    async def _await_probe_or_shutdown[T](
+        self, task: asyncio.Task[T], *, cancel_on_client_cancel: bool
+    ) -> T:
+        """Await a probe task without blocking shutdown while its CLI cleans up."""
+        if self._shutting_down:
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+        waiter = asyncio.shield(task)
+        shutdown_waiter = asyncio.create_task(self._shutdown_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {waiter, shutdown_waiter}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if waiter in done:
+                try:
+                    return await waiter
+                except (asyncio.CancelledError, HubError):
+                    if self._shutting_down:
+                        raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
+                    raise
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+        except asyncio.CancelledError:
+            if self._shutting_down:
+                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
+            if cancel_on_client_cancel and not task.done():
+                task.cancel()
+                with suppress(BaseException):
+                    await task
+            raise
+        finally:
+            for t in (waiter, shutdown_waiter):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(waiter, shutdown_waiter, return_exceptions=True)
+
+    async def run_shared_probe[T](
+        self,
+        project_key: str,
+        kind: str,
+        backend: str,
+        factory: Callable[[], Awaitable[T]],
+    ) -> T:
+        """Share in-flight read-only CLI probes within one (project_key, kind, backend) scope."""
+        if self._shutting_down:
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+        key = (project_key, kind, backend)
+        task = self._pending_shared_probes.get(key)
+        if task is None or task.done():
+
+            async def _run() -> T:
+                # §6.2 #1: re-check shutdown at coroutine entry before starting any CLI.
+                if self._shutting_down:
+                    raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+                return await factory()
+
+            task = asyncio.create_task(_run())
+            self._pending_shared_probes[key] = task
+            self._pending_probes.add(task)
+
+            def _done(t: asyncio.Task[Any], k: tuple[str, str, str] = key) -> None:
+                self._pending_probes.discard(t)
+                if self._pending_shared_probes.get(k) is t:
+                    self._pending_shared_probes.pop(k, None)
+                if not t.cancelled():
+                    t.exception()
+
+            task.add_done_callback(_done)
+        return await self._await_probe_or_shutdown(task, cancel_on_client_cancel=False)
+
+    async def run_probe[T](self, factory: Callable[[], Awaitable[T]]) -> T:
+        """Run an isolated read-only probe tied to Runner's single shutdown convergence path."""
+        if self._shutting_down:
+            raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+
+        async def _run() -> T:
+            if self._shutting_down:
+                raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求")
+            return await factory()
+
+        task = asyncio.create_task(_run())
+        self._pending_probes.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._pending_probes.discard(t)
+            if not t.cancelled():
+                t.exception()
+
+        task.add_done_callback(_done)
+        return await self._await_probe_or_shutdown(task, cancel_on_client_cancel=True)
+
+    def cancel_pending_probes(self) -> None:
+        """Cancel all in-flight shared and isolated probes."""
+        for task in list(self._pending_probes):
+            if not task.done():
+                task.cancel()
+
+    async def _wait_pending_probes(self) -> None:
+        while True:
+            pending = [t for t in list(self._pending_probes) if not t.done()]
+            if not pending:
+                break
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def _pick_warm_codex(self, project_key: str, agent_id: str | None = None) -> PooledCli | None:
+        def _usable(p: PooledCli | None) -> bool:
+            return (
+                p is not None
+                and p.backend == "codex"
+                and not p.dirty
+                and p.close_task is None
+                and bool(p.rpc.is_alive)
+            )
+
+        if agent_id is not None:
+            slot = self._slots.get((project_key, agent_id))
+            if slot is not None and _usable(slot.pooled):
+                return slot.pooled
+        for (pkey, _aid), slot in self._slots.items():
+            if pkey == project_key and _usable(slot.pooled):
+                return slot.pooled
+        return None
+
+    async def list_codex_skills(
+        self, project_key: str, store: Sessions, agent_id: str | None = None
+    ) -> list[Object]:
+        """List Codex skills for display: reuse a warm Codex process if available, else shared probe."""
+        backend = self._backend_factory(store, "codex", agent_id or "skills-probe")
+        if not hasattr(backend, "skills_list"):
+            return []
+        pooled = self._pick_warm_codex(project_key, agent_id)
+        if pooled is not None:
+            try:
+                return await _await_cancellable(
+                    backend.skills_list(pooled.rpc, force_reload=True),
+                    self._shutdown_event,
+                )
+            except asyncio.CancelledError:
+                if self._shutting_down:
+                    raise HubError("SERVICE_DRAINING", "服务正在停机，已中止探测请求") from None
+                raise
+            except HubError as exc:
+                if exc.code != "CLI_EXITED" or self._shutting_down:
+                    raise
+        return await self.run_shared_probe(
+            project_key,
+            "skills",
+            "codex",
+            lambda: backend.skills_list(None, force_reload=True),
+        )
 
     # ------------------------------------------------------------------
     # Short-lock slot acquisition, state transitions, and EXCLUSIVE ops
@@ -869,7 +1075,7 @@ class Runner:
             return None
         async with slot.lock:
             owner = slot.owner
-            if owner is None or owner.kind not in ("send", "compact"):
+            if owner is None or not owner.is_turn:
                 return None
             return self._trigger_cancel_locked(slot, owner, persist_cancel=persist_cancel)
 
@@ -1004,6 +1210,7 @@ class Runner:
     ) -> asyncio.Task[None]:
         """Single process-close owner: confirms exit before clearing slot.pooled or releasing handle."""
         target.dirty = True
+        target.commands = None
         base = target.close_task
         if base is None:
 
@@ -1061,6 +1268,7 @@ class Runner:
         if target is None:
             return
         target.dirty = True
+        target.commands = None
         slot = self._slots.get(key)
         if slot is None or slot.pooled is not target:
             return
@@ -1070,32 +1278,17 @@ class Runner:
             slot.owner = handle
             self._start_close_pooled(slot, target, release_handle=handle)
 
-    def _publish_commands(self, key: SlotKey, target: PooledCli, commands: list[Object]) -> None:
-        if self.events is not None:
-            self.events.publish(
-                "agent.commands",
-                {
-                    "project_key": key[0],
-                    "agent_id": key[1],
-                    "backend": target.backend,
-                    "commands": [dict(c) for c in commands],
-                },
-            )
-
     def _on_cli_commands(
         self,
-        key: SlotKey,
         box: list[PooledCli | None],
         session_id: str,
         commands: list[Object],
     ) -> None:
         target = box[0]
-        if target is None or target.native_session_id != session_id:
+        if target is None or target.native_session_id != session_id or target.dirty:
             return
         target.commands = [dict(c) for c in commands]
         target.commands_ready.set()
-        if target.installed:
-            self._publish_commands(key, target, commands)
 
     async def ensure_process(
         self,
@@ -1109,7 +1302,8 @@ class Runner:
         bind_session: Callable[[str], Awaitable[None] | None] | None = None,
     ) -> tuple[Any, PooledCli]:
         """Return a warm reusable PooledCli or close the old one before starting a fresh process."""
-        if handle.cancel_event.is_set():
+        abort_events = (handle.cancel_event, self._shutdown_event)
+        if any(ev.is_set() for ev in abort_events):
             raise asyncio.CancelledError()
         backend_name: Engine = agent["backend"]
         backend = self._backend_factory(store, backend_name, agent["agent_id"])
@@ -1127,14 +1321,14 @@ class Runner:
         if existing is not None:
             await self._close_pooled_while_owned(slot, handle)
 
-        if handle.cancel_event.is_set():
+        if any(ev.is_set() for ev in abort_events):
             raise asyncio.CancelledError()
 
         box: list[PooledCli | None] = [None]
         if backend_name == "agy":
             cli = backend.connect_resident(
                 plan,
-                on_commands=lambda sid, cmds: self._on_cli_commands(slot.key, box, sid, cmds),
+                on_commands=lambda sid, cmds: self._on_cli_commands(box, sid, cmds),
                 on_exit=lambda err: self._on_cli_exit(slot.key, box, err),
             )
         else:
@@ -1142,26 +1336,32 @@ class Runner:
                 on_exit=lambda err: self._on_cli_exit(slot.key, box, err),
             )
 
+        runtime_model: str | None = None
+        runtime_effort: str | None = None
         entered = False
         try:
-            await _await_cancellable(cli.__aenter__(), handle.cancel_event)
+            await _await_cancellable(cli.__aenter__(), *abort_events)
             entered = True
             if backend_name == "agy":
                 native_sid = await _await_cancellable(
-                    backend.open_session(cli, plan, session_id), handle.cancel_event
+                    backend.open_session(cli, plan, session_id), *abort_events
                 )
             else:
-                native_sid = await _await_cancellable(
-                    backend.open_thread(cli, plan, session_id), handle.cancel_event
+                opened = await _await_cancellable(
+                    backend.open_thread(cli, plan, session_id), *abort_events
                 )
-            if handle.cancel_event.is_set():
-                raise asyncio.CancelledError()
+                if isinstance(opened, ThreadInfo):
+                    native_sid = opened.thread_id
+                    runtime_model = opened.model
+                    runtime_effort = opened.reasoning_effort
+                else:
+                    native_sid = opened
             if not session_id and bind_session is not None:
                 bound_res = bind_session(native_sid)
                 if inspect.isawaitable(bound_res):
-                    await _await_cancellable(bound_res, handle.cancel_event)
+                    await _await_cancellable(bound_res, *abort_events)
         except BaseException:
-            if entered:
+            if entered or getattr(cli, "is_alive", False):
                 await self._close_unpooled_rpc(cli)
             raise
 
@@ -1179,32 +1379,86 @@ class Runner:
             launch_config=actual_config,
             native_session_id=native_sid,
             last_used=self._clock(),
+            runtime_model=runtime_model,
+            runtime_effort=runtime_effort,
         )
         box[0] = pooled
 
-        initial_commands: list[Object] | None = None
         async with slot.lock:
-            if slot.owner is not handle or handle.cancel_event.is_set() or not cli.is_alive:
-                # Discard unready connection if cancelled/exited right before install.
+            if (
+                slot.owner is not handle
+                or handle.cancel_event.is_set()
+                or self._shutting_down
+                or not cli.is_alive
+            ):
                 must_close = True
             else:
                 slot.pooled = pooled
-                pooled.installed = True
                 if backend_name == "agy" and hasattr(cli, "commands_for"):
                     if (cached := cli.commands_for(native_sid)) is not None:
                         pooled.commands = [dict(c) for c in cached]
                         pooled.commands_ready.set()
-                        initial_commands = [dict(c) for c in cached]
                 must_close = False
         if must_close:
             pooled.dirty = True
             await self._close_unpooled_rpc(cli)
-            if handle.cancel_event.is_set():
+            if handle.cancel_event.is_set() or self._shutting_down:
                 raise asyncio.CancelledError()
             raise HubError("CLI_EXITED", "后端已结束，请检查 CLI 安装和登录状态。")
-        if initial_commands is not None:
-            self._publish_commands(slot.key, pooled, initial_commands)
         return backend, pooled
+
+    async def run_with_session[T](
+        self,
+        key: SlotKey,
+        store: Sessions,
+        agent_id: str,
+        kind: ExclusiveOpKind,
+        action: Callable[[Any, PooledCli, Plan], Awaitable[T]],
+        *,
+        require_native_session: bool = True,
+        verify_file_tools: bool = False,
+        evict_after: bool = False,
+    ) -> T:
+        """Run an EXCLUSIVE control operation on this agent's resident CLI session."""
+        handle = await self.acquire_exclusive(key, kind, allow_during_drain=False)
+        slot = self.slot(key)
+        try:
+            agent = store.agent(agent_id, idle=True)
+            native_sid = store.session(agent_id, agent["active_session_id"])["thread_id"]
+            if require_native_session and not native_sid:
+                raise HubError("EMPTY_SESSION", "当前会话为空，无法执行该命令")
+            try:
+                plan = self._plan_compiler(store, agent)
+            except BaseException:
+                await self._close_pooled_while_owned(slot, handle)
+                raise
+            if verify_file_tools and plan.mcp_only:
+                await _await_cancellable(
+                    self._files_verifier(plan, store), handle.cancel_event, self._shutdown_event
+                )
+            backend, pooled = await self.ensure_process(
+                slot, handle, store, agent, plan, native_sid
+            )
+            try:
+                result = await _await_cancellable(
+                    action(backend, pooled, plan), handle.cancel_event, self._shutdown_event
+                )
+            except BaseException as exc:
+                if not (isinstance(exc, HubError) and exc.code == "CLI_RPC_ERROR") or evict_after:
+                    pooled.dirty = True
+                    await self._close_pooled_while_owned(slot, handle, target=pooled)
+                raise
+            if evict_after or pooled.dirty or not pooled.rpc.is_alive:
+                await self._close_pooled_while_owned(slot, handle, target=pooled)
+            else:
+                pooled.last_used = self._clock()
+            return result
+        except asyncio.CancelledError:
+            if self._shutting_down or self._draining:
+                raise HubError("SERVICE_DRAINING", "服务正在排空或停机，操作已中止") from None
+            raise
+        finally:
+            await self.release_op(key, handle)
 
     def _final_verify_and_commit_sync(
         self,
@@ -1217,8 +1471,6 @@ class Runner:
         verified_myai_digest: str | None,
     ) -> tuple[Literal["ok", "config_changed", "dead"], Plan | None]:
         """R2-1 ZERO-AWAIT final synchronous gate before transitioning PREPARING -> RUNNING."""
-        # Single-threaded asyncio loop + zero await inside all slot.lock sections guarantees
-        # this synchronous check-and-commit step is atomic with every slot.lock critical section.
         assert not slot.lock.locked()
         if handle.cancel_event.is_set():
             raise asyncio.CancelledError()
@@ -1306,10 +1558,15 @@ class Runner:
             # R2-1: ZERO-AWAIT synchronous final verification + commit to RUNNING.
             try:
                 verdict, final_plan = self._final_verify_and_commit_sync(
-                    slot, handle, store, agent_id, backend, pooled, current_digest
+                    slot,
+                    handle,
+                    store,
+                    agent_id,
+                    backend,
+                    pooled,
+                    current_digest,
                 )
             except BaseException:
-                # Evict stale pooled process if config became invalid (keep healthy pool on cancel).
                 if slot.owner is handle and not handle.cancel_event.is_set():
                     await self._close_pooled_while_owned(slot, handle)
                 raise
@@ -1707,6 +1964,7 @@ class Runner:
         source: str | None = None,
         interrupt: bool = False,
         verified_myai_digest: str | None = None,
+        payload: TurnDispatchPayload | None = None,
     ) -> Object:
         """Reserve slot & DB turn, emit turn.started + agent.updated, and launch background execution."""
         if action == "compact":
@@ -1779,6 +2037,7 @@ class Runner:
                 agent_id,
                 turn_id,
                 verified_myai_digest=verified_myai_digest,
+                payload=payload,
             )
         )
         handle.task = task
@@ -1788,6 +2047,7 @@ class Runner:
             "agent_id": agent_id,
             "turn_id": turn_id,
             "session_id": job["session_id"],
+            "action": action,
             "status": "running",
             "source": source,
         }
@@ -1801,6 +2061,7 @@ class Runner:
         turn_id: str,
         *,
         verified_myai_digest: str | None = None,
+        payload: TurnDispatchPayload | None = None,
     ) -> None:
         slot = self.slot(key)
         live = handle.live_turn
@@ -1903,16 +2164,45 @@ class Runner:
                         cancel_timeout=min(3.0, self._cancel_grace_sec),
                         boundary_state=boundary_state,
                     )
+                input_items = payload.input_items if payload is not None else None
+                if (
+                    payload is not None
+                    and payload.skill_candidate is not None
+                    and hasattr(backend, "skills_list")
+                ):
+                    try:
+                        raw_skills = await _await_cancellable(
+                            backend.skills_list(pooled.rpc, force_reload=True),
+                            handle.cancel_event,
+                        )
+                        input_items = resolve_skill_candidate(payload.skill_candidate, raw_skills)
+                    except HubError as exc:
+                        if not pooled.rpc.is_alive or exc.code == "CLI_EXITED":
+                            raise
+                        if exc.code == "RPC_TIMEOUT":
+                            pooled.dirty = True
+                        input_items = None
+                run_kwargs: dict[str, Any] = {
+                    "compact": (job["action"] == "compact"),
+                    "seen_turn_ids": pooled.seen_turn_ids,
+                    "bind_turn": on_bind_turn,
+                    "progress": reporter,
+                    "on_ops": on_ops,
+                }
+                if input_items is not None and _accepts_kwarg(backend.run_turn, "input_items"):
+                    run_kwargs["input_items"] = list(input_items)
+                if (
+                    payload is not None
+                    and payload.review_target is not None
+                    and _accepts_kwarg(backend.run_turn, "review_target")
+                ):
+                    run_kwargs["review_target"] = dict(payload.review_target)
                 res = await backend.run_turn(
                     pooled.rpc,
                     pooled.native_session_id,
                     final_plan,
                     job["prompt"],
-                    compact=(job["action"] == "compact"),
-                    seen_turn_ids=pooled.seen_turn_ids,
-                    bind_turn=on_bind_turn,
-                    progress=reporter,
-                    on_ops=on_ops,
+                    **run_kwargs,
                 )
                 boundary_state["confirmed"] = True
                 return res
@@ -2178,12 +2468,14 @@ class Runner:
             self._shutdown_wait_hooks.append(on_wait)
 
     async def _kick_shutdown_convergence(self, grace_sec: float) -> None:
-        """Concurrently initiate native cancels on active turns and closes on all idle slots."""
+        """Concurrently initiate native cancels on active turns, EXCLUSIVE ops, and idle slots."""
         for slot in list(self._slots.values()):
             async with slot.lock:
                 owner = slot.owner
-                if owner is not None and owner.kind in ("send", "compact"):
+                if owner is not None and owner.is_turn:
                     self._trigger_cancel_locked(slot, owner, grace_sec=grace_sec)
+                elif owner is not None and owner.state == "EXCLUSIVE":
+                    owner.cancel_event.set()
                 elif owner is None and slot.pooled is not None:
                     handle = OpHandle(kind="evict", state="EXCLUSIVE")
                     slot.owner = handle
@@ -2266,6 +2558,7 @@ class Runner:
         self._shutdown_event.set()
         if self.events is not None:
             self.events.close_all()
+        self.cancel_pending_probes()
         for hook in list(self._shutdown_begin_hooks):
             hook()
         if not first:
@@ -2333,6 +2626,7 @@ class Runner:
                     await asyncio.gather(*pending, return_exceptions=True)
 
             async def _converge_probes() -> None:
+                await self._wait_pending_probes()
                 if self._shutdown_wait_hooks:
                     await asyncio.gather(
                         *(hook() for hook in list(self._shutdown_wait_hooks)),

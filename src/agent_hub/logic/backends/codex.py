@@ -3,7 +3,7 @@
 import asyncio
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -130,6 +130,7 @@ class Turn:
     _candidate: _Message | None = None
     _emitted_answer: str = ""
     _emitted_trace: list[Object] = field(default_factory=list)
+    _review_text: str = ""
     _failure: str = ""
 
     def _next_seq(self) -> int:
@@ -324,10 +325,18 @@ class Turn:
             self._tools.append((self._next_seq(), entry))
             self._trace_dirty = True
             return True
+        if kind == "exitedReviewMode":
+            review = item.get("review")
+            if isinstance(review, str) and review:
+                self._review_text = review
+                return True
+            return False
         return False
 
     def answer(self) -> str:
-        return self._candidate.text if self._candidate is not None else ""
+        if self._candidate is not None and self._candidate.text:
+            return self._candidate.text
+        return self._review_text
 
     def _emit_ops(self) -> list[ProjectionOp]:
         """Compute minimal incremental ops since last emission; bundle trace+answer atomically."""
@@ -414,7 +423,7 @@ class Turn:
                 and self._candidate.completed
             ):
                 for item in turn_obj.get("items", []):
-                    if item.get("type") == "agentMessage":
+                    if item.get("type") in ("agentMessage", "exitedReviewMode"):
                         iid = item.get("id")
                         if iid and iid in self._completed_ids:
                             continue
@@ -464,9 +473,31 @@ class Turn:
                 )
 
 
+@dataclass(frozen=True)
+class ThreadInfo:
+    thread_id: str
+    model: str | None = None
+    reasoning_effort: str | None = None
+
+
 class Codex(Backend):
     def _auth_source(self) -> Path:
         return Path(os.getenv("CODEX_HOME", Path.home() / ".codex"))
+
+    def extra_skill_roots(self) -> tuple[str, ...]:
+        """Host personal skill directories for Codex discovery (discovery only, not a sandbox rule)."""
+        candidates = (
+            self._auth_source() / "skills",
+            Path.home() / ".agents" / "skills",
+        )
+        roots: list[str] = []
+        seen: set[str] = set()
+        for raw in candidates:
+            normalized = str(raw.expanduser().resolve(strict=False))
+            if normalized not in seen:
+                seen.add(normalized)
+                roots.append(normalized)
+        return tuple(roots)
 
     def auth_version(self) -> str | None:
         auth = self._auth_source() / "auth.json"
@@ -536,7 +567,11 @@ class Codex(Backend):
             self._env_for(profile),
         )
 
-    def connect_resident(self, *, on_exit: Callable[[HubError], None] | None = None) -> Rpc:
+    def connect_resident(
+        self,
+        *,
+        on_exit: Callable[[HubError], None] | None = None,
+    ) -> Rpc:
         profile, version = self.prepare_home()
         rpc = Rpc(
             ["codex", "app-server", "--listen", "stdio://"],
@@ -548,6 +583,82 @@ class Codex(Backend):
         rpc.spawn_auth_version = version  # type: ignore[attr-defined]
         return rpc
 
+    async def set_extra_skill_roots(
+        self,
+        cli: Rpc,
+        roots: tuple[str, ...] | list[str] | None = None,
+    ) -> tuple[str, ...]:
+        """Configure extra skill discovery roots on a Codex app-server process."""
+        target = tuple(self.extra_skill_roots() if roots is None else roots)
+        await cli.request("skills/extraRoots/set", {"extraRoots": list(target)})
+        return target
+
+    async def skills_list(
+        self,
+        cli: Rpc | None = None,
+        *,
+        force_reload: bool = False,
+        extra_roots: tuple[str, ...] | list[str] | None = None,
+        configure_extra_roots: bool = True,
+    ) -> list[Object]:
+        """Query Codex skills/list for this project (reusing cli or opening a short-lived Rpc)."""
+
+        async def _query(conn: Rpc) -> list[Object]:
+            if configure_extra_roots:
+                await self.set_extra_skill_roots(conn, extra_roots)
+            response = await conn.request(
+                "skills/list",
+                {"cwds": [str(self.paths.project)], "forceReload": force_reload},
+            )
+            skills: list[Object] = []
+            for entry in response.get("data", []):
+                if not isinstance(entry, dict):
+                    continue
+                for item in entry.get("skills", []):
+                    if isinstance(item, dict):
+                        skills.append(dict(item))
+            return skills
+
+        if cli is not None:
+            return await _query(cli)
+        async with self.connect() as conn:
+            return await _query(conn)
+
+    def _parse_thread_response(
+        self,
+        response: Object,
+        *,
+        sandbox: str,
+        previous: str | None = None,
+        before: str | None = None,
+        expect_new_id: bool = False,
+    ) -> ThreadInfo:
+        thread = response["thread"]
+        tid = thread.get("id")
+        if not isinstance(tid, str) or not tid:
+            raise HubError("THREAD_MISMATCH", "Codex 返回不符预期的会话")
+        if expect_new_id:
+            if previous and tid == previous:
+                raise HubError("THREAD_MISMATCH", "Codex 分叉未返回新的会话 ID")
+        elif previous and ((tid == previous) == bool(before)):
+            raise HubError("THREAD_MISMATCH", "Codex 返回不符预期的会话")
+        if before and any(t.get("id") == before for t in thread.get("turns", [])):
+            raise HubError(
+                "ROLLBACK_UNAVAILABLE", "Codex 未排除指定回合，请更新支持 beforeTurnId 的 CLI"
+            )
+        expected = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[sandbox]
+        if response.get("sandbox", {}).get("type") != expected:
+            raise HubError("SANDBOX_MISMATCH", "Codex 未应用要求的沙盒")
+        if response.get("cwd") and Path(response["cwd"]).resolve() != self.paths.project:
+            raise HubError("PROJECT_SCOPE", "Codex 返回其他项目目录")
+        model = response.get("model")
+        effort = response.get("reasoningEffort")
+        return ThreadInfo(
+            thread_id=tid,
+            model=model if isinstance(model, str) and model else None,
+            reasoning_effort=effort if isinstance(effort, str) and effort else None,
+        )
+
     async def thread(
         self,
         cli: Rpc,
@@ -556,7 +667,7 @@ class Codex(Backend):
         *,
         before: str | None = None,
         ephemeral=False,
-    ):
+    ) -> ThreadInfo:
         params = plan.codex_params()
         params["cwd"] = str(self.paths.project)
         method = "thread/start"
@@ -569,20 +680,36 @@ class Codex(Backend):
         elif ephemeral:
             params["ephemeral"] = True
         response = await cli.request(method, params)
-        thread = response["thread"]
-        tid = thread.get("id")
-        if not tid or (previous and ((tid == previous) == bool(before))):
-            raise HubError("THREAD_MISMATCH", "Codex 返回不符预期的会话")
-        if before and any(t.get("id") == before for t in thread.get("turns", [])):
-            raise HubError(
-                "ROLLBACK_UNAVAILABLE", "Codex 未排除指定回合，请更新支持 beforeTurnId 的 CLI"
-            )
-        expected = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[params["sandbox"]]
-        if response.get("sandbox", {}).get("type") != expected:
-            raise HubError("SANDBOX_MISMATCH", "Codex 未应用要求的沙盒")
-        if response.get("cwd") and Path(response["cwd"]).resolve() != self.paths.project:
-            raise HubError("PROJECT_SCOPE", "Codex 返回其他项目目录")
-        return tid
+        return self._parse_thread_response(
+            response, sandbox=params["sandbox"], previous=previous, before=before
+        )
+
+    async def fork_thread(self, cli: Rpc, plan: Plan, previous: str) -> ThreadInfo:
+        """Fork an entire Codex thread with excludeTurns=True and validate sandbox/cwd/new ID."""
+        params = plan.codex_params()
+        params["cwd"] = str(self.paths.project)
+        params.update(threadId=previous, excludeTurns=True)
+        response = await cli.request("thread/fork", params, timeout=30)
+        return self._parse_thread_response(
+            response, sandbox=params["sandbox"], previous=previous, expect_new_id=True
+        )
+
+    async def rename_thread(self, cli: Rpc, thread_id: str, name: str) -> None:
+        await cli.request("thread/name/set", {"threadId": thread_id, "name": name}, timeout=30)
+
+    async def mcp_status(self, cli: Rpc, thread_id: str) -> list[Object]:
+        """Paginate mcpServerStatus/list over an existing Rpc and return raw server status entries."""
+        cursor: str | None = None
+        entries: list[Object] = []
+        while True:
+            params: Object = {"threadId": thread_id}
+            if cursor:
+                params["cursor"] = cursor
+            page = await cli.request("mcpServerStatus/list", params, timeout=30)
+            entries.extend(item for item in page.get("data", []) if isinstance(item, dict))
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return entries
 
     async def open_thread(
         self,
@@ -591,17 +718,17 @@ class Codex(Backend):
         previous: str | None = None,
         *,
         bind_session: Callable[[str], None] | None = None,
-    ) -> str:
+    ) -> ThreadInfo:
         """Open or resume a Codex thread on a resident process; binds session ID separately from turns."""
         try:
-            tid = await self.thread(cli, plan, previous)
+            info = await self.thread(cli, plan, previous)
         except HubError as exc:
             if previous and exc.code == "CLI_RPC_ERROR":
                 raise HubError("SESSION_RESUME_FAILED", f"Codex 无法续接原生会话：{exc}") from exc
             raise
         if not previous and bind_session is not None:
-            bind_session(tid)
-        return tid
+            bind_session(info.thread_id)
+        return info
 
     async def run_turn(
         self,
@@ -611,13 +738,15 @@ class Codex(Backend):
         prompt: str,
         *,
         compact: bool = False,
+        input_items: Sequence[Object] | None = None,
+        review_target: Object | None = None,
         seen_turn_ids: set[str] | None = None,
         bind_turn: Callable[[str], None] | None = None,
         progress: Callable[[str, list[Object]], None] | None = None,
         on_ops: Callable[[list[ProjectionOp]], None] | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> Result:
-        """Run one Codex turn or compact on a resident thread; binds native_turn per turn."""
+        """Run one Codex turn, review, or compact on a resident thread; binds native_turn per turn."""
         if before_send is not None:
             before_send()
         has_sink = hasattr(cli, "turn_sink")
@@ -626,8 +755,29 @@ class Codex(Backend):
             turn = Turn(tid, seen_turn_ids=seen_turn_ids, on_turn_claimed=bind_turn)
             if compact:
                 await cli.request("thread/compact/start", {"threadId": tid})
+            elif review_target is not None:
+                response = await cli.request(
+                    "review/start",
+                    {"threadId": tid, "target": review_target, "delivery": "inline"},
+                )
+                review_tid = response.get("reviewThreadId")
+                if review_tid and review_tid != tid:
+                    raise HubError("THREAD_MISMATCH", "Codex review 返回不符预期的会话")
+                claimed = response["turn"]["id"]
+                turn.turn_id = claimed
+                if seen_turn_ids is not None:
+                    seen_turn_ids.add(claimed)
+                if bind_turn is not None:
+                    bind_turn(claimed)
             else:
-                params: Object = {"threadId": tid, "input": [{"type": "text", "text": prompt}]}
+                items = (
+                    list(input_items)
+                    if input_items is not None
+                    else [{"type": "text", "text": prompt}]
+                )
+                params: Object = {"threadId": tid, "input": items}
+                if plan.model:
+                    params["model"] = plan.model
                 if plan.effort:
                     params["effort"] = plan.effort
                 response = await cli.request("turn/start", params)
@@ -644,13 +794,14 @@ class Codex(Backend):
                 raise
             return Result(status, turn.answer(), turn.trace, turn.usage)
 
-    async def rewind(self, plan: Plan, previous: str | None, turn_id: str | None):
+    async def rewind(self, plan: Plan, previous: str | None, turn_id: str | None) -> str | None:
         if not previous:
             return None
         if not turn_id:
             raise HubError("ROLLBACK_UNAVAILABLE", "找不到这一轮的 Codex 原生回合 ID，无法安全回退")
         async with self.connect() as cli:
-            return await self.thread(cli, plan, previous, before=turn_id)
+            info = await self.thread(cli, plan, previous, before=turn_id)
+            return info.thread_id
 
     async def tool_names(self, cli: Rpc, tid: str, names: list[str]) -> dict[str, list[str]]:
         """Return discovered names only. Never expose provider credentials or tool content."""
@@ -672,11 +823,17 @@ class Codex(Backend):
             async with self.connect() as cli:
                 page = await cli.request("model/list", params)
             for item in page["data"]:
+                default_effort = item.get("defaultReasoningEffort")
                 entries.append(
                     {
                         "id": item.get("model") or item["id"],
                         "label": item["displayName"],
                         "is_default": item["isDefault"],
+                        "default_effort": (
+                            default_effort
+                            if isinstance(default_effort, str) and default_effort
+                            else None
+                        ),
                         "efforts": [
                             x["reasoningEffort"] for x in item.get("supportedReasoningEfforts", [])
                         ],

@@ -12,7 +12,7 @@ from .common import Engine, HubError, Object
 from .mcp_catalog import allowed
 
 type Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
-type Effort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
+type Effort = Label
 type Mode = Literal["append", "replace"]
 type FileToolsState = Literal["native", "mcp_verified", "mcp_unverified", "none"]
 AGY_SAFE = ["ask_question", "search_web", "update_steps", "read_url_content"]
@@ -172,7 +172,7 @@ class Plan:
         }
 
     def codex_params(self) -> Object:
-        config = {
+        config: Object = {
             "features": {
                 "shell_tool": "shell" in self.native,
                 "view_image": "view_image" in self.native,
@@ -184,6 +184,8 @@ class Plan:
                 for n, s in self.servers.items()
             },
         }
+        if self.effort:
+            config["model_reasoning_effort"] = self.effort
         writable = "shell" in self.native or "apply_patch" in self.native
         params: Object = {
             "sandbox": "workspace-write" if writable else "read-only",

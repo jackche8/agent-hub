@@ -68,6 +68,7 @@ class FakeRpc:
     name: str
     on_exit: Any = None
     on_commands: Any = None
+    on_skills_changed: Any = None
     is_alive: bool = True
     closed: bool = False
     close_started: asyncio.Event = field(default_factory=asyncio.Event)
@@ -854,15 +855,10 @@ async def test_runner_no_turn_timeout_and_events_commands_bridge():
     task = asyncio.create_task(runner.prepare_and_run_turn(key, h, store, "a1", "s1", long_turn))
     await asyncio.wait_for(send_started.wait(), timeout=1.0)
 
-    # Also confirm on_commands callback publishes agent.commands to EventBus for matching session.
-    gen = bus.stream(project_key="p1", agent_id="a1")
-    try:
-        assert "connected" in await anext(gen)
-        rpcs[0].set_commands("s1", [{"name": "plan"}])
-        frame = await asyncio.wait_for(anext(gen), timeout=1.0)
-        assert "event: agent.commands" in frame
-    finally:
-        await gen.aclose()
+    # Confirm on_commands caches the latest available_commands_update for agy_commands_for().
+    rpcs[0].set_commands("s1", [{"name": "plan"}])
+    cmds = runner.agy_commands_for(key)
+    assert cmds is not None and [c["name"] for c in cmds] == ["plan"]
 
     clock.advance(10_000.0)  # Far beyond old 1800s timeout.
     send_gate.set()
@@ -2090,10 +2086,10 @@ async def test_runner_real_chain_agy_compact_empty_ack_and_nonblocking_fixes(
                 break
         await stream.aclose()
 
-        # Non-blocking #1: agent.updated carries resolved model AND early agent.commands is published.
+        # Non-blocking #1: agent.updated carries resolved model AND early AGY commands are cached.
         updated_models = [d.get("model") for n, d in seen if n == "agent.updated"]
         assert updated_models and all(m == "chosen-model" for m in updated_models)
-        assert any(n == "agent.commands" for n, _ in seen)
+        assert runner.agy_commands_for(key)
 
         # Blocker #8: structured compact with empty {} ack -> PROTOCOL_ERROR, no fake success note.
         d2 = await runner.dispatch_turn(key, store, aid, "/compact", "compact")
@@ -2346,3 +2342,181 @@ async def test_runner_real_chain_late_cancel_during_close_and_default_3s_notify_
     finally:
         await runner_cx.shutdown(grace_sec=0.2)
         store_cx.close()
+
+
+async def test_l3_1b_shared_probe_on_runner_and_entry_shutdown_check():
+    runner = Runner()
+    probe_release = asyncio.Event()
+    try:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[str] = []
+
+        async def probe_a():
+            calls.append("a")
+            started.set()
+            await release.wait()
+            return {"ok": "a"}
+
+        async def probe_b():
+            calls.append("b")
+            return {"ok": "b"}
+
+        # Deduplicate concurrent identical (project, kind, backend) probes; isolate across projects.
+        t1 = asyncio.create_task(runner.run_shared_probe("p1", "models", "codex", probe_a))
+        t2 = asyncio.create_task(runner.run_shared_probe("p1", "models", "codex", probe_a))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        res_b = await runner.run_shared_probe("p2", "models", "codex", probe_b)
+        assert res_b == {"ok": "b"}
+        release.set()
+        assert await asyncio.gather(t1, t2) == [{"ok": "a"}, {"ok": "a"}]
+        assert calls == ["a", "b"]
+
+        # In-flight probe is actively cancelled on begin_shutdown() and returns SERVICE_DRAINING.
+        inflight_started = asyncio.Event()
+        inflight_cancelled = asyncio.Event()
+
+        async def slow_probe():
+            inflight_started.set()
+            try:
+                await probe_release.wait()
+            except asyncio.CancelledError:
+                inflight_cancelled.set()
+                raise
+
+        t_inflight = asyncio.create_task(runner.run_shared_probe("p1", "models", "agy", slow_probe))
+        await asyncio.wait_for(inflight_started.wait(), timeout=1.0)
+
+        # §6.2 #1: begin_shutdown() firing before the probe task steps MUST prevent factory() entry.
+        factory_entered = 0
+
+        async def never_should_start():
+            nonlocal factory_entered
+            factory_entered += 1
+            return {"bad": True}
+
+        t_late = asyncio.create_task(
+            runner.run_shared_probe("p1", "usage", "codex", never_should_start)
+        )
+        t_iso = asyncio.create_task(runner.run_probe(never_should_start))
+        runner.begin_shutdown(grace_sec=0.2)
+        for task in (t_inflight, t_late, t_iso):
+            with pytest.raises(HubError) as exc:
+                await asyncio.wait_for(task, timeout=1.0)
+            assert exc.value.code == "SERVICE_DRAINING"
+        await asyncio.wait_for(inflight_cancelled.wait(), timeout=1.0)
+        assert factory_entered == 0
+    finally:
+        probe_release.set()
+        await runner.shutdown(grace_sec=0.2)
+
+
+async def test_l3_1b_exclusive_prepare_shutdown_aborts_ensure_process(paths, monkeypatch):
+    import sys
+    import time
+    from contextlib import suppress
+
+    from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.backends.rpc import Rpc
+    from agent_hub.logic.sessions import Sessions
+
+    # Real subprocess fake Codex that hangs on either initialize or thread/start.
+    hang_script = paths.project / "fake_codex_hang_l3_1b.py"
+    hang_script.write_text(
+        "\n".join(
+            [
+                "import json, os, sys, time",
+                "from pathlib import Path",
+                "mode = sys.argv[1]",
+                "marker = Path(sys.argv[2])",
+                "def emit(obj): sys.stdout.write(json.dumps(obj) + '\\n'); sys.stdout.flush()",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    mid, m = msg.get('id'), msg.get('method')",
+                "    if m == 'initialize':",
+                "        if mode == 'hang_init':",
+                "            marker.write_text(str(os.getpid()))",
+                "            time.sleep(60)",
+                "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif m in ('thread/start', 'thread/resume'):",
+                "        marker.write_text(str(os.getpid()))",
+                "        time.sleep(60)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    store = Sessions(paths)
+    try:
+        agent = store.create("Codex-SD", {"backend": "codex"})
+        aid = agent["agent_id"]
+        tid = store.reserve(aid, "hi", "send")
+        store.bind_session(tid, "thr-existing")
+        store.finish(tid, "completed", answer="ok", trace=[])
+        key = (paths.key, aid)
+
+        # Part A: drain rejects run_with_session immediately with 0 CLI spawns.
+        runner_drain = Runner(plan_compiler=lambda _s, _a: _make_plan("codex"))
+        spawned = 0
+
+        def count_factory(_s, _b, _a):
+            nonlocal spawned
+            spawned += 1
+            return FakeBackend("codex", rpc_factory=lambda name, **kw: FakeRpc(name=name, **kw))
+
+        runner_drain._backend_factory = count_factory
+        runner_drain.start_drain()
+        with pytest.raises(HubError) as exc_d:
+            await runner_drain.run_with_session(
+                key, store, aid, "fork", lambda *_a: asyncio.sleep(0)
+            )
+        assert exc_d.value.code == "SERVICE_DRAINING"
+        assert spawned == 0
+        await runner_drain.shutdown(grace_sec=0.2)
+
+        # Part B & C: shutdown while blocked in thread/resume OR initialize aborts immediately & reaps CLI.
+        for mode in ("hang_thread", "hang_init"):
+            marker = paths.project / f"{mode}.pid"
+            codex = Codex(paths, aid)
+            profile, _ = codex.prepare_home()
+            env = codex._env_for(profile)
+            monkeypatch.setattr(
+                codex,
+                "connect_resident",
+                lambda *, on_exit=None, m=mode, mk=marker, e=env: Rpc(
+                    [sys.executable, str(hang_script), m, str(mk)],
+                    str(paths.project),
+                    e,
+                    resident=True,
+                    on_exit=on_exit,
+                ),
+            )
+            runner = Runner(
+                backend_factory=lambda _s, _b, _a, c=codex: c,
+                plan_compiler=lambda _s, _a: _make_plan("codex"),
+            )
+            t0 = time.monotonic()
+            task = asyncio.create_task(
+                runner.run_with_session(key, store, aid, "fork", lambda *_a: asyncio.sleep(0))
+            )
+            try:
+                await _wait_until(lambda mk=marker: mk.exists(), timeout=2.0)
+                child_pid = int(marker.read_text().strip())
+
+                runner.begin_shutdown(grace_sec=0.3)
+                with pytest.raises(HubError) as exc_sd:
+                    await asyncio.wait_for(task, timeout=2.0)
+                assert exc_sd.value.code == "SERVICE_DRAINING"
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with suppress(BaseException):
+                        await task
+                await runner.shutdown(grace_sec=0.3)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 2.5
+            # Confirm subprocess is completely dead (zero orphan).
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+    finally:
+        store.close()

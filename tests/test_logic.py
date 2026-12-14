@@ -253,7 +253,8 @@ async def test_myai_real_cli_and_proxy(managed):
     assert plan.codex_params()["config"]["features"]["shell_tool"] is False
     assert plan.codex_params()["developerInstructions"] == "only MCP"
     async with codex.connect() as rpc:
-        tid = await codex.thread(rpc, plan, ephemeral=True)
+        info = await codex.thread(rpc, plan, ephemeral=True)
+        tid = info.thread_id
         names = await codex.tool_names(rpc, tid, list(catalog))
         assert "fs_read" in names["myai_tools"] and "fs_write" not in names["myai_tools"]
         assert "task" in names["ppwiki"]
@@ -4684,7 +4685,8 @@ async def test_codex_resident_two_turns_separate_bind_and_launch_config(paths, m
             await backend.open_thread(cli, plan1, "thr-missing")
         assert res_exc.value.code == "SESSION_RESUME_FAILED"
 
-        tid = await backend.open_thread(cli, plan1, None, bind_session=bound_sessions.append)
+        info = await backend.open_thread(cli, plan1, None, bind_session=bound_sessions.append)
+        tid = info.thread_id
         assert tid == "thr-res-1"
         assert bound_sessions == ["thr-res-1"]
 
@@ -4891,7 +4893,8 @@ async def test_rpc_exits_promptly_when_grandchild_holds_stdout(paths):
             resident=True,
             on_exit=exits_codex.append,
         ) as cli:
-            tid = await codex.open_thread(cli, plan, None)
+            info = await codex.open_thread(cli, plan, None)
+            tid = info.thread_id
             with pytest.raises(HubError) as exc2:
                 await asyncio.wait_for(codex.run_turn(cli, tid, plan, "go"), timeout=2.0)
             assert exc2.value.code == "CLI_EXITED"
@@ -6142,3 +6145,574 @@ def test_messages_outline_trace_and_runner_overlay(paths):
         assert "C" * 100 in dirty_full["items"][0]["trace"][2]["output"]
     finally:
         store.close()
+
+
+def test_l3_1a_effort_codex_params_and_launch_config(paths):
+    from pydantic import ValidationError
+
+    from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.tool_policy import Plan, Profile
+
+    assert Profile(name="p", effort="ultra").effort == "ultra"
+    assert Profile(name="p", effort="  persistent  ").effort == "persistent"
+    for bad in ("", "   ", "x" * 161, 123):
+        with pytest.raises(ValidationError):
+            Profile(name="p", effort=bad)  # type: ignore[arg-type]
+
+    base = dict(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5.5",
+        native=["web_search"],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+    p_none = Plan(effort=None, **base)
+    p_med = Plan(effort="medium", **base)
+    p_ultra = Plan(effort="ultra", **base)
+
+    assert "model_reasoning_effort" not in p_none.codex_params()["config"]
+    assert p_med.codex_params()["config"]["model_reasoning_effort"] == "medium"
+    assert p_ultra.codex_params()["config"]["model_reasoning_effort"] == "ultra"
+
+    codex = Codex(paths, "agt-effort")
+    assert codex.launch_config(p_none, None) != codex.launch_config(p_med, None)
+    assert codex.launch_config(p_med, None) != codex.launch_config(p_ultra, None)
+
+
+async def test_l3_1a_thread_info_unpacking_and_rewind(paths, monkeypatch):
+    import sys
+
+    from agent_hub.biz.runner import Runner
+    from agent_hub.logic.backends.codex import Codex, ThreadInfo
+    from agent_hub.logic.backends.rpc import Rpc
+    from agent_hub.logic.sessions import Sessions
+    from agent_hub.logic.tool_policy import Plan
+
+    driver = paths.project / "fake_codex_l3_1a.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "cwd = os.getcwd()",
+                "def emit(obj):",
+                "    sys.stdout.write(json.dumps(obj) + '\\n')",
+                "    sys.stdout.flush()",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    mid, method, params = msg.get('id'), msg.get('method'), msg.get('params', {})",
+                "    if method == 'initialize':",
+                "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif method == 'thread/start':",
+                "        eff = (params.get('config') or {}).get('model_reasoning_effort')",
+                "        emit({'id': mid, 'result': {",
+                "            'thread': {'id': 'thr-start-1', 'turns': []},",
+                "            'model': params.get('model') or 'gpt-5.5',",
+                "            'reasoningEffort': eff,",
+                "            'sandbox': {'type': 'readOnly'},",
+                "            'cwd': cwd,",
+                "        }})",
+                "    elif method == 'thread/resume':",
+                "        emit({'id': mid, 'result': {",
+                "            'thread': {'id': params['threadId'], 'turns': []},",
+                "            'model': 'gpt-5.5',",
+                "            'reasoningEffort': None,",
+                "            'sandbox': {'type': 'readOnly'},",
+                "            'cwd': cwd,",
+                "        }})",
+                "    elif method == 'thread/fork':",
+                "        emit({'id': mid, 'result': {",
+                "            'thread': {'id': 'thr-forked-1', 'turns': []},",
+                "            'model': 'gpt-5.5',",
+                "            'reasoningEffort': 'ultra',",
+                "            'sandbox': {'type': 'readOnly'},",
+                "            'cwd': cwd,",
+                "        }})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    codex = Codex(paths, "agt-ti")
+    profile, _ = codex.prepare_home()
+    env = codex._env_for(profile)
+    plan_ultra = Plan(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5.5",
+        effort="ultra",
+        native=[],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+    plan_none = Plan(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5.5",
+        effort=None,
+        native=[],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+
+    # 1. Codex.thread & Codex.open_thread return ThreadInfo and bind plain str thread_id.
+    async with Rpc([sys.executable, str(driver)], str(paths.project), env, resident=True) as cli:
+        info = await codex.thread(cli, plan_ultra)
+        assert info == ThreadInfo(
+            thread_id="thr-start-1", model="gpt-5.5", reasoning_effort="ultra"
+        )
+
+        bound: list[str] = []
+        opened = await codex.open_thread(cli, plan_ultra, None, bind_session=bound.append)
+        assert opened == ThreadInfo(
+            thread_id="thr-start-1", model="gpt-5.5", reasoning_effort="ultra"
+        )
+        assert bound == ["thr-start-1"] and isinstance(bound[0], str)
+
+        resumed = await codex.open_thread(cli, plan_none, "thr-start-1")
+        assert resumed == ThreadInfo(
+            thread_id="thr-start-1", model="gpt-5.5", reasoning_effort=None
+        )
+
+    # 2. Codex.rewind unpacks ThreadInfo and returns plain str (never ThreadInfo).
+    monkeypatch.setattr(
+        codex,
+        "connect",
+        lambda: Rpc([sys.executable, str(driver)], str(paths.project), env),
+    )
+    forked_tid = await codex.rewind(plan_ultra, "thr-start-1", "turn-1")
+    assert forked_tid == "thr-forked-1" and isinstance(forked_tid, str)
+
+    # 3. Runner.ensure_process unpacks ThreadInfo into SQLite bind_session (str) + PooledCli fields.
+    monkeypatch.setattr(
+        codex,
+        "connect_resident",
+        lambda *, on_exit=None: Rpc(
+            [sys.executable, str(driver)],
+            str(paths.project),
+            env,
+            resident=True,
+            on_exit=on_exit,
+        ),
+    )
+    store = Sessions(paths)
+    runner = Runner(backend_factory=lambda _s, _b, _a: codex)
+    try:
+        agent = store.create("ti-agent", {"backend": "codex", "profile": {"name": "ti-agent"}})
+        aid = agent["agent_id"]
+        sid = agent["active_session_id"]
+        turn_id = store.reserve(aid, "hello", "send")
+        key = (paths.key, aid)
+        handle = await runner.acquire_turn(key, "send")
+        try:
+            _cli, pooled = await runner.ensure_process(
+                runner.slot(key),
+                handle,
+                store,
+                agent,
+                plan_ultra,
+                None,
+                bind_session=lambda tid: store.bind_session(turn_id, tid),
+            )
+            assert pooled.native_session_id == "thr-start-1"
+            assert isinstance(pooled.native_session_id, str)
+            assert pooled.runtime_model == "gpt-5.5"
+            assert pooled.runtime_effort == "ultra"
+            row = store.db.execute(
+                "SELECT thread_id FROM sessions WHERE session_id=?", (sid,)
+            ).fetchone()
+            assert row["thread_id"] == "thr-start-1"
+        finally:
+            await runner.release_op(key, handle)
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+        store.close()
+
+
+async def test_l3_1a_codex_models_default_effort_skills_and_notifications(paths, monkeypatch):
+    import sys
+
+    from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.backends.rpc import Rpc
+
+    fake_home = paths.directory / "fake-home"
+    fake_codex_home = paths.directory / "fake-codex-home"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    fake_codex_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(fake_codex_home))
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    codex = Codex(paths, "agt-proto")
+    roots = codex.extra_skill_roots()
+    assert roots == (
+        str((fake_codex_home / "skills").resolve(strict=False)),
+        str((fake_home / ".agents" / "skills").resolve(strict=False)),
+    )
+
+    driver = paths.project / "fake_codex_proto.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                "seen_roots = []",
+                "def emit(obj):",
+                "    sys.stdout.write(json.dumps(obj) + '\\n')",
+                "    sys.stdout.flush()",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    mid, method, params = msg.get('id'), msg.get('method'), msg.get('params', {})",
+                "    if method == 'initialize':",
+                "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif method == 'model/list':",
+                "        if not params.get('cursor'):",
+                "            emit({'id': mid, 'result': {",
+                "                'data': [{",
+                "                    'id': 'gpt-5.5', 'model': 'gpt-5.5', 'displayName': 'GPT-5.5',",
+                "                    'isDefault': True, 'defaultReasoningEffort': 'ultra',",
+                "                    'supportedReasoningEfforts': [{'reasoningEffort': 'low'}, {'reasoningEffort': 'ultra'}],",
+                "                }],",
+                "                'nextCursor': 'p2',",
+                "            }})",
+                "        else:",
+                "            emit({'id': mid, 'result': {",
+                "                'data': [{",
+                "                    'id': 'gpt-legacy', 'displayName': 'Legacy',",
+                "                    'isDefault': False, 'supportedReasoningEfforts': [],",
+                "                }],",
+                "            }})",
+                "    elif method == 'skills/extraRoots/set':",
+                "        seen_roots = list(params.get('extraRoots', []))",
+                "        emit({'id': mid, 'result': {}})",
+                "    elif method == 'skills/list':",
+                "        emit({'method': 'skills/changed', 'params': {}})",
+                "        emit({'id': mid, 'result': {",
+                "            'data': [{",
+                "                'cwd': (params.get('cwds') or [''])[0],",
+                "                'errors': [],",
+                "                'skills': [{",
+                "                    'name': 'demo',",
+                "                    'description': json.dumps({'roots': seen_roots, 'force': params.get('forceReload')}),",
+                "                    'path': '/proj/demo/SKILL.md',",
+                "                    'scope': 'repo',",
+                "                    'enabled': True,",
+                "                }],",
+                "            }],",
+                "        }})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    profile, _ = codex.prepare_home()
+    env = codex._env_for(profile)
+    monkeypatch.setattr(
+        codex,
+        "connect",
+        lambda: Rpc([sys.executable, str(driver)], str(paths.project), env),
+    )
+
+    # 1. Codex.models() extracts default_effort across pages (str or None).
+    models = await codex.models()
+    assert models["total"] == 2
+    assert models["models"][0]["id"] == "gpt-5.5"
+    assert models["models"][0]["default_effort"] == "ultra"
+    assert models["models"][0]["efforts"] == ["low", "ultra"]
+    assert models["models"][1]["id"] == "gpt-legacy"
+    assert models["models"][1]["default_effort"] is None
+
+    # 2. Cold skills_list configures extraRoots then lists skills.
+    cold_skills = await codex.skills_list(force_reload=True)
+    assert len(cold_skills) == 1 and cold_skills[0]["name"] == "demo"
+    meta = json.loads(cold_skills[0]["description"])
+    assert meta == {"roots": list(roots), "force": True}
+
+    # 3. Resident Rpc reuses existing connection cleanly for skills_list.
+    async with Rpc(
+        [sys.executable, str(driver)],
+        str(paths.project),
+        env,
+        resident=True,
+    ) as cli:
+        with cli.turn_sink() as sink:
+            warm_skills = await codex.skills_list(
+                cli, force_reload=False, configure_extra_roots=False
+            )
+            assert len(warm_skills) == 1
+            meta2 = json.loads(warm_skills[0]["description"])
+            assert meta2 == {"roots": [], "force": False}
+            assert sink.empty()
+
+
+async def test_l3_1a_op_kind_is_turn_and_dispatch_payload():
+    from dataclasses import FrozenInstanceError
+
+    from agent_hub.biz.runner import TURN_OP_KINDS, OpHandle, Runner, TurnDispatchPayload
+
+    assert TURN_OP_KINDS == frozenset({"send", "compact", "review"})
+    for tk in ("send", "compact", "review"):
+        assert OpHandle(kind=tk, state="RUNNING").is_turn is True
+    for ek in (
+        "rollback",
+        "switch",
+        "lifecycle",
+        "restrict",
+        "evict",
+        "idle_reap",
+        "fork",
+        "rename",
+        "model",
+        "inspect",
+    ):
+        assert OpHandle(kind=ek, state="EXCLUSIVE").is_turn is False
+
+    from agent_hub.biz.slash import SkillCandidate
+
+    cand = SkillCandidate("slash", "s", "arg", "/s arg")
+    payload = TurnDispatchPayload(
+        input_items=[{"type": "skill", "name": "s", "path": "/p/SKILL.md"}],
+        review_target={"type": "uncommittedChanges"},
+        skill_candidate=cand,
+    )
+    assert payload.skill_candidate == cand
+    with pytest.raises(FrozenInstanceError):
+        payload.skill_candidate = None  # type: ignore[misc]
+
+    runner = Runner()
+    try:
+        review_h = await runner.acquire_turn(("p", "a1"), "review")
+        review_h.turn_id = "trn-review-1"
+        fork_h = await runner.acquire_exclusive(("p", "a2"), "fork")
+        assert runner.running_turns == 1
+        assert await runner.request_cancel(("p", "a2")) is None
+        cancelled = await runner.request_cancel(("p", "a1"))
+        assert cancelled == "trn-review-1" and review_h.cancel_event.is_set()
+        await runner.release_op(("p", "a1"), review_h)
+        await runner.release_op(("p", "a2"), fork_h)
+    finally:
+        await runner.shutdown(grace_sec=0.2)
+
+
+def test_l3_2_legacy_db_typed_migration_fork_and_undo_boundaries(paths):
+    import sqlite3
+
+    from agent_hub.logic.sessions import Sessions
+
+    # 1. Build a legacy DB missing workspace_changed, workspace_note, source, AND inherited.
+    paths.directory.mkdir(parents=True, exist_ok=True)
+    db_path = paths.directory / "hub.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE agents(
+            agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, config TEXT NOT NULL,
+            active_session_id TEXT NOT NULL, rewind_pid INTEGER, closed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE agent_sources(
+            agent_id TEXT PRIMARY KEY REFERENCES agents ON DELETE CASCADE, source TEXT
+        );
+        CREATE TABLE sessions(
+            session_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+            title TEXT NOT NULL, thread_id TEXT UNIQUE, created_at TEXT NOT NULL
+        );
+        CREATE INDEX session_owner ON sessions(agent_id,created_at);
+        CREATE TABLE turns(
+            turn_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents ON DELETE CASCADE,
+            session_id TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE, action TEXT NOT NULL,
+            prompt TEXT NOT NULL, status TEXT NOT NULL, pid INTEGER, cancel_requested INTEGER DEFAULT 0,
+            previous TEXT, native_turn TEXT, answer TEXT NOT NULL DEFAULT '', usage TEXT, trace TEXT, error TEXT,
+            created_at TEXT NOT NULL, finished_at TEXT
+        );
+        CREATE UNIQUE INDEX one_turn ON turns(agent_id) WHERE status='running';
+        CREATE INDEX history ON turns(session_id,created_at);
+        CREATE TABLE tool_probes(
+            server TEXT NOT NULL, spec_digest TEXT NOT NULL, has_file_tools INTEGER NOT NULL,
+            checked_at TEXT NOT NULL, PRIMARY KEY (server, spec_digest)
+        );
+        INSERT INTO agents VALUES(
+            'agt-legacy', 'Legacy', '{"backend":"codex","profile":{"name":"Legacy"}}',
+            'ses-legacy', NULL, 0, '2026-01-01T00:00:00+00:00'
+        );
+        INSERT INTO sessions VALUES(
+            'ses-legacy', 'agt-legacy', 'Old Title', 'thr-legacy', '2026-01-01T00:00:00+00:00'
+        );
+        INSERT INTO turns(
+            turn_id, agent_id, session_id, action, prompt, status, previous, native_turn, answer, trace, created_at, finished_at
+        ) VALUES(
+            'trn-legacy-1', 'agt-legacy', 'ses-legacy', 'send', 'first prompt', 'completed',
+            NULL, 'nt-1', 'first answer', '[]', '2026-01-01T00:00:01+00:00', '2026-01-01T00:00:02+00:00'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Open via Sessions(paths) -> typed migration adds inherited INTEGER NOT NULL DEFAULT 0.
+    store = Sessions(paths)
+    try:
+        cols = {
+            row["name"]: (row["type"], row["notnull"], row["dflt_value"])
+            for row in store.db.execute("PRAGMA table_info(turns)")
+        }
+        assert cols["inherited"] == ("INTEGER", 1, "0")
+        assert cols["workspace_changed"][0] == "TEXT"
+        assert cols["source"][0] == "TEXT"
+
+        msgs = store.messages("agt-legacy", "ses-legacy", None, 10, False)["items"]
+        assert len(msgs) == 1
+        assert msgs[0]["inherited"] is False
+        assert msgs[0]["rollbackable"] is True
+        assert "previous" not in msgs[0] and "native_turn" not in msgs[0]
+
+        # 2. Add Turn 2 with previous!=NULL and native_turn=NULL (D2-3 boundary!).
+        t2 = store.reserve("agt-legacy", "second prompt", "send")
+        store.finish(t2, "completed", answer="second answer", trace=[])
+
+        msgs2 = store.messages("agt-legacy", "ses-legacy", None, 10, False)["items"]
+        assert [m["rollbackable"] for m in msgs2] == [True, False]
+        assert store.last_turn("agt-legacy", "ses-legacy")["rollbackable"] is False  # type: ignore[index]
+
+        # Default /undo (N=1) is unavailable; /undo picks Turn 2 -> ROLLBACK_UNAVAILABLE; /undo 2 picks Turn 1 -> OK!
+        undo_ok, undo_reason = store.default_undo_state("agt-legacy", "ses-legacy")
+        assert undo_ok is False and undo_reason and "/undo N" in undo_reason
+        assert store.nth_last_rollback_turn("agt-legacy", "ses-legacy", 1) == t2
+        with pytest.raises(HubError) as exc_u1:
+            store.rollback_target("agt-legacy", t2)
+        assert exc_u1.value.code == "ROLLBACK_UNAVAILABLE"
+        assert store.nth_last_rollback_turn("agt-legacy", "ses-legacy", 2) == "trn-legacy-1"
+        assert store.rollback_target("agt-legacy", "trn-legacy-1")["turn_id"] == "trn-legacy-1"
+
+        # 3. Fork copies completed turns as inherited=1, previous=NULL, native_turn=NULL (read-only).
+        forked = store.fork_session("agt-legacy", "ses-legacy", "thr-forked-1", title="分支测试")
+        assert forked["copied_turns"] == 2 and forked["parent_session_id"] == "ses-legacy"
+        fsid = forked["session_id"]
+        assert store.agent("agt-legacy")["active_session_id"] == fsid
+
+        fmsgs = store.messages("agt-legacy", fsid, None, 10, False)["items"]
+        assert len(fmsgs) == 2
+        assert all(m["inherited"] is True and m["rollbackable"] is False for m in fmsgs)
+        f_ok, f_reason = store.default_undo_state("agt-legacy", fsid)
+        assert f_ok is False and f_reason and "只读" in f_reason
+        with pytest.raises(HubError) as exc_inh:
+            store.rollback_target("agt-legacy", fmsgs[0]["turn_id"])
+        assert exc_inh.value.code == "ROLLBACK_UNAVAILABLE"
+        with pytest.raises(HubError) as exc_nth0:
+            store.nth_last_rollback_turn("agt-legacy", fsid, 1)
+        assert exc_nth0.value.code == "ROLLBACK_UNAVAILABLE"
+
+        # Add 1 new turn on forked branch -> N=1 allowed, N=2 blocked from crossing into inherited!
+        t_new = store.reserve("agt-legacy", "on fork", "review")
+        store.bind_turn(t_new, "nt-fork-1")
+        store.finish(t_new, "completed", answer="reviewed", trace=[])
+        assert store.default_undo_state("agt-legacy", fsid) == (True, None)
+        assert store.nth_last_rollback_turn("agt-legacy", fsid, 1) == t_new
+        assert store.rollback_target("agt-legacy", t_new)["turn_id"] == t_new
+        with pytest.raises(HubError) as exc_cross:
+            store.nth_last_rollback_turn("agt-legacy", fsid, 2)
+        assert exc_cross.value.code == "ROLLBACK_UNAVAILABLE"
+
+        # AGY turns are never rollbackable.
+        agy = store.create("Agy", {"backend": "agy"})
+        t_agy = store.reserve(agy["agent_id"], "hi", "send")
+        store.finish(t_agy, "completed", answer="ok", trace=[])
+        assert store.turn(agy["agent_id"], t_agy)["rollbackable"] is False
+
+        # Targeted set_model updates only models.<backend> & effort without touching permissions.
+        store.set_profile(
+            "agt-legacy",
+            {
+                "name": "Legacy",
+                "models": {"codex": "gpt-5.5"},
+                "effort": "ultra",
+                "permissions": {"builtins": {"codex": ["web_search"]}},
+            },
+        )
+        prev_m, prev_e, new_e, reset = store.set_model(
+            "agt-legacy", "codex", "gpt-lite", None, supported_efforts=["low", "medium"]
+        )
+        assert (prev_m, prev_e, new_e, reset) == ("gpt-5.5", "ultra", None, True)
+        prof = store.agent("agt-legacy")["profile"]
+        assert prof["models"]["codex"] == "gpt-lite" and prof["effort"] is None
+        assert prof["permissions"] == {"builtins": {"codex": ["web_search"]}}
+    finally:
+        store.close()
+
+
+async def test_l3_2_codex_fork_rename_and_mcp_status_protocol(paths):
+    import sys
+
+    from agent_hub.logic.backends.codex import Codex, ThreadInfo
+    from agent_hub.logic.backends.rpc import Rpc
+    from agent_hub.logic.tool_policy import Plan
+
+    driver = paths.project / "fake_codex_l3_2_proto.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "cwd = os.getcwd()",
+                "def emit(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()",
+                "for line in sys.stdin:",
+                "    msg = json.loads(line)",
+                "    mid, m, p = msg.get('id'), msg.get('method'), msg.get('params') or {}",
+                "    if m == 'initialize':",
+                "        emit({'id': mid, 'result': {}})",
+                "    elif m == 'thread/fork':",
+                "        assert p.get('excludeTurns') is True and 'beforeTurnId' not in p",
+                "        new_id = 'thr-same' if p.get('threadId') == 'thr-same' else 'thr-fork-99'",
+                "        emit({'id': mid, 'result': {",
+                "            'thread': {'id': new_id, 'turns': []},",
+                "            'model': 'gpt-5.5', 'reasoningEffort': 'high',",
+                "            'sandbox': {'type': 'readOnly'}, 'cwd': cwd,",
+                "        }})",
+                "    elif m == 'thread/name/set':",
+                "        emit({'id': mid, 'result': {'echo': p}})",
+                "    elif m == 'mcpServerStatus/list':",
+                "        if not p.get('cursor'):",
+                "            emit({'id': mid, 'result': {",
+                "                'data': [{'name': 's1', 'tools': {'a': {}}, 'runtimeStatus': 'connected', 'authStatus': 'unsupported', 'toolsError': None}],",
+                "                'nextCursor': 'c2',",
+                "            }})",
+                "        else:",
+                "            emit({'id': mid, 'result': {",
+                "                'data': [{'name': 's2', 'tools': {'b': {}}, 'runtimeStatus': 'failed', 'authStatus': 'notLoggedIn', 'toolsError': 'boom'}],",
+                "            }})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    codex = Codex(paths, "agt-p2")
+    profile, _ = codex.prepare_home()
+    env = codex._env_for(profile)
+    plan = Plan(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5.5",
+        effort="high",
+        native=[],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+    async with Rpc([sys.executable, str(driver)], str(paths.project), env, resident=True) as cli:
+        info = await codex.fork_thread(cli, plan, "thr-1")
+        assert info == ThreadInfo(thread_id="thr-fork-99", model="gpt-5.5", reasoning_effort="high")
+
+        with pytest.raises(HubError) as exc_same:
+            await codex.fork_thread(cli, plan, "thr-same")
+        assert exc_same.value.code == "THREAD_MISMATCH"
+
+        await codex.rename_thread(cli, "thr-1", "Renamed Session")
+
+        statuses = await codex.mcp_status(cli, "thr-1")
+        assert [s["name"] for s in statuses] == ["s1", "s2"]
+        assert statuses[0]["runtimeStatus"] == "connected"
+        assert statuses[1]["toolsError"] == "boom"

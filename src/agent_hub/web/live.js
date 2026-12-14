@@ -18,7 +18,6 @@ const TYPES = [
   'turn.trace',
   'turn.finished',
   'session.changed',
-  'agent.commands',
 ]
 
 // One rule for every reply that lands after an await: it writes only if its data is at least as

@@ -1726,6 +1726,148 @@ summary::-webkit-details-marker {
 #policy.on {
   color: var(--teal);
 }
+/* Slash commands in the conversation (L3 template A): the command of a /review prompt, a
+   compacted context as a divider, and the one-time results of /model and /mcp. */
+.sl-tok {
+  font: 600 12.5px ui-monospace, monospace;
+  color: var(--teal);
+}
+.turn.compact {
+  padding: 0;
+  border-bottom: 0;
+}
+.sl-compact {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+  padding: 6px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.sl-compact::before,
+.sl-compact::after {
+  content: '';
+  flex: 1;
+  min-width: 16px;
+  border-top: 1px dashed #cfdad6;
+}
+.sl-compact svg {
+  width: 13px;
+  height: 13px;
+  margin-right: -4px;
+  color: var(--teal);
+  flex-shrink: 0;
+}
+.sl-compact.bad,
+.sl-compact.bad svg {
+  color: #8a5100;
+}
+.sl-compact small {
+  font-size: 12px;
+}
+.sl-fb {
+  margin: 10px 0;
+  padding: 2px 6px 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fbfcfc;
+  overflow-wrap: anywhere;
+}
+.sl-fb .meta code {
+  font: 600 12.5px ui-monospace, monospace;
+  color: var(--ink);
+}
+.sl-fb .meta .sl-close {
+  opacity: 1;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+.sl-sum {
+  margin: 0 0 4px;
+}
+.sl-kv {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 14px;
+  margin: 4px 0 6px;
+  font-size: 13px;
+}
+.sl-kv dt {
+  color: var(--muted);
+}
+.sl-kv dd {
+  margin: 0;
+}
+.sl-kv code,
+.sl-models code,
+.sl-mcp code {
+  font: 12.5px ui-monospace, monospace;
+}
+.sl-models {
+  display: grid;
+  border-top: 1px solid #eff3f1;
+  margin-top: 4px;
+}
+.sl-models button {
+  display: grid;
+  grid-template-columns: 16px 9.5em minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 2px 6px;
+  border-radius: 0;
+  border-bottom: 1px solid #eff3f1;
+  font-weight: 400;
+  text-align: left;
+  font-size: 13px;
+  white-space: normal;
+}
+.sl-models button:hover,
+.sl-models button:focus-visible {
+  background: #f4faf7;
+}
+.sl-models button.on {
+  color: var(--teal);
+}
+.sl-models small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.sl-mark svg {
+  width: 13px;
+  height: 13px;
+}
+.sl-scroll {
+  overflow-x: auto;
+}
+.sl-mcp {
+  border-collapse: collapse;
+  font-size: 13px;
+  margin: 4px 0;
+}
+.sl-mcp td {
+  padding: 4px 14px 4px 0;
+  border-bottom: 1px solid #eff3f1;
+  vertical-align: middle;
+}
+.sl-mcp .error {
+  color: var(--red);
+}
+@media (max-width: 640px) {
+  .sl-fb .meta .sl-close {
+    width: 36px;
+    height: 36px;
+  }
+  .sl-models button {
+    grid-template-columns: 16px minmax(0, 1fr) auto;
+    min-height: 40px;
+  }
+  .sl-models button > span:not(.sl-mark) {
+    display: none;
+  }
+}
 /* Slash commands (L3 template A): one column above the draft, as wide as the composer; a
    filled-in command turns it into one line of usage. */
 .sl-pop {

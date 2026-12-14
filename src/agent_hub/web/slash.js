@@ -1,7 +1,7 @@
 // The slash command list above the composer (L3 template A). It shows what the page hands it:
-// the shown agent's command snapshot as the server sent it (L3 contract §4: `commands`,
-// `skills_loaded`, `unsupported_commands`), the agent's backend, and whether a request for the
-// snapshot is out or failed. The server decides on send what a command is; the list only helps
+// the shown agent's commands as agent/commands sent them (L3 contract §4.1: `commands`,
+// `unsupported_commands`), the agent's backend, and whether a request for them is out or
+// failed. The server decides on send what a command is; the list only helps
 // to write one. Typing `/` opens it; ↑↓ pick, Enter or Tab fill the command in, Esc closes.
 import { esc, icon } from './shared.js'
 
@@ -56,12 +56,10 @@ function match(list, q) {
   return [...found.filter((c) => c.available), ...found.filter((c) => !c.available)]
 }
 const same = (c, name) => c.name.toLowerCase() === name.toLowerCase()
-// Codex refuses its own commands that the console does not run (`unsupported_commands`). Say
-// so before sending only once the skills are known: a skill of the same name runs instead.
+// Codex refuses its own commands that the console does not run (`unsupported_commands`, ASCII
+// names in any case). Say so before sending, once the list is known.
 const refused = (snap, name) =>
-  snap?.skills_loaded === true &&
-  (snap.unsupported_commands || []).includes(name) &&
-  !(snap.commands || []).some((c) => c.available && same(c, name))
+  /^[\x21-\x7e]+$/.test(name) && (snap?.unsupported_commands || []).includes(name.toLowerCase())
 
 export function slashMenu({ draft, pop, need, write }) {
   let data = { backend: null, snapshot: null, loading: false, error: null }
@@ -79,11 +77,9 @@ export function slashMenu({ draft, pop, need, write }) {
     `<div class="a-opt${i === index ? ' on' : ''}${nope === c.name ? ' sl-nope' : ''}" id="slash-${i}" role="option" aria-selected="${i === index}" aria-disabled="${!c.available}" data-i="${i}" title="${esc(c.description)}">
 <span class="sl-ico">${iconOf(c)}</span><span class="sl-name">/${esc(c.name)}</span>
 <span class="a-desc">${c.available ? `${esc(c.description)}${c.argument_hint ? `<code>${esc(c.argument_hint)}</code>` : ''}` : why(c)}</span>${c.source === 'codex_builtin' ? '' : tag(c)}</div>`
-  // A request that failed, or Codex skills still loading, show under the list.
-  function status() {
-    if (data.error) return `<div class="a-load bad">${icon('alert')}<span>读取失败：${esc(data.error)}</span>${RETRY}</div>`
-    return data.snapshot.skills_loaded === false ? loading('正在读取技能…') : ''
-  }
+  // A refresh that failed shows under the list it could not replace.
+  const status = () =>
+    data.error ? `<div class="a-load bad">${icon('alert')}<span>读取失败：${esc(data.error)}</span>${RETRY}</div>` : ''
   function foot() {
     const from = data.backend === 'agy' ? '列表由 AGY CLI 提供，未列出的 /命令也会原样发送' : 'Codex 内置命令与技能'
     return `<div class="a-foot">${KEYS}<span class="a-src">${from}</span>${CLOSE}</div>`

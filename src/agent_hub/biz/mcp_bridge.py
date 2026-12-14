@@ -380,7 +380,7 @@ def mcp_bridge_server(
 
     @server.tool()
     async def agent(op: AgentOp, backend: Engine, params: Object | None = None) -> CallToolResult:
-        """Run a task or create, send, wait, cancel and inspect project agents. Use permissions to narrow tools."""
+        r"""Run, create, send, wait, cancel and inspect project agents; use permissions to narrow tools. For Codex, a prompt starting with /cmd invokes /compact, /review, /new, /fork, /undo, /model, /mcp, /rename, or enabled skills (unsupported native commands error); everything else and AGY prompts are sent verbatim. To force literal text in JSON, write "\\/status"."""
         return await forward("agent", op, backend, params)
 
     @server.tool()

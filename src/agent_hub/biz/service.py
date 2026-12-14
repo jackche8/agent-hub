@@ -128,7 +128,17 @@ _DRAIN_ALLOWED: frozenset[tuple[str, str]] = frozenset(
         ("hub", "help"),
     }
 )
-Prompt = Annotated[str, StringConstraints(min_length=1, max_length=500000, pattern=r"\S")]
+Prompt = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=500000, pattern=r"\S"),
+    Field(
+        description=(
+            "For Codex, a leading /cmd invokes /compact, /review, /new, /fork, /undo, /model, "
+            "/mcp, /rename, or enabled skills (unsupported native commands error); everything else "
+            r'and AGY prompts are sent verbatim. To force literal text in JSON, write "\\/status".'
+        )
+    ),
+]
 Timeout = Annotated[float, Field(gt=0, le=3600, allow_inf_nan=False)]
 type Source = Literal["mcp", "console"]
 _SOURCE: ContextVar[Source | None] = ContextVar("hub_source", default=None)

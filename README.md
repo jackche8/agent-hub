@@ -87,7 +87,7 @@ AGY 1.5.30 可能绕过私有配置中的 disabled 同名占位，直接启动�
 
 | 工具 | 动作 |
 | --- | --- |
-| agent | list、get、create、run、send、wait、messages、cancel、close、reopen、delete |
+| agent | list、get、commands、create、run、send、wait、messages、cancel、close、reopen、delete |
 | session | list、create、switch、compact、rollback |
 | mcp | catalog、tools、status、restrict |
 | hub | status、models、usage、settings、preset_list、preset_create、preset_update、preset_delete、preset_import |
@@ -132,6 +132,25 @@ AGY 有两种不同的压缩机制，请勿混淆：
 - **原生上下文压缩 ACP `/compact`（`session.compact`）**：在运行中的 ACP 会话内压缩上下文。在当前实测版本（AGY 1.5.30）下，通过 `--agent` 启动的自定义角色命令列表不含 `compact`，结构化 `session.compact` 会显式返回 `COMPACT_UNAVAILABLE`；但当上下文达到上限时，AGY 底层仍会自动触发 `CHECKPOINT` 压缩（AGY 1.5.30 实测观测约 500K token）。
 
 网页打开时查询额度，每 30 分钟和按下刷新时重新查询。失败时该后端只显示错误。展开额度可查看各周期用量。
+
+## 斜杠命令
+
+网页输入框与 MCP `agent.send` 共用单段 `/cmd` 解析器（多级路径如 `/usr/bin/x` 不会误触发）。
+
+- **Codex 支持的 8 个命令**（`agent.run` 仅允许 `/review` 与 skills）：
+  - `/compact`：压缩当前会话的上下文。
+  - `/review [--base <分支> | --commit <sha> [标题] | <说明>]`：发起代码审查回合（默认审查未提交改动）。
+  - `/new [标题]`：新建空白会话并切换过去。
+  - `/fork [标题]`：从当前会话分叉出新会话，已有历史以只读形式保留。
+  - `/undo [N]`：撤销最近第 `N` 轮（默认 `1`），将原文放回输入框。
+  - `/model [<模型> [强度]]`：查看当前配置与可用列表，或切换下一回合生效的模型与推理强度。
+  - `/mcp [服务]`：查询当前 Agent 挂载的 MCP 服务与实时可用工具。
+  - `/rename <标题>`：重命名当前会话并同步至 Codex 线程。
+- **Skills**：输入 `/<skill> [参数]`，派发时在当前 Codex 进程上实时查询 `skills/list`，命中已启用的 skill 即结构化调用并原样透传参数；未命中、已禁用或查询失败则按原文发送。
+- **不支持的原生命令**：Codex CLI 另有 64 项无对应 RPC 的原生命令，输入时直接返回 `400 UNSUPPORTED_COMMAND`（不发给模型、不扣额度），并列出支持的命令及转义写法。
+- **AGY**：不解析、不拦截，所有 `/cmd` 与 `\/...` 均原样交给 AGY CLI 处理；弹窗命令列表来自其 `available_commands_update`。
+- **转义写法**：需强制按普通文本发送时，在控制台加反斜杠写成 `\/status`，在 MCP JSON 中写成 `"\\/status"`。
+- **升级 Codex 后更新 64 项名单**：从新版 `codex` 二进制的命令表（`.data.rel.ro` 与 `SlashCommand::from_str` 别名表）或源码重新提取全部主命令与别名，排除 Hub 支持的 8 项后同步更新 `src/agent_hub/biz/slash.py` 中的 `CODEX_UNSUPPORTED_COMMANDS_VERSION`、`CODEX_UNSUPPORTED_PRIMARY_COMMANDS`、`CODEX_UNSUPPORTED_ALIASES` 及对应单测。
 
 ## 开发与发布
 

@@ -908,6 +908,7 @@ main.busy :is(.tools-r, #banner, #thread, #bottom) {
   padding: 0 6px;
   border-radius: 6px;
   max-width: 160px;
+  text-overflow: ellipsis;
 }
 .banner {
   display: flex;
@@ -1983,8 +1984,11 @@ summary::-webkit-details-marker {
   color: #8a9794;
   margin-left: 6px;
 }
+/* The picked row shows its whole description, wrapped as the list needs: a CLI's text comes
+   as written, long words and runs of spaces included. */
 .a-opt.on .a-desc {
   white-space: normal;
+  overflow-wrap: anywhere;
 }
 .a-load {
   display: flex;
@@ -2039,10 +2043,12 @@ summary::-webkit-details-marker {
   gap: 8px;
   min-height: 30px;
 }
+/* The usage keeps the spaces of the argument hint, which may matter to the CLI. */
 .a-sig-head code {
   font: 12.5px ui-monospace, monospace;
   color: var(--muted);
   min-width: 0;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 .a-sig-head code b {
@@ -2055,6 +2061,7 @@ summary::-webkit-details-marker {
   margin: 2px 0 2px 26px;
   font-size: 12.5px;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .a-sig-note.off {
   color: #8a5100;

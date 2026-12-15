@@ -356,7 +356,7 @@ function resultHTML(r) {
   const name = `/${r.command}${r.args ? ' ' + r.args : ''}`
   return `<section class="sl-fb" data-part="result:${r.id}" aria-label="${esc(name)} 的结果">
 <div class="meta"><span class="sl-ico">${icon(r.command === 'mcp' ? 'plug' : 'sliders')}</span><b><code>${esc(name)}</code></b><small>仅本次显示</small>
-${button('dismiss', '', 'close', 'icon sl-close', `data-id="${r.id}" aria-label="关闭这条结果" title="关闭这条结果"`)}</div>
+${button('dropResult', '', 'close', 'icon sl-close', `data-id="${r.id}" aria-label="关闭这条结果" title="关闭这条结果"`)}</div>
 ${r.command === 'model' ? modelHTML(r.data, r.summary) : mcpHTML(r.data, r.summary)}</section>`
 }
 const nearBottom = () => thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120
@@ -1592,7 +1592,7 @@ const actions = {
   },
   stop: () => (navigating ? null : invoke('agent/cancel')),
   newSession: () => changeSession(),
-  dismiss: ({ id }) => {
+  dropResult: ({ id }) => {
     results = results.filter((r) => r.id !== id)
     renderTurns(state.turns)
     draft.focus()

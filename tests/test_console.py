@@ -4489,3 +4489,41 @@ async def test_notice_leaves_the_draft_free(fake_codex, page, paths, console):
         await page.locator("#send").click(timeout=2000)
         await expect(toast).to_have_text("已将会话重命名为「结算页复查」")
         assert await page.evaluate(NOTICE_CLEAR)
+
+
+async def test_drawer_closes(page, console):
+    """The drawer closes from its close button, its cancel button and a click on the backdrop.
+    A press that starts inside the drawer and ends on the backdrop (selecting text) keeps it."""
+    api = await api_for(page, console)
+    await api("agent/create", name="Closer")
+    await page.set_viewport_size({"width": 1280, "height": 720})
+    await page.goto(console)
+    await expect(page.locator("#chatbar .who b")).to_have_text("Closer")
+    drawer = page.locator("#drawer")
+    details = page.locator("#chatbar [data-action=details]")
+
+    await details.click()
+    await expect(drawer).to_be_visible()
+    await drawer.locator(".drawer-header [data-action=dismiss]").click()
+    await expect(drawer).to_be_hidden()
+
+    await details.click()
+    await expect(drawer).to_be_visible()
+    await page.mouse.click(100, 300)
+    await expect(drawer).to_be_hidden()
+
+    await details.click()
+    await expect(drawer).to_be_visible()
+    box = await drawer.bounding_box()
+    await page.mouse.move(box["x"] + 40, 300)
+    await page.mouse.down()
+    await page.mouse.move(100, 300)
+    await page.mouse.up()
+    await expect(drawer).to_be_visible()
+    await page.keyboard.press("Escape")
+    await expect(drawer).to_be_hidden()
+
+    await page.locator('.rail-head [data-action="settings"]').click()
+    await expect(page.locator("#heading")).to_have_text("全局设置")
+    await page.locator('#actions [data-action="dismiss"]').click()
+    await expect(drawer).to_be_hidden()

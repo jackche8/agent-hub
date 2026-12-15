@@ -63,6 +63,13 @@ export function drawers(
 ) {
   const dialog = $('#drawer'),
     panel = $('#panel')
+  // A click on the backdrop closes the drawer. The drawer fills its box, so only the backdrop
+  // targets the dialog itself; a drag that starts inside (selecting text) does not count.
+  let downOnBackdrop = false
+  dialog.addEventListener('pointerdown', (e) => (downOnBackdrop = e.target === dialog))
+  dialog.addEventListener('click', (e) => {
+    if (downOnBackdrop && e.target === dialog) dialog.close()
+  })
   let save,
     presets = [],
     shown = null, // The newest view: the only one that may open, act or take a reply.

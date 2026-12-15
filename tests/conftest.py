@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_hub.logic.backends.agy import LOGIN_MARKER
 from agent_hub.logic.common import Paths
 
 MYAI = Path(os.environ.get("MYAI_APP_ROOT", "/data/projects/MYAI")).resolve()
@@ -24,6 +25,9 @@ CODEX = Path(os.getenv("CODEX_HOME", ORIGINAL_HOME / ".codex"))
 def isolated(tmp_path, monkeypatch, request):
     home = tmp_path / "home"
     home.mkdir()
+    # Real AGY runs use the system login: its keyring token is chosen by this marker. Read only.
+    (home / LOGIN_MARKER).parent.mkdir()
+    (home / LOGIN_MARKER).symlink_to(ORIGINAL_HOME / LOGIN_MARKER)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("MYAI_APP_ROOT", str(tmp_path / "projects/MYAI"))
     monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))

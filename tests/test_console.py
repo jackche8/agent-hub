@@ -1356,7 +1356,8 @@ class Worker:
         self.store.finish(tid, status, **parts)
         r = self.row(tid)
         end = {"finished_at": r["finished_at"], "last_finished_at": r["finished_at"]}
-        rest = {"usage": None, "workspace_changed": None, "workspace_note": None}
+        usage = json.loads(r["usage"] or "null")
+        rest = {"usage": usage, "workspace_changed": None, "workspace_note": None}
         error = json.loads(r["error"] or "null")
         await self.turn(
             "turn.finished", tid, status=status, answer=r["answer"], error=error, **rest, **end
@@ -1386,10 +1387,10 @@ class Worker:
         await self.relay.event("session.changed", project_key=self.key, **info)
 
 
-def finished(store, aid, prompt, answer="", *, ago=None, trace=None, source="console"):
+def finished(store, aid, prompt, answer="", *, ago=None, trace=None, source="console", usage=None):
     with store.write():
         tid = store.reserve(aid, prompt, "send", source=source)
-    store.finish(tid, "completed", answer=answer, trace=trace or [])
+    store.finish(tid, "completed", answer=answer, trace=trace or [], usage=usage)
     if ago is not None:
         stamp = (datetime.now(UTC) - timedelta(seconds=ago)).isoformat()
         store.db.execute("UPDATE turns SET finished_at=? WHERE turn_id=?", (stamp, tid))
@@ -2917,6 +2918,93 @@ async def test_idle_is_quiet(page, paths, console, relay):
         await card.click()
         await expect(page.locator(f'.turn[data-turn="{ids[0]}"] .tl-row')).to_have_count(1)
         assert len(asked) == 2
+    finally:
+        store.close()
+
+
+async def test_context_use(page, paths, console, relay):
+    """The session bar shows how full the context is, from the newest turn that reports
+    {used, size}: the share, used / size, and the exact counts on hover. A turn that ends
+    replaces it, switching agents follows the agent, and a usage without a size shows nothing.
+    On a phone the share stays and the bar does not overflow."""
+    api = await api_for(page, console)
+    other = (await api("agent/create", name="Fresh"))["agent_id"]
+    aid = (await api("agent/create", name="Ctx"))["agent_id"]
+    work = Worker(store := Sessions(paths), await relay.start(script=True))
+
+    def agent(name):
+        name = page.locator(".name", has_text=re.compile(f"^{name}$"))
+        return page.locator("#agents .agent").filter(has=name)
+
+    ctx, share, of = page.locator("#ctx"), page.locator("#ctx b"), page.locator("#ctx .of")
+    wide = {"width": 1280, "height": 640}
+
+    async def both(name):
+        """Desktop, a narrow window, then phone: nothing in the bar overflows, and on the
+        phone the share stays without used / size."""
+        await shot(page, name + "-desktop")
+        for size, tag in ((760, "narrow"), (390, "phone")):
+            await page.set_viewport_size({"width": size, "height": 720})
+            if size == 390 and await ctx.is_visible():
+                await expect(of).to_be_hidden()
+            bar = page.locator("#chatbar")
+            assert await bar.evaluate("b => b.scrollWidth <= b.clientWidth")
+            await shot(page, f"{name}-{tag}")
+        await page.set_viewport_size(wide)
+
+    try:
+        finished(store, other, "旧的一轮", "回复", ago=3600)
+        finished(store, aid, "第一轮", "回复", usage={"used": 392294, "size": 1048576})
+        # A turn without usage leaves the newest usage before it in place.
+        finished(store, aid, "第二轮", "回复")
+        await page.set_viewport_size(wide)
+        await page.goto(console)
+        await expect(page.locator("#chatbar .who b")).to_have_text("Ctx")
+        await expect(share).to_have_text("37%")
+        await expect(of).to_have_text("· 392k / 1M")
+        await expect(ctx).to_have_attribute("title", "上下文已用 392,294 / 1,048,576 tokens（37%）")
+        await expect(ctx).to_have_attribute("aria-valuenow", "37")
+        await expect(ctx).to_have_class(re.compile(r"^ctx\s*$"))
+        await both("ctx-normal")
+
+        # The turn's end brings its usage, ahead of the agent's own update.
+        tid = await work.start(aid, "第三轮", source="console")
+        await expect(share).to_have_text("37%")
+        usage = {"used": 204000, "size": 272000}
+        store.finish(tid, "completed", answer="回复", usage=usage)
+        end = {"error": None, "workspace_changed": None, "workspace_note": None}
+        at = work.row(tid)["finished_at"]
+        await work.turn(
+            "turn.finished",
+            tid,
+            status="completed",
+            answer="回复",
+            usage=usage,
+            finished_at=at,
+            **end,
+        )
+        await expect(share).to_have_text("75%")
+        await work.agent(aid)
+        await expect(of).to_have_text("· 204k / 272k")
+        await expect(ctx).to_have_class("ctx warn")
+        await both("ctx-warn")
+
+        await work.done(aid, "第四轮", "回复", usage={"used": 964690, "size": 1048576})
+        await expect(share).to_have_text("92%")
+        await expect(of).to_have_text("· 965k / 1M")
+        await expect(ctx).to_have_class("ctx danger")
+        await both("ctx-danger")
+
+        # Another agent shows its own sessions: none of its turns reports usage.
+        await agent("Fresh").click()
+        await expect(page.locator("#chatbar .who b")).to_have_text("Fresh")
+        await expect(ctx).to_be_hidden()
+        await both("ctx-none")
+        await agent("Ctx").click()
+        await expect(share).to_have_text("92%")
+
+        await work.done(aid, "第五轮", "回复", usage={"used": 5000})
+        await expect(ctx).to_be_hidden()
     finally:
         store.close()
 

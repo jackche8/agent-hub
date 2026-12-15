@@ -198,11 +198,12 @@ function header(sessions) {
     `${menu()}<div class="where">${place()}<span class="slash">/</span>
     <span class="who">${logo(a.backend)}<b title="${esc(a.name)}">${esc(a.name)}</b><span class="st">${dot(a.status)}${esc(labels[a.status] || a.status)}</span></span>
     <span class="md">${title(a.backend)} · ${esc(a.model || '默认模型')}</span></div>
-    <div class="tools-r"><select id="session" aria-label="选择会话" ${running ? 'disabled' : ''}>${sessions.items.map((s) => option(s.session_id, s.title === 'New session' ? '新会话' : s.title, state.session)).join('')}</select>
+    <div class="tools-r"><span id="ctx" class="ctx" role="meter" aria-label="上下文占用" aria-valuemin="0" aria-valuemax="100" hidden></span><select id="session" aria-label="选择会话" ${running ? 'disabled' : ''}>${sessions.items.map((s) => option(s.session_id, s.title === 'New session' ? '新会话' : s.title, state.session)).join('')}</select>
     ${button('newSession', '', 'plus', 'icon new', 'aria-label="新建会话" title="新建会话"')}
     ${button('details', '', 'sliders', 'icon details', 'aria-label="Agent 详情" title="Agent 详情"')}</div><span class="br"></span>`,
   )
   $('#session').onchange = () => guarded(() => changeSession($('#session').value))
+  renderContext()
   renderBanner()
   thread.classList.remove('stale')
   const send = $('#send')
@@ -220,6 +221,27 @@ function header(sessions) {
   draft.disabled = false
   draft.placeholder = phone() ? '输入消息…' : '输入消息，Enter 发送，Shift + Enter 换行'
   $('#bottom').hidden = false
+}
+// How full the session's context is, from the newest turn that reports usage: {used, size} in
+// tokens. A usage without a size has nothing to measure against, and nothing shows.
+const tokens = (n) => (n >= 999_500 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
+function renderContext() {
+  const el = $('#ctx')
+  if (!el) return
+  const u = state.turns.findLast((t) => t.usage)?.usage
+  el.hidden = !(u?.size > 0 && u.used >= 0)
+  if (el.hidden) return
+  const pct = Math.round((u.used / u.size) * 100)
+  const level = pct >= 90 ? 'danger' : pct >= 70 ? 'warn' : ''
+  const full = `${u.used.toLocaleString('en-US')} / ${u.size.toLocaleString('en-US')} tokens`
+  el.className = `ctx ${level}`
+  el.title = `上下文已用 ${full}（${pct}%）`
+  el.setAttribute('aria-valuenow', Math.min(pct, 100))
+  el.setAttribute('aria-valuetext', `${pct}%，已用 ${full}`)
+  put(
+    el,
+    `<span class="bar ${level}"><i style="width:${Math.min(pct, 100)}%"></i></span><b>${pct}%</b><span class="of">· ${tokens(u.used)} / ${tokens(u.size)}</span>`,
+  )
 }
 // Who sent the prompt. Older turns have no source and keep a neutral label.
 function sender(m) {
@@ -906,6 +928,7 @@ function applyConv(type, e) {
   } else if (type === 'turn.finished') {
     const { status, answer, usage, error, workspace_changed, workspace_note, finished_at } = e
     Object.assign(turn, { status, answer, usage, error, workspace_changed, workspace_note, finished_at }, undoable(e))
+    renderContext()
     if (turn.action === 'compact') return void syncConversation()
   }
   repaint(turn)

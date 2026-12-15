@@ -1519,6 +1519,7 @@ for raw in sys.stdin:
                 "rawOutput": False,
             }
         )
+        upd({"sessionUpdate": "usage_update", "used": 1200, "size": 1048576})
         if mode == "hang":
             continue
         if mode == "block_stdin":
@@ -1552,6 +1553,18 @@ for raw in sys.stdin:
             continue
         if mode == "hold":
             gate("finish")
+        last = {"totalTokens": 900, "inputTokens": 800, "cachedInputTokens": 0,
+                "outputTokens": 100, "reasoningOutputTokens": 0}
+        emit(
+            {
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": active_tid,
+                    "turnId": tid,
+                    "tokenUsage": {"last": last, "total": last, "modelContextWindow": 272000},
+                },
+            }
+        )
         completed_msg = {
             "method": "turn/completed",
             "params": {
@@ -1627,6 +1640,7 @@ async def test_runner_real_chain_r2_1_agy_zero_window_and_codex_auth_version(
         d1 = await runner.dispatch_turn(key, store, aid, "warm", "send")
         r1 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d1["turn_id"], 3.0), 3.5)
         assert r1["status"] == "completed" and r1["answer"] == "A😀B"
+        assert store.turn(aid, d1["turn_id"])["usage"] == {"used": 1200, "size": 1048576}
 
         cli = runner.pooled_for(key).rpc  # type: ignore[union-attr]
         prev_seq = cli._seq
@@ -1687,6 +1701,7 @@ async def test_runner_real_chain_r2_1_agy_zero_window_and_codex_auth_version(
         (gate_codex / "open-ok").touch()
         await asyncio.wait_for(h1.done_event.wait(), 3.0)
         assert store_c.turn(aid_c, d1["turn_id"])["status"] == "completed"
+        assert store_c.turn(aid_c, d1["turn_id"])["usage"] == {"used": 900, "size": 272000}
 
         lines = (gate_codex / "cli.log").read_text(encoding="utf-8").splitlines()
         assert "turn/start A" not in lines

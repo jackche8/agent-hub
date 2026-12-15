@@ -409,7 +409,11 @@ class Turn:
             self.item(params["item"])
             return None, self._emit_ops()
         if method == "thread/tokenUsage/updated":
-            self.usage = params["tokenUsage"].get("last")
+            # Context occupancy: the last request's tokens against the model window when known.
+            tokens = params["tokenUsage"]
+            self.usage = {"used": tokens["last"]["totalTokens"]}
+            if tokens.get("modelContextWindow") is not None:
+                self.usage["size"] = tokens["modelContextWindow"]
             return None, []
         if method == "error" and not params.get("willRetry"):
             self.error = str((params.get("error") or {}).get("message") or "")

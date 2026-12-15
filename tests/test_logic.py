@@ -720,6 +720,54 @@ async def test_deny_write_workspace_detection(paths, tmp_path, monkeypatch):
         assert old_turn["workspace_note"] is None
 
 
+def test_turn_usage_contract_and_legacy_migration(paths):
+    """Turn usage is {"used", "size"}; stored Codex token breakdowns migrate once on open."""
+    from agent_hub.logic.backends.agy import project_events
+    from agent_hub.logic.backends.codex import Turn
+
+    last = {
+        "totalTokens": 900,
+        "inputTokens": 800,
+        "cachedInputTokens": 600,
+        "outputTokens": 100,
+        "reasoningOutputTokens": 40,
+    }
+
+    def codex_usage(window):
+        turn = Turn("thr-u", "turn-u")
+        tokens = {
+            "last": last,
+            "total": {**last, "totalTokens": 5000},
+            "modelContextWindow": window,
+        }
+        turn.apply_event(
+            {
+                "method": "thread/tokenUsage/updated",
+                "params": {"threadId": "thr-u", "turnId": "turn-u", "tokenUsage": tokens},
+            }
+        )
+        return turn.usage
+
+    assert codex_usage(272000) == {"used": 900, "size": 272000}
+    assert codex_usage(None) == {"used": 900}
+    update = {"sessionUpdate": "usage_update", "used": 392294, "size": 1048576, "inputTokens": 1}
+    assert project_events([update], "end_turn").usage == {"used": 392294, "size": 1048576}
+
+    # Rows written by the previous release keep the raw Codex breakdown.
+    with closing(Sessions(paths)) as store:
+        config = {"backend": "codex", "profile": {"name": "c"}, "deny_write": False}
+        aid = store.create("C", config)["agent_id"]
+        tids = []
+        for usage in ({**last, "cacheWriteInputTokens": 0}, {"used": 5, "size": 10}, None):
+            with store.write():
+                tid = store.reserve(aid, "hi", "send")
+            store.finish(tid, "completed", answer="ok", usage=usage)
+            tids.append(tid)
+    with closing(Sessions(paths)) as store:
+        got = [store.turn(aid, tid)["usage"] for tid in tids]
+        assert got == [{"used": 900}, {"used": 5, "size": 10}, None]
+
+
 async def test_create_warns_without_file_tools(paths, monkeypatch):
     with closing(Sessions(paths)) as store:
         service = Service(store)
@@ -2474,7 +2522,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
         {"sessionUpdate": "agent_message_chunk", "content": {"text": "hello "}},
     ]
     tail = {"sessionUpdate": "agent_message_chunk", "content": {"text": "world"}}
-    usage = {"sessionUpdate": "usage_update", "inputTokens": 10, "outputTokens": 5}
+    usage = {"sessionUpdate": "usage_update", "used": 15, "size": 1000}
     task = asyncio.create_task(agy.run_turn(cli, "sid-1", "hi", progress=record))
     await cli.prompt_started.wait()
     cli.push("other", {"sessionUpdate": "agent_message_chunk", "content": {"text": "NO"}})
@@ -2492,6 +2540,7 @@ async def test_agy_streaming_and_protocol_error_boundary(paths, monkeypatch):
     rel.set()
     result = await task
     assert result == project_events([*updates, tail, usage], "end_turn")
+    assert result.usage == {"used": 15, "size": 1000}
     assert cli.prompt_timeout is None  # #29: an AGY turn has no time limit
 
     # Pre-boundary HubError on consumer must NOT be suppressed.
@@ -2862,7 +2911,7 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
             progress("ABCD", t_done)
             progress("ABCD", t_done)
             await finish_gate.wait()
-            return Result("completed", "ABCDE", t_done, {"total": 10})
+            return Result("completed", "ABCDE", t_done, {"used": 10, "size": 100})
 
         mode_box["fn"] = do_stream
         dispatched = await service.agent_send("codex", aid, "hello", wait=False)
@@ -2891,7 +2940,7 @@ async def test_worker_throttle_lock_retry_and_partial_preservation(paths, monkey
         assert (
             done["status"] == "completed"
             and done["answer"] == "ABCDE"
-            and done["usage"] == {"total": 10}
+            and done["usage"] == {"used": 10, "size": 100}
         )
 
         # Late callback and direct store.progress (both full and answer-only) cannot overwrite finished turn.
@@ -3844,6 +3893,65 @@ async def test_agy_command_error_output_and_stderr_isolation(paths, monkeypatch)
         if pid_file.exists():
             with suppress(ValueError, ProcessLookupError, PermissionError):
                 os.killpg(int(pid_file.read_text().strip()), signal.SIGKILL)
+
+
+async def test_agy_spawns_follow_system_login_marker(paths, tmp_path, monkeypatch):
+    """Every agy spawn sees the system login marker through a link, so a terminal re-login is followed."""
+    import shlex
+    import sys
+
+    from agent_hub.logic.backends.agy import LOGIN_MARKER
+
+    fake_bin = paths.project.parent / "fake-agy-login"
+    fake_bin.mkdir()
+    # Like agy 1.5.31: the keyring login is used only when $HOME holds the unified-session marker.
+    driver = fake_bin / "driver.py"
+    driver.write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "if not (Path(os.environ['HOME']) / '.gemini/antigravity-unified-session').exists():\n"
+        "    sys.exit('Please sign in')\n"
+        "print('Gemini  Weekly Limit Remaining 80% resets soon')\n"
+    )
+    agy_exe = fake_bin / "agy"
+    agy_exe.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(driver))} "$@"\n'
+    )
+    agy_exe.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+
+    # An own system home: the conftest one links to the real marker, which must stay untouched.
+    monkeypatch.setenv("HOME", str(tmp_path / "system"))
+    system = Path.home() / LOGIN_MARKER
+    system.parent.mkdir(parents=True)
+    system.touch()
+    agy = Agy(paths, "catalog")
+    link = agy.home / LOGIN_MARKER
+    assert (await agy.usage())["buckets"][0]["windows"][0]["remaining_pct"] == 80
+    assert link.is_symlink() and link.readlink() == system
+
+    # A leftover regular file is replaced by the link; other profile files stay as they are.
+    link.unlink()
+    link.write_text("stale")
+    (link.parent / "keep.json").write_text("{}")
+    assert await agy.usage()
+    assert link.is_symlink() and link.readlink() == system
+    assert (link.parent / "keep.json").read_text() == "{}"
+
+    # Signing out and in again in the terminal is followed by the next spawn.
+    system.unlink()
+    with pytest.raises(HubError, match="Please sign in"):
+        await agy.usage()
+    system.touch()
+    assert await agy.usage()
+
+    # The ACP launch paths use the same HOME and link.
+    plan = compile_plan("agy", Settings(), Profile(name="t"), {})
+    for launch in (agy.connect, agy.connect_resident):
+        link.unlink()
+        rpc = launch(plan)
+        assert rpc.env["HOME"] == str(agy.home)
+        assert link.readlink() == system
 
 
 def _fold_projection_ops(ops):

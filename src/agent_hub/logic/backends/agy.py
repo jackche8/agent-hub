@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import tempfile
+import uuid
 from collections.abc import Callable
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ QUOTA = re.compile(
 MODEL = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\t+|\s{2,})(.+)$")
 COMMAND_TIMEOUT = 35  # models and usage only. Compaction runs until the CLI exits (#29).
 CANCEL_TIMEOUT = 3  # A CLI that stopped reading input is killed when the connection closes.
+LOGIN_MARKER = Path(".gemini/antigravity-unified-session")
 
 
 def parse_usage(raw: str) -> Object:
@@ -83,9 +85,7 @@ class _Projection:
                 return [DeltaOp(chunk)]
             return []
         if kind == "usage_update":
-            self.usage = {
-                key: u[key] for key in ("inputTokens", "outputTokens", "used", "size") if key in u
-            }
+            self.usage = {key: u[key] for key in ("used", "size") if key in u}
             return []
         if kind in ("tool_call", "tool_call_update"):
             tid = u.get("toolCallId")
@@ -186,9 +186,19 @@ class Agy(Backend):
         return p
 
     def env(self):
+        # The token lives in the system keyring, but agy picks the current unified login only
+        # when HOME holds this marker. Link the system one so every spawn follows its account.
+        home = self.home
+        link = home / LOGIN_MARKER
+        target = Path.home() / LOGIN_MARKER
+        if not link.is_symlink() or link.readlink() != target:
+            link.parent.mkdir(mode=0o700, exist_ok=True)
+            tmp = link.with_name(f".{link.name}.{uuid.uuid4().hex}")
+            tmp.symlink_to(target)
+            os.replace(tmp, link)
         return {
             **{k: v for k, v in os.environ.items() if not k.startswith("SSH_")},
-            "HOME": str(self.home),
+            "HOME": str(home),
             "AGENT_HUB_CHILD": "1",
         }
 

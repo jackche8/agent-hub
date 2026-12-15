@@ -910,6 +910,31 @@ main.busy :is(.tools-r, #banner, #thread, #bottom) {
   max-width: 160px;
   text-overflow: ellipsis;
 }
+/* Context use of the session: a thin bar, the share, then used / size; the title has the exact counts. */
+.ctx {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: 8px;
+  font: 11.5px ui-monospace, monospace;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: default;
+}
+.ctx .bar {
+  width: 36px;
+  margin: 0;
+}
+.ctx b {
+  font-weight: 600;
+  color: var(--ink);
+}
+.ctx.warn b {
+  color: #8a5100;
+}
+.ctx.danger b {
+  color: var(--red);
+}
 .banner {
   display: flex;
   align-items: center;
@@ -2492,8 +2517,15 @@ footer button {
   .where b {
     font-size: 15px;
   }
-  .tools-r .details {
+  .tools-r .details,
+  .ctx {
     order: 2;
+  }
+  .ctx {
+    margin-right: 2px;
+  }
+  .ctx .of {
+    display: none;
   }
   .br {
     display: block;

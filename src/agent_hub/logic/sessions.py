@@ -97,6 +97,8 @@ _TURN_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
 )
 # Codex turns once stored the raw token breakdown. Every turn usage is now {"used", "size"}.
 _LEGACY_USAGE = "json_extract(usage, '$.totalTokens') IS NOT NULL"
+# Prompt mode is global-only; strip legacy per-agent profile.mode once on open.
+_LEGACY_AGENT_MODE = "json_type(config, '$.profile.mode') IS NOT NULL"
 _TURN_COLS_NO_TRACE = (
     "turn_id, agent_id, session_id, action, prompt, status, answer, usage, "
     "error, workspace_changed, workspace_note, source, previous, native_turn, inherited, "
@@ -181,28 +183,36 @@ class Sessions(Store):
                 )
             }
             if not _SCHEMA_OBJECTS <= existing:
-                return True, False, [], False
+                return True, False, [], False, False
             agent_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(agents)")}
             turn_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(turns)")}
             legacy_usage = self.db.execute(
                 f"SELECT EXISTS(SELECT 1 FROM turns WHERE {_LEGACY_USAGE})"
+            ).fetchone()[0]
+            legacy_agent_mode = self.db.execute(
+                f"SELECT EXISTS(SELECT 1 FROM agents WHERE {_LEGACY_AGENT_MODE})"
             ).fetchone()[0]
             return (
                 False,
                 "source" in agent_cols,
                 [(col, col_def) for col, col_def in _TURN_MIGRATION_COLS if col not in turn_cols],
                 bool(legacy_usage),
+                bool(legacy_agent_mode),
             )
 
-        need_objects, has_agent_source, missing_turns, legacy_usage = pending()
-        if not (need_objects or has_agent_source or missing_turns or legacy_usage):
+        need_objects, has_agent_source, missing_turns, legacy_usage, legacy_agent_mode = pending()
+        if not (
+            need_objects or has_agent_source or missing_turns or legacy_usage or legacy_agent_mode
+        ):
             return
         with self.write():
-            need_objects, has_agent_source, missing_turns, legacy_usage = pending()
+            need_objects, has_agent_source, missing_turns, legacy_usage, legacy_agent_mode = (
+                pending()
+            )
             if need_objects:
                 for stmt in _SCHEMA_STMTS:
                     self.db.execute(stmt)
-                _, has_agent_source, missing_turns, legacy_usage = pending()
+                _, has_agent_source, missing_turns, legacy_usage, legacy_agent_mode = pending()
             if has_agent_source:
                 self.db.execute(
                     "INSERT OR IGNORE INTO agent_sources(agent_id, source) "
@@ -215,6 +225,11 @@ class Sessions(Store):
                 self.db.execute(
                     "UPDATE turns SET usage=json_object('used', json_extract(usage, '$.totalTokens'))"
                     f" WHERE {_LEGACY_USAGE}"
+                )
+            if legacy_agent_mode:
+                self.db.execute(
+                    "UPDATE agents SET config=json_remove(config, '$.profile.mode') "
+                    f"WHERE {_LEGACY_AGENT_MODE}"
                 )
 
     def recover(self):

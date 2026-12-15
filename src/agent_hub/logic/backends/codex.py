@@ -551,11 +551,19 @@ class Codex(Backend):
             self.atomic(profile / cache.name, cache.read_text())
         cwd = self.paths.project
         roots = {cwd, *[p for p in cwd.parents if (p / ".git").exists()]}
-        content = "".join(
+        # Disable Codex's background remote plugin sync so <skills_instructions> never races with
+        # turn/start or jumps across restarts; keep project roots untrusted (#37).
+        content = "[features]\nplugins = false\n" + "".join(
             f'[projects.{json.dumps(str(p), ensure_ascii=False)}]\ntrust_level = "untrusted"\n'
             for p in sorted(roots)
         )
-        self.atomic(profile / "config.toml", content)
+        cfg = profile / "config.toml"
+        try:
+            current = cfg.read_text(encoding="utf-8")
+        except (FileNotFoundError, UnicodeDecodeError):
+            current = None
+        if current != content:
+            self.atomic(cfg, content)
         return profile, version
 
     def _env_for(self, profile: Path) -> dict[str, str]:
@@ -602,14 +610,10 @@ class Codex(Backend):
         cli: Rpc | None = None,
         *,
         force_reload: bool = False,
-        extra_roots: tuple[str, ...] | list[str] | None = None,
-        configure_extra_roots: bool = True,
     ) -> list[Object]:
-        """Query Codex skills/list for this project (reusing cli or opening a short-lived Rpc)."""
+        """Query Codex skills/list (read-only on warm cli; sets extraRoots once on cold Rpc)."""
 
         async def _query(conn: Rpc) -> list[Object]:
-            if configure_extra_roots:
-                await self.set_extra_skill_roots(conn, extra_roots)
             response = await conn.request(
                 "skills/list",
                 {"cwds": [str(self.paths.project)], "forceReload": force_reload},
@@ -626,6 +630,7 @@ class Codex(Backend):
         if cli is not None:
             return await _query(cli)
         async with self.connect() as conn:
+            await self.set_extra_skill_roots(conn)
             return await _query(conn)
 
     def _parse_thread_response(
@@ -723,7 +728,8 @@ class Codex(Backend):
         *,
         bind_session: Callable[[str], None] | None = None,
     ) -> ThreadInfo:
-        """Open or resume a Codex thread on a resident process; binds session ID separately from turns."""
+        """Configure extra skill roots once, then open/resume a Codex thread on a resident process."""
+        await self.set_extra_skill_roots(cli)
         try:
             info = await self.thread(cli, plan, previous)
         except HubError as exc:

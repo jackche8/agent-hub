@@ -266,6 +266,8 @@ for raw in sys.stdin:
     m, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {{}}
     if m == "initialize":
         emit({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
+    elif m == "skills/extraRoots/set":
+        emit({{"jsonrpc": "2.0", "id": mid, "result": {{}}}})
     elif m == "thread/start":
         sb = SANDBOX.get(params.get("sandbox", "read-only"), "readOnly")
         emit({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": "th-live-1", "turns": []}}, "sandbox": {{"type": sb}}, "cwd": params.get("cwd", "")}}}})

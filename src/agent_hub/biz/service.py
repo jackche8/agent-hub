@@ -20,7 +20,6 @@ from ..logic.tool_policy import (
     SAFE,
     Effort,
     Label,
-    Mode,
     Permissions,
     Plan,
     Profile,
@@ -513,7 +512,6 @@ class Service:
         model: Label | None = None,
         effort: Effort | None = None,
         system_prompt: str | None = None,
-        mode: Mode | None = None,
         permissions: Permissions | None = None,
     ) -> tuple[Object, str | None]:
         preset = self.store.preset(preset_id) if preset_id else None
@@ -524,7 +522,6 @@ class Service:
         if model:
             profile.models[backend] = model
         profile.effort = effort or profile.effort
-        profile.mode = mode or profile.mode
         profile.permissions = narrow(profile.permissions, permissions or Permissions())
         config = {
             "backend": backend,
@@ -558,11 +555,10 @@ class Service:
         model: Label | None = None,
         effort: Effort | None = None,
         system_prompt: str | None = None,
-        mode: Mode | None = None,
         permissions: Permissions | None = None,
     ):
         created, _ = await self._create_agent(
-            backend, name, preset_id, model, effort, system_prompt, mode, permissions
+            backend, name, preset_id, model, effort, system_prompt, permissions
         )
         return created
 
@@ -637,7 +633,6 @@ class Service:
         model: Label | None = None,
         effort: Effort | None = None,
         system_prompt: str | None = None,
-        mode: Mode | None = None,
         permissions: Permissions | None = None,
         wait: bool = True,
         timeout_sec: Timeout = 120,
@@ -666,7 +661,7 @@ class Service:
                 payload = TurnDispatchPayload(skill_candidate=parsed)
 
         a, verified_digest = await self._create_agent(
-            backend, name, preset_id, model, effort, system_prompt, mode, permissions
+            backend, name, preset_id, model, effort, system_prompt, permissions
         )
         turn = await self._dispatch_send(
             a["agent_id"],
@@ -1315,13 +1310,7 @@ class Service:
         return {"presets": self.store.presets()}
 
     def _validate_preset_prompt(self, backend: Engine, profile: Profile):
-        settings = self.store.settings()
-        validate_prompt(
-            backend,
-            profile.system_prompt,
-            mode=profile.mode or settings.mode,
-            mcp_only=settings.mcp_only,
-        )
+        validate_prompt(backend, profile.system_prompt)
 
     async def hub_preset_create(self, backend: Engine, profile: Profile):
         self._validate_preset_prompt(backend, profile)

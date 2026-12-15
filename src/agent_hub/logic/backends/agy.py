@@ -23,7 +23,7 @@ from ..subproc import (
     spawn_async,
     track_cleanup,
 )
-from ..tool_policy import AGY_BASE_PROMPT, Plan, agy_prompt
+from ..tool_policy import AGY_BASE_PROMPT, BUILTINS, Plan
 from .base import Backend, DeltaOp, ProjectionOp, Result, TraceSpliceOp, describe, trace_id
 from .rpc import Rpc
 
@@ -35,6 +35,51 @@ MODEL = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\t+|\s{2,})(.+)$")
 COMMAND_TIMEOUT = 35  # models and usage only. Compaction runs until the CLI exits (#29).
 CANCEL_TIMEOUT = 3  # A CLI that stopped reading input is killed when the connection closes.
 LOGIN_MARKER = Path(".gemini/antigravity-unified-session")
+USER_SETTINGS = Path(".gemini/antigravity-cli/settings.json")
+# AGY native_swarm exposes shortened tool names to the model/PreToolUse while
+# executor_metadata and custom agent `tools:` use the component names.
+_HOOK_ALIASES: dict[str, tuple[str, ...]] = {
+    "swarm_manage": ("swarm",),
+    "swarm_post_message": ("post_message",),
+    "swarm_read_board": ("read_board",),
+}
+
+
+def _user_default_model() -> str | None:
+    path = Path.home() / USER_SETTINGS
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    model = data.get("model") if isinstance(data, dict) else None
+    return model.strip() if isinstance(model, str) and model.strip() else None
+
+
+def _match_model_id(entries: list[tuple[str, str]], configured: str | None) -> str | None:
+    if not configured:
+        return None
+    for model_id, label in entries:
+        if configured in (model_id, label):
+            return model_id
+    lowered = configured.casefold()
+    for model_id, label in entries:
+        if lowered in (model_id.casefold(), label.casefold()):
+            return model_id
+    return None
+
+
+def _denied_builtins(plan: Plan) -> list[str]:
+    return sorted(set(BUILTINS["agy"]) - set(plan.native))
+
+
+def _deny_hook(denied: list[str]) -> str:
+    names = sorted({n for tool in denied for n in (tool, *_HOOK_ALIASES.get(tool, ()))})
+    matcher = f"^({'|'.join(re.escape(n) for n in names)})$"
+    deny = {"command": """printf '%s' '{"decision":"deny","reason":"HUB_TOOL_DENIED"}'"""}
+    return json.dumps(
+        {"hub-tool-guard": {"PreToolUse": [{"matcher": matcher, "hooks": [deny]}]}},
+        sort_keys=True,
+    )
 
 
 def parse_usage(raw: str) -> Object:
@@ -151,9 +196,7 @@ def project_events(updates: list[Object], stop: str) -> Result:
     return projection.result(stop)
 
 
-def render_agent(name: str, plan: Plan):
-    exclude = plan.mcp_only or plan.mode == "replace"
-    prompt = agy_prompt(plan.prompt, mode=plan.mode, mcp_only=plan.mcp_only)
+def render_agent(name: str, plan: Plan, *, has_guard: bool = False):
     return "\n".join(
         [
             "---",
@@ -162,13 +205,13 @@ def render_agent(name: str, plan: Plan):
             "hidden: true",
             "mainAgent: true",
             "subagent: false",
-            f"excludeDefaultComponents: {str(exclude).lower()}",
+            "excludeDefaultComponents: true",
             "inheritCustomizations: false",
-            *(["hooks: [./hub-guard.json]"] if plan.mcp_only else []),
+            *(["hooks: [./hub-guard.json]"] if has_guard else []),
             f"inheritMcp: {str(bool(plan.servers)).lower()}",
             f"tools: [{', '.join(plan.native)}]",
             "---",
-            prompt or AGY_BASE_PROMPT,
+            plan.prompt or AGY_BASE_PROMPT,
             "",
         ]
     )
@@ -250,14 +293,17 @@ class Agy(Backend):
         return parse_usage(await self.command("usage"))
 
     async def models(self):
-        models = []
-        for line in ANSI.sub("", await self.command("models")).splitlines():
-            if m := MODEL.match(line.strip()):
-                models.append(
-                    {"id": m[1], "label": m[2], "is_default": m[1] == "gemini-4-neon-xhigh"}
-                )
-        if not models:
+        entries = [
+            (m[1], m[2])
+            for line in ANSI.sub("", await self.command("models")).splitlines()
+            if (m := MODEL.match(line.strip()))
+        ]
+        if not entries:
             raise HubError("MODELS", "agy models 未返回可用模型")
+        default_id = _match_model_id(entries, _user_default_model()) or entries[0][0]
+        models = [
+            {"id": mid, "label": label, "is_default": mid == default_id} for mid, label in entries
+        ]
         return {"models": models, "total": len(models)}
 
     def prepare_payload(self, plan: Plan) -> tuple[tuple[str, ...], dict[str, str]]:
@@ -281,17 +327,19 @@ class Agy(Backend):
                 payload[name] = spec
         files["config/mcp_config.json"] = json.dumps({"mcpServers": payload}, sort_keys=True)
         files["config/.migrated"] = ""
-        if plan.mcp_only:
-            # AGY injects manage_task even when omitted from the explicit tools list.
-            deny = {"command": """printf '%s' '{"decision":"deny","reason":"HUB_MCP_ONLY"}'"""}
-            guard = {"matcher": "^manage_task$", "hooks": [deny]}
-            files["config/agents/hub-guard.json"] = json.dumps(
-                {"hub-mcp-only": {"PreToolUse": [guard]}}, sort_keys=True
-            )
+        denied = _denied_builtins(plan)
         if plan.custom:
-            files[f"config/agents/{self.agent_id}.md"] = render_agent(self.agent_id, plan)
+            if denied:
+                # AGY injects manage_task even when omitted from the explicit tools list;
+                # guard all denied builtins in custom agents as defense-in-depth.
+                files["config/agents/hub-guard.json"] = _deny_hook(denied)
+            files[f"config/agents/{self.agent_id}.md"] = render_agent(
+                self.agent_id, plan, has_guard=bool(denied)
+            )
         else:
             files["GEMINI.md"] = plan.prompt
+            if denied:
+                files["config/hooks.json"] = _deny_hook(denied)
         argv = (
             "agy",
             "acp",
@@ -307,7 +355,7 @@ class Agy(Backend):
     def launch_config(self, plan: Plan, session_id: str | None) -> tuple:
         """Complete immutable comparison key covering argv, mcp_config, all filters, guards, prompt, model, session."""
         argv, files = self.prepare_payload(plan)
-        return (argv, tuple(sorted(files.items())), plan.model, session_id)
+        return (argv, tuple(sorted(files.items())), plan.model or _user_default_model(), session_id)
 
     def prepare(self, plan: Plan):
         profile = self.home / ".gemini"
@@ -325,12 +373,17 @@ class Agy(Backend):
             for stale in filters_dir.glob("*.json"):
                 if stale.name not in expected_filters:
                     stale.unlink(missing_ok=True)
-        if not plan.mcp_only:
-            (config / "agents" / "hub-guard.json").unlink(missing_ok=True)
+        denied = _denied_builtins(plan)
         if plan.custom:
             (profile / "GEMINI.md").unlink(missing_ok=True)
+            (config / "hooks.json").unlink(missing_ok=True)
+            if not denied:
+                (config / "agents" / "hub-guard.json").unlink(missing_ok=True)
         else:
             (config / "agents" / f"{self.agent_id}.md").unlink(missing_ok=True)
+            (config / "agents" / "hub-guard.json").unlink(missing_ok=True)
+            if not denied:
+                (config / "hooks.json").unlink(missing_ok=True)
         return profile
 
     def connect(self, plan):
@@ -373,8 +426,24 @@ class Agy(Backend):
         sid = returned or previous
         if not isinstance(sid, str) or not sid:
             raise HubError("SESSION_MISMATCH", "AGY 未返回预期的原生会话 ID")
-        if plan.model:
-            await cli.request("session/set_model", {"sessionId": sid, "modelId": plan.model})
+        target_model = plan.model
+        if not target_model:
+            models_info = result.get("models")
+            available = (
+                models_info.get("availableModels") if isinstance(models_info, dict) else None
+            )
+            if isinstance(available, list):
+                entries = [
+                    (m["modelId"], m.get("name") or "")
+                    for m in available
+                    if isinstance(m, dict) and isinstance(m.get("modelId"), str)
+                ]
+                matched = _match_model_id(entries, _user_default_model())
+                current = models_info.get("currentModelId")
+                if matched and matched != current:
+                    target_model = matched
+        if target_model:
+            await cli.request("session/set_model", {"sessionId": sid, "modelId": target_model})
         return sid
 
     async def open_session(self, cli: Rpc, plan: Plan, previous: str | None) -> str:

@@ -55,6 +55,14 @@ class Store:
                         id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, profile TEXT NOT NULL,
                         source TEXT NOT NULL, deny_write INTEGER NOT NULL
                     )""")
+                if self.db.execute(
+                    f"SELECT EXISTS(SELECT 1 FROM {db}.presets WHERE json_type(profile, '$.mode') IS NOT NULL)"
+                ).fetchone()[0]:
+                    with self.write():
+                        self.db.execute(
+                            f"UPDATE {db}.presets SET profile=json_remove(profile, '$.mode') "
+                            "WHERE json_type(profile, '$.mode') IS NOT NULL"
+                        )
                 self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.preset_baselines(
                         name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL
                     )""")
@@ -249,7 +257,7 @@ class Store:
                 if shared and not old:
                     profile = role_defaults(profile)
                 if old:
-                    keep = ("models", "mode", "permissions")
+                    keep = ("models", "permissions")
                     if shared:
                         keep += ("effort",)
                     profile = Profile.model_validate(

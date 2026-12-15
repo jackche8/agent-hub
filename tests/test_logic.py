@@ -72,7 +72,6 @@ def test_managed_roles(paths):
         custom = Profile(
             name="coder",
             system_prompt="Manual",
-            mode="replace",
             models={"agy": "chosen"},
             permissions=Permissions(mcp_servers=[]),
         )
@@ -86,7 +85,7 @@ def test_managed_roles(paths):
         store.sync_roles(accept_existing=True)
         assert store.preset(local["preset_id"]) == local
         assert store.preset(pid)["models"] == custom.models
-        assert store.preset(pid)["mode"] == "replace"
+        assert "mode" not in store.preset(pid)
         assert store.preset(pid)["permissions"] == custom.permissions.model_dump()
         (folder / "coder.md").write_text("New source")
         assert store.sync_roles() == (["coder"], [])
@@ -107,7 +106,6 @@ def test_global_role_store(paths):
         private = b.save(Profile(name="coder", system_prompt="private"))
         local = Profile(
             name="coder",
-            mode="replace",
             models={"codex": "chosen"},
             effort="max",
             permissions=Permissions(builtins={"agy": ["search_web"]}),
@@ -118,7 +116,7 @@ def test_global_role_store(paths):
         assert b.preset(private["preset_id"]) == private
         coder = b.preset(pid)
         assert coder["scope"] == "global" and coder["label"] == "编码员"
-        assert coder["mode"] == local.mode and coder["models"] == local.models
+        assert "mode" not in coder and coder["models"] == local.models
         assert coder["effort"] == "max"
         assert coder["permissions"] == local.permissions.model_dump()
         assert coder["system_prompt"] == "shared"
@@ -270,13 +268,18 @@ async def test_myai_real_cli_and_proxy(managed):
             )
     agy = Agy(managed, "agent-a")
     policy = compile_plan("agy", settings, profile, catalog, deny_write=True)
-    config = agy.prepare(policy) / "config"
-    front = (config / "agents/agent-a.md").read_text()
-    assert (
-        "inheritMcp: true" in front
-        and "run_command" not in front
-        and "invoke_subagent" not in front
-    )
+    assert not policy.custom
+    assert "--agent" not in agy.prepare_payload(policy)[0]
+    profile_dir = agy.prepare(policy)
+    config = profile_dir / "config"
+    assert (profile_dir / "GEMINI.md").read_text() == "only MCP"
+    assert not (config / "agents/agent-a.md").exists()
+    hooks = json.loads((config / "hooks.json").read_text())
+    matcher = hooks["hub-tool-guard"]["PreToolUse"][0]["matcher"]
+    import re
+
+    assert re.search(matcher, "run_command") and re.search(matcher, "invoke_subagent")
+    assert not re.search(matcher, "search_web")
     spec = json.loads((config / "mcp_config.json").read_text())["mcpServers"]["myai_tools"]
     names = await discover("myai_tools", spec)
     assert "fs_read" in names and "fs_write" not in names
@@ -348,17 +351,37 @@ def test_codex_visible_tools(paths):
 
 
 def test_no_delegation():
-    delegates = {"invoke_subagent", "define_subagent", "manage_subagents"}
+    delegates = {
+        "invoke_subagent",
+        "define_subagent",
+        "manage_subagents",
+        "swarm_manage",
+        "swarm_post_message",
+        "swarm_read_board",
+        "swarm_wait",
+    }
     for permissions, deny in (
         (Permissions(mcp_servers=[]), False),
         (Permissions(mcp_tools={"local": ["read"]}), False),
         (Permissions(builtins={"agy": ["invoke_subagent", "ask_question"]}), False),
         (Permissions(), True),
     ):
-        plan = compile_plan(
-            "agy", Settings(permissions=permissions), Profile(name="test"), {}, deny_write=deny
+        append_plan = compile_plan(
+            "agy",
+            Settings(mode="append", permissions=permissions),
+            Profile(name="test"),
+            {},
+            deny_write=deny,
         )
-        assert plan.custom and not delegates.intersection(plan.native)
+        assert not append_plan.custom and not delegates.intersection(append_plan.native)
+        replace_plan = compile_plan(
+            "agy",
+            Settings(mode="replace", permissions=permissions),
+            Profile(name="test"),
+            {},
+            deny_write=deny,
+        )
+        assert replace_plan.custom and not delegates.intersection(replace_plan.native)
 
 
 def test_codex_sandbox():
@@ -431,44 +454,54 @@ def test_project_reviewer_limit(paths):
 
 
 async def test_agy_rendered_prompt_utf8_limit(paths):
+    from agent_hub.logic.tool_policy import AGY_BASE_PROMPT
+
     catalog = {"myai_tools": {"command": "unused"}}
-    # Base prompt + "\n\n" is 34 UTF-8 bytes, leaving 23966 bytes for user text.
-    exact_3 = "测" * 7988 + "ab"
-    assert len(exact_3.encode()) == 23966
-    over_3 = "测" * 7989
-    assert len(over_3.encode()) == 23967
-    exact_4 = "😀" * 5991 + "ab"
-    assert len(exact_4.encode()) == 23966
-    over_4 = "😀" * 5992
-    assert len(over_4.encode()) == 23968
-    raw_24000 = "测" * 8000
-    assert len(raw_24000.encode()) == 24000
+    # Without agy_prompt() base-prompt prepending, every mode gets the full 24000 UTF-8 byte budget.
+    exact_3 = "测" * 8000
+    assert len(exact_3.encode()) == 24000
+    over_3 = "测" * 8001
+    assert len(over_3.encode()) == 24003
+    exact_4 = "😀" * 6000
+    assert len(exact_4.encode()) == 24000
+    over_4 = "😀" * 6001
+    assert len(over_4.encode()) == 24004
+    over_1 = exact_3 + "a"
+    assert len(over_1.encode()) == 24001
 
     append_only = Settings(mcp_only=True, mode="append")
+    replace_only = Settings(mcp_only=True, mode="replace")
     for text in (exact_3, exact_4):
-        plan = compile_plan("agy", append_only, Profile(name="t", system_prompt=text), catalog)
-        md = (Agy(paths, "ok").prepare(plan) / "config/agents/ok.md").read_text()
+        plan_append = compile_plan(
+            "agy", append_only, Profile(name="t", system_prompt=text), catalog
+        )
+        assert not plan_append.custom and plan_append.prompt == text
+        pdir = Agy(paths, "ok").prepare(plan_append)
+        assert (pdir / "GEMINI.md").read_text() == text
+        assert len((pdir / "GEMINI.md").read_text().encode()) == 24000
+        assert not (pdir / "config/agents/ok.md").exists()
+
+        plan_replace = compile_plan(
+            "agy", replace_only, Profile(name="t", system_prompt=text), catalog
+        )
+        assert plan_replace.custom and plan_replace.prompt == text
+        md = (Agy(paths, "ok").prepare(plan_replace) / "config/agents/ok.md").read_text()
         body = md.split("---\n", 2)[2].removesuffix("\n")
-        assert len(body.encode()) == 24000
+        assert body == text and len(body.encode()) == 24000
 
-    for text in (over_3, over_4, raw_24000):
-        with pytest.raises(HubError) as exc:
-            compile_plan("agy", append_only, Profile(name="t", system_prompt=text), catalog)
-        assert exc.value.code == "PROMPT_LIMIT"
+    # Empty prompt in append+mcp_only leaves GEMINI.md empty (official default agent keeps its own
+    # system prompt); empty prompt in replace+mcp_only still falls back to AGY_BASE_PROMPT.
+    empty_append = compile_plan("agy", append_only, Profile(name="t", system_prompt=""), catalog)
+    assert (Agy(paths, "empty").prepare(empty_append) / "GEMINI.md").read_text() == ""
+    empty_replace = compile_plan("agy", replace_only, Profile(name="t", system_prompt=""), catalog)
+    empty_md = (Agy(paths, "empty").prepare(empty_replace) / "config/agents/empty.md").read_text()
+    assert empty_md.split("---\n", 2)[2].removesuffix("\n") == AGY_BASE_PROMPT
 
-    # Replace mode and non-mcp_only append mode do not prepend the base prompt.
-    compile_plan(
-        "agy",
-        Settings(mcp_only=True, mode="replace"),
-        Profile(name="t", system_prompt=raw_24000),
-        catalog,
-    )
-    compile_plan(
-        "agy",
-        Settings(mcp_only=False, mode="append"),
-        Profile(name="t", system_prompt=raw_24000),
-        catalog,
-    )
+    for settings in (append_only, replace_only, Settings(mcp_only=False, mode="append")):
+        for text in (over_1, over_3, over_4):
+            with pytest.raises(HubError) as exc:
+                compile_plan("agy", settings, Profile(name="t", system_prompt=text), catalog)
+            assert exc.value.code == "PROMPT_LIMIT"
 
     # Rejected at agent_create before persisting an agent.
     (paths.project / ".mcp.json").write_text(json.dumps({"mcpServers": catalog}))
@@ -476,7 +509,7 @@ async def test_agy_rendered_prompt_utf8_limit(paths):
         store.configure(append_only)
         service = Service(store)
         with pytest.raises(HubError) as exc:
-            await service.agent_create("agy", system_prompt=raw_24000)
+            await service.agent_create("agy", system_prompt=over_1)
         assert exc.value.code == "PROMPT_LIMIT"
         assert not store.agents(True)
 
@@ -4719,6 +4752,8 @@ async def test_codex_resident_two_turns_separate_bind_and_launch_config(paths, m
                 "        emit({'id': mid, 'result': {'ok': True}})",
                 "    elif method == 'initialized':",
                 "        pass",
+                "    elif method == 'skills/extraRoots/set':",
+                "        emit({'id': mid, 'result': {}})",
                 "    elif method == 'thread/start':",
                 "        emit({'id': mid, 'result': {'thread': {'id': 'thr-res-1'}, 'sandbox': {'type': 'readOnly'}, 'cwd': params['cwd']}})",
                 "    elif method == 'thread/resume':",
@@ -4928,6 +4963,8 @@ async def test_rpc_exits_promptly_when_grandchild_holds_stdout(paths):
                 "        pass",
                 "    elif method == 'session/new':",
                 "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 's-hold'}})",
+                "    elif method == 'skills/extraRoots/set':",
+                "        emit({'id': mid, 'result': {}})",
                 "    elif method == 'thread/start':",
                 "        emit({'id': mid, 'result': {'thread': {'id': 'thr-hold'}, 'sandbox': {'type': 'readOnly'}, 'cwd': params['cwd']}})",
                 "    elif method in ('session/prompt', 'turn/start'):",
@@ -6313,6 +6350,8 @@ async def test_l3_1a_thread_info_unpacking_and_rewind(paths, monkeypatch):
                 "    mid, method, params = msg.get('id'), msg.get('method'), msg.get('params', {})",
                 "    if method == 'initialize':",
                 "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif method == 'skills/extraRoots/set':",
+                "        emit({'id': mid, 'result': {}})",
                 "    elif method == 'thread/start':",
                 "        eff = (params.get('config') or {}).get('model_reasoning_effort')",
                 "        emit({'id': mid, 'result': {",
@@ -6548,9 +6587,7 @@ async def test_l3_1a_codex_models_default_effort_skills_and_notifications(paths,
         resident=True,
     ) as cli:
         with cli.turn_sink() as sink:
-            warm_skills = await codex.skills_list(
-                cli, force_reload=False, configure_extra_roots=False
-            )
+            warm_skills = await codex.skills_list(cli, force_reload=False)
             assert len(warm_skills) == 1
             meta2 = json.loads(warm_skills[0]["description"])
             assert meta2 == {"roots": [], "force": False}
@@ -6824,3 +6861,177 @@ async def test_l3_2_codex_fork_rename_and_mcp_status_protocol(paths):
         assert [s["name"] for s in statuses] == ["s1", "s2"]
         assert statuses[0]["runtimeStatus"] == "connected"
         assert statuses[1]["toolsError"] == "boom"
+
+
+def test_codex_prepare_home_disables_plugins_and_keeps_untrusted(paths, monkeypatch):
+    import tomllib
+
+    from agent_hub.logic.backends.codex import Codex
+
+    fake_source = paths.directory / "fake-source-codex"
+    fake_source.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(fake_source))
+
+    # Create a nested git root inside paths.project to verify every ancestor git root is untrusted.
+    (paths.project / ".git").mkdir(exist_ok=True)
+    sub = paths.project / "nested" / "app"
+    sub.mkdir(parents=True, exist_ok=True)
+    from agent_hub.logic.common import Paths
+
+    sub_paths = Paths(project=sub, data=paths.data)
+    codex = Codex(sub_paths, "agt-cfg")
+
+    # Seed legacy config.toml without [features] plugins = false to verify migration.
+    profile_dir = sub_paths.directory / "codex"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = profile_dir / "config.toml"
+    cfg_path.write_text(f'[projects.{json.dumps(str(sub))}]\ntrust_level = "untrusted"\n')
+
+    profile, _ = codex.prepare_home()
+    assert profile == profile_dir
+    parsed = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    assert parsed["features"] == {"plugins": False}
+    assert parsed["projects"][str(sub)] == {"trust_level": "untrusted"}
+    assert parsed["projects"][str(paths.project)] == {"trust_level": "untrusted"}
+
+    # Second prepare_home with identical content does not needlessly replace config.toml inode.
+    stat_before = cfg_path.stat()
+    codex.prepare_home()
+    stat_after = cfg_path.stat()
+    assert (stat_after.st_ino, stat_after.st_mtime_ns) == (
+        stat_before.st_ino,
+        stat_before.st_mtime_ns,
+    )
+
+
+async def test_codex_extra_roots_configured_once_before_thread_and_warm_skills_list_readonly(
+    paths, monkeypatch
+):
+    import sys
+
+    from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.backends.rpc import Rpc
+    from agent_hub.logic.tool_policy import Plan
+
+    fake_home = paths.directory / "fake-home-er"
+    fake_codex_home = paths.directory / "fake-codex-er"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    fake_codex_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("CODEX_HOME", str(fake_codex_home))
+
+    log_file = paths.directory / "rpc_seq.jsonl"
+    driver = paths.project / "fake_codex_extra_roots_order.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "from pathlib import Path",
+                f"log_path = Path({str(log_file)!r})",
+                "mode = os.environ.get('FAKE_ER_MODE', 'ok')",
+                "seen_roots = []",
+                "def emit(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()",
+                "def record(m, p):",
+                "    with log_path.open('a', encoding='utf-8') as f:",
+                "        f.write(json.dumps({'pid': os.getpid(), 'method': m, 'params': p}) + '\\n')",
+                "for raw in sys.stdin:",
+                "    msg = json.loads(raw)",
+                "    mid, m, p = msg.get('id'), msg.get('method'), msg.get('params') or {}",
+                "    if m != 'initialized': record(m, p)",
+                "    if m == 'initialize':",
+                "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif m == 'skills/extraRoots/set':",
+                "        if mode == 'fail_er':",
+                "            emit({'id': mid, 'error': {'code': -32000, 'message': 'er failed'}})",
+                "        else:",
+                "            seen_roots = list(p.get('extraRoots', []))",
+                "            emit({'id': mid, 'result': {}})",
+                "    elif m in ('thread/start', 'thread/resume'):",
+                "        tid = p.get('threadId') or 'thr-er-1'",
+                "        emit({'id': mid, 'result': {",
+                "            'thread': {'id': tid, 'turns': []},",
+                "            'sandbox': {'type': 'readOnly'},",
+                "            'cwd': p['cwd'],",
+                "        }})",
+                "    elif m == 'skills/list':",
+                "        emit({'id': mid, 'result': {'data': [{'cwd': p['cwds'][0], 'errors': [], 'skills': [",
+                "            {'name': 'my-skill', 'description': json.dumps(seen_roots), 'path': '/s/SKILL.md', 'scope': 'user', 'enabled': True}",
+                "        ]}]}})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    codex = Codex(paths, "agt-er")
+    expected_roots = list(codex.extra_skill_roots())
+    profile, _ = codex.prepare_home()
+    env = codex._env_for(profile)
+    plan = Plan(
+        backend="codex",
+        mode="append",
+        prompt="",
+        model="gpt-5.5",
+        effort=None,
+        native=[],
+        servers={},
+        mcp_only=False,
+        custom=False,
+    )
+
+    # 1. Resident open_thread(new): extraRoots/set MUST precede thread/start; warm skills_list MUST NOT re-call extraRoots/set.
+    async with Rpc([sys.executable, str(driver)], str(paths.project), env, resident=True) as cli:
+        info = await codex.open_thread(cli, plan, None)
+        assert info.thread_id == "thr-er-1"
+        warm1 = await codex.skills_list(cli, force_reload=True)
+        warm2 = await codex.skills_list(cli, force_reload=False)
+        assert json.loads(warm1[0]["description"]) == expected_roots
+        assert json.loads(warm2[0]["description"]) == expected_roots
+
+    events1 = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+    methods1 = [e["method"] for e in events1]
+    assert methods1 == [
+        "initialize",
+        "skills/extraRoots/set",
+        "thread/start",
+        "skills/list",
+        "skills/list",
+    ]
+    assert events1[1]["params"] == {"extraRoots": expected_roots}
+
+    # 2. Resident open_thread(resume): extraRoots/set MUST precede thread/resume.
+    log_file.unlink()
+    async with Rpc([sys.executable, str(driver)], str(paths.project), env, resident=True) as cli:
+        info2 = await codex.open_thread(cli, plan, "thr-er-1")
+        assert info2.thread_id == "thr-er-1"
+
+    events2 = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+    assert [e["method"] for e in events2] == [
+        "initialize",
+        "skills/extraRoots/set",
+        "thread/resume",
+    ]
+
+    # 3. Cold skills_list(None): configures extraRoots once then calls skills/list.
+    log_file.unlink()
+    monkeypatch.setattr(
+        codex,
+        "connect",
+        lambda: Rpc([sys.executable, str(driver)], str(paths.project), env),
+    )
+    cold = await codex.skills_list(force_reload=True)
+    assert json.loads(cold[0]["description"]) == expected_roots
+    events3 = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+    assert [e["method"] for e in events3] == [
+        "initialize",
+        "skills/extraRoots/set",
+        "skills/list",
+    ]
+
+    # 4. Failure in skills/extraRoots/set during resume MUST raise CLI_RPC_ERROR, NOT SESSION_RESUME_FAILED or swallow.
+    fail_env = {**env, "FAKE_ER_MODE": "fail_er"}
+    async with Rpc(
+        [sys.executable, str(driver)], str(paths.project), fail_env, resident=True
+    ) as cli:
+        with pytest.raises(HubError) as exc_er:
+            await codex.open_thread(cli, plan, "thr-er-1")
+        assert exc_er.value.code == "CLI_RPC_ERROR"

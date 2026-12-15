@@ -85,49 +85,82 @@ async def test_agy_workspace_filter(paths):
 
 def test_agy_append_guard(paths):
     agy = Agy(paths, "guard")
-    for mode in ("append", "replace"):
-        plan = compile_plan(
-            "agy",
-            Settings(mcp_only=True, mode=mode),
-            Profile(name="t", system_prompt="EXTRA"),
-            {"myai_tools": {"command": "unused"}},
-        )
-        config = agy.prepare(plan) / "config/agents"
-        raw = (config / "guard.md").read_text()
-        _, front, body = raw.split("---\n", 2)
-        meta = yaml.safe_load(front)
-        assert meta["excludeDefaultComponents"] is True
-        assert meta["inheritCustomizations"] is False
-        assert "manage_task" not in meta["tools"]
-        assert "run_command" not in meta["tools"]
-        expected = "Assist the user in this project.\n\nEXTRA\n" if mode == "append" else "EXTRA\n"
-        assert body == expected
+    catalog = {"myai_tools": {"command": "unused"}}
 
-        hook_files = meta.get("hooks") or []
-        assert hook_files
-        denied_manage_task = False
-        for rel in hook_files:
-            doc = json.loads((config / rel).read_text())
-            for group in doc.values():
-                for guard in group.get("PreToolUse", []):
-                    matcher = guard["matcher"]
-                    assert not re.search(matcher, "search_web")
-                    assert not re.search(matcher, "manage_task_extra")
-                    if re.search(matcher, "manage_task"):
-                        for hook in guard["hooks"]:
-                            res = subprocess.run(
-                                hook["command"],
-                                shell=True,
-                                input=json.dumps({"tool_name": "manage_task"}),
-                                capture_output=True,
-                                text=True,
-                                check=True,
-                                timeout=5,
-                            )
-                            decision = json.loads(res.stdout)
-                            assert decision["decision"] == "deny"
-                            denied_manage_task = True
-        assert denied_manage_task
+    def assert_denies(doc: dict, target: str, *, allowed_examples: tuple[str, ...]):
+        denied_target = False
+        for group in doc.values():
+            for guard in group.get("PreToolUse", []):
+                matcher = guard["matcher"]
+                for ok_tool in allowed_examples:
+                    assert not re.search(matcher, ok_tool)
+                if re.search(matcher, target):
+                    for hook in guard["hooks"]:
+                        res = subprocess.run(
+                            hook["command"],
+                            shell=True,
+                            input=json.dumps({"toolCall": {"name": target}}),
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                            timeout=5,
+                        )
+                        decision = json.loads(res.stdout)
+                        assert decision["decision"] == "deny"
+                        denied_target = True
+        assert denied_target
+
+    # append mode: NEVER uses --agent; prompt goes to GEMINI.md and denied tools go to config/hooks.json.
+    append_plan = compile_plan(
+        "agy",
+        Settings(mcp_only=True, mode="append"),
+        Profile(name="t", system_prompt="EXTRA"),
+        catalog,
+    )
+    assert not append_plan.custom
+    argv_append, _ = agy.prepare_payload(append_plan)
+    assert "--agent" not in argv_append
+    profile = agy.prepare(append_plan)
+    assert (profile / "GEMINI.md").read_text() == "EXTRA"
+    assert not (profile / "config/agents/guard.md").exists()
+    assert not (profile / "config/agents/hub-guard.json").exists()
+    hooks_doc = json.loads((profile / "config/hooks.json").read_text())
+    for blocked in (
+        "manage_task",
+        "run_command",
+        "edit_file",
+        "write_file",
+        "swarm",
+        "swarm_manage",
+    ):
+        assert_denies(hooks_doc, blocked, allowed_examples=("search_web", "manage_task_extra"))
+
+    # replace mode: keeps --agent with excludeDefaultComponents + tools + hub-guard.json, cleans hooks.json.
+    replace_plan = compile_plan(
+        "agy",
+        Settings(mcp_only=True, mode="replace"),
+        Profile(name="t", system_prompt="EXTRA"),
+        catalog,
+    )
+    assert replace_plan.custom
+    argv_replace, _ = agy.prepare_payload(replace_plan)
+    assert "--agent" in argv_replace
+    profile = agy.prepare(replace_plan)
+    assert not (profile / "GEMINI.md").exists()
+    assert not (profile / "config/hooks.json").exists()
+    config = profile / "config/agents"
+    raw = (config / "guard.md").read_text()
+    _, front, body = raw.split("---\n", 2)
+    meta = yaml.safe_load(front)
+    assert meta["excludeDefaultComponents"] is True
+    assert meta["inheritCustomizations"] is False
+    assert "manage_task" not in meta["tools"]
+    assert "run_command" not in meta["tools"]
+    assert body == "EXTRA\n"
+    hook_files = meta.get("hooks") or []
+    assert hook_files == ["./hub-guard.json"]
+    guard_doc = json.loads((config / "hub-guard.json").read_text())
+    assert_denies(guard_doc, "manage_task", allowed_examples=("search_web", "manage_task_extra"))
 
 
 async def test_agy_mcp_conflict_inspect_vs_run(paths):

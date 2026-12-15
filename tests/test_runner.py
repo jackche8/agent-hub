@@ -1483,6 +1483,8 @@ for raw in sys.stdin:
 
     if method == "initialize":
         reply({"agentCapabilities": {}})
+    elif method == "skills/extraRoots/set":
+        reply({})
     elif method == "session/set_model":
         reply({})
     elif method in ("session/new", "session/resume"):
@@ -2452,6 +2454,8 @@ async def test_l3_1b_exclusive_prepare_shutdown_aborts_ensure_process(paths, mon
                 "            marker.write_text(str(os.getpid()))",
                 "            time.sleep(60)",
                 "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif m == 'skills/extraRoots/set':",
+                "        emit({'id': mid, 'result': {}})",
                 "    elif m in ('thread/start', 'thread/resume'):",
                 "        marker.write_text(str(os.getpid()))",
                 "        time.sleep(60)",
@@ -2826,5 +2830,200 @@ async def test_turn_events_carry_inherited_and_rollbackable(paths):
         )
         await stream_a.aclose()
         await runner_a.shutdown(grace_sec=0.2)
+    finally:
+        store.close()
+
+
+async def test_runner_codex_skills_consistent_across_menu_skill_dispatch_and_idle_restart(
+    paths, monkeypatch
+):
+    """Codex resident process sets extraRoots once before open/resume, never mid-session, and preserves plugins=false."""
+    import json
+    import sys
+    import tomllib
+
+    from agent_hub.biz.runner import TurnDispatchPayload
+    from agent_hub.biz.slash import SkillCandidate
+    from agent_hub.logic.backends.codex import Codex
+    from agent_hub.logic.backends.rpc import Rpc
+    from agent_hub.logic.sessions import Sessions
+
+    fake_home = paths.directory / "runner-home"
+    fake_codex_home = paths.directory / "runner-codex-home"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    fake_codex_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("CODEX_HOME", str(fake_codex_home))
+
+    rpc_log = paths.directory / "runner_codex_rpc.jsonl"
+    driver = paths.project / "fake_codex_consistency.py"
+    driver.write_text(
+        "\n".join(
+            [
+                "import json, os, sys",
+                "from pathlib import Path",
+                f"log_path = Path({str(rpc_log)!r})",
+                "seen_roots = []",
+                "turn_seq = 0",
+                "def emit(o): sys.stdout.write(json.dumps(o) + '\\n'); sys.stdout.flush()",
+                "def record(m, extra=None):",
+                "    row = {'pid': os.getpid(), 'method': m}",
+                "    if extra is not None: row.update(extra)",
+                "    with log_path.open('a', encoding='utf-8') as f:",
+                "        f.write(json.dumps(row) + '\\n')",
+                "for raw in sys.stdin:",
+                "    msg = json.loads(raw)",
+                "    mid, m, p = msg.get('id'), msg.get('method'), msg.get('params') or {}",
+                "    if m == 'initialize':",
+                "        record(m)",
+                "        emit({'id': mid, 'result': {'ok': True}})",
+                "    elif m == 'skills/extraRoots/set':",
+                "        seen_roots = list(p.get('extraRoots', []))",
+                "        record(m, {'roots': seen_roots})",
+                "        emit({'id': mid, 'result': {}})",
+                "    elif m in ('thread/start', 'thread/resume'):",
+                "        tid = p.get('threadId') or 'thr-cons-1'",
+                "        record(m, {'roots_at_open': list(seen_roots)})",
+                "        emit({'id': mid, 'result': {",
+                "            'thread': {'id': tid, 'turns': []},",
+                "            'sandbox': {'type': 'readOnly'},",
+                "            'cwd': p['cwd'],",
+                "        }})",
+                "    elif m == 'skills/list':",
+                "        record(m, {'roots': list(seen_roots)})",
+                "        skills = (",
+                "            [{'name': 'personal-sk', 'description': 'p', 'path': '/home/sk/SKILL.md', 'scope': 'user', 'enabled': True}]",
+                "            if seen_roots else []",
+                "        )",
+                "        emit({'id': mid, 'result': {'data': [{'cwd': p['cwds'][0], 'errors': [], 'skills': skills}]}})",
+                "    elif m == 'turn/start':",
+                "        turn_seq += 1",
+                "        tid = p['threadId']",
+                "        nt = f'nt-{os.getpid()}-{turn_seq}'",
+                "        record(m, {'roots_at_turn': list(seen_roots), 'input': p['input']})",
+                "        emit({'id': mid, 'result': {'turn': {'id': nt}}})",
+                "        emit({'method': 'turn/started', 'params': {'threadId': tid, 'turn': {'id': nt}}})",
+                "        emit({'method': 'item/completed', 'params': {'threadId': tid, 'turnId': nt, 'item': {'type': 'agentMessage', 'id': f'm-{turn_seq}', 'phase': 'final_answer', 'text': json.dumps(seen_roots)}}})",
+                "        emit({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {'id': nt, 'status': 'completed'}}})",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    clock = FakeClock()
+    store = Sessions(paths)
+    try:
+        aid = store.create(
+            "CodexCons", {"backend": "codex", "profile": {"name": "c"}, "deny_write": False}
+        )["agent_id"]
+        key = (paths.key, aid)
+
+        def _factory(st, _backend, agent_id):
+            codex = Codex(st.paths, agent_id)
+            profile, version = codex.prepare_home()
+            env = codex._env_for(profile)
+            codex.connect = lambda e=env: Rpc(  # type: ignore[method-assign]
+                [sys.executable, str(driver)], str(st.paths.project), e
+            )
+
+            def _conn_res(*, on_exit=None, e=env, v=version):
+                rpc = Rpc(
+                    [sys.executable, str(driver)],
+                    str(st.paths.project),
+                    e,
+                    resident=True,
+                    on_exit=on_exit,
+                )
+                rpc.spawn_auth_version = v  # type: ignore[attr-defined]
+                return rpc
+
+            codex.connect_resident = _conn_res  # type: ignore[method-assign]
+            return codex
+
+        runner = Runner(
+            idle_minutes=1.0,
+            clock=clock,
+            backend_factory=_factory,
+            plan_compiler=lambda _s, _a: _make_plan("codex"),
+        )
+        try:
+            expected_roots = list(Codex(paths, aid).extra_skill_roots())
+
+            # Turn 1: fresh resident process has extraRoots BEFORE thread/start and turn/start.
+            d1 = await runner.dispatch_turn(key, store, aid, "hello", "send")
+            r1 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d1["turn_id"], 3.0), 3.5)
+            assert r1["status"] == "completed"
+            assert json.loads(r1["answer"]) == expected_roots
+            pid1 = runner.pooled_for(key).rpc.proc.pid  # type: ignore[union-attr]
+
+            # Private CODEX_HOME config.toml disables plugins and stays untrusted (#37).
+            cfg = tomllib.loads((paths.directory / "codex" / "config.toml").read_text())
+            assert cfg["features"] == {"plugins": False}
+            assert cfg["projects"][str(paths.project)] == {"trust_level": "untrusted"}
+
+            # Mid-session "/" menu probe reuses warm process and discovers personal skill without calling extraRoots/set.
+            listed = await runner.list_codex_skills(paths.key, store, aid)
+            assert [s["name"] for s in listed] == ["personal-sk"]
+
+            # Turn 2: /personal-sk skill dispatch reuses warm process, resolves skill, still zero extraRoots/set.
+            cand = SkillCandidate(
+                prefix="slash", name="personal-sk", raw_args=" arg", raw_prompt="/personal-sk arg"
+            )
+            d2 = await runner.dispatch_turn(
+                key,
+                store,
+                aid,
+                "/personal-sk arg",
+                "send",
+                payload=TurnDispatchPayload(skill_candidate=cand),
+            )
+            r2 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d2["turn_id"], 3.0), 3.5)
+            assert r2["status"] == "completed"
+            assert json.loads(r2["answer"]) == expected_roots
+
+            # Idle reap closes pid1; Turn 3 spawns pid2 with extraRoots BEFORE thread/resume.
+            clock.advance(61.0)
+            assert await runner.reap_idle_once() == 1
+            assert runner.pooled_for(key) is None
+
+            d3 = await runner.dispatch_turn(key, store, aid, "after restart", "send")
+            r3 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d3["turn_id"], 3.0), 3.5)
+            assert r3["status"] == "completed"
+            assert json.loads(r3["answer"]) == expected_roots
+            pid2 = runner.pooled_for(key).rpc.proc.pid  # type: ignore[union-attr]
+            assert pid2 != pid1
+
+            rows = [json.loads(ln) for ln in rpc_log.read_text(encoding="utf-8").splitlines()]
+            p1_rows = [r for r in rows if r["pid"] == pid1]
+            p2_rows = [r for r in rows if r["pid"] == pid2]
+            # Process 1: exactly ONE skills/extraRoots/set (before thread/start); ZERO during menu or /skill.
+            assert [r["method"] for r in p1_rows] == [
+                "initialize",
+                "skills/extraRoots/set",
+                "thread/start",
+                "turn/start",
+                "skills/list",
+                "skills/list",
+                "turn/start",
+            ]
+            assert p1_rows[2]["roots_at_open"] == expected_roots
+            assert p1_rows[3]["roots_at_turn"] == expected_roots
+            assert p1_rows[6]["roots_at_turn"] == expected_roots
+            assert p1_rows[6]["input"][0] == {
+                "type": "skill",
+                "name": "personal-sk",
+                "path": "/home/sk/SKILL.md",
+            }
+            # Process 2 (post-restart): exactly ONE skills/extraRoots/set BEFORE thread/resume.
+            assert [r["method"] for r in p2_rows] == [
+                "initialize",
+                "skills/extraRoots/set",
+                "thread/resume",
+                "turn/start",
+            ]
+            assert p2_rows[2]["roots_at_open"] == expected_roots
+            assert p2_rows[3]["roots_at_turn"] == expected_roots
+        finally:
+            await runner.shutdown(grace_sec=0.2)
     finally:
         store.close()

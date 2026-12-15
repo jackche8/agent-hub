@@ -15,8 +15,16 @@ type Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 type Effort = Label
 type Mode = Literal["append", "replace"]
 type FileToolsState = Literal["native", "mcp_verified", "mcp_unverified", "none"]
-AGY_SAFE = ["ask_question", "search_web", "update_steps", "read_url_content"]
-DELEGATION = {"define_subagent", "invoke_subagent", "manage_subagents"}
+AGY_SAFE = ["ask_question", "search_web", "update_steps"]
+DELEGATION = {
+    "define_subagent",
+    "invoke_subagent",
+    "manage_subagents",
+    "swarm_manage",
+    "swarm_post_message",
+    "swarm_read_board",
+    "swarm_wait",
+}
 BUILTINS = {
     "agy": [
         *AGY_SAFE,
@@ -94,24 +102,16 @@ class Profile(Strict):
     name: Label
     description: str = ""
     system_prompt: str = ""
-    mode: Mode | None = None
     models: dict[Engine, Label] = Field(default_factory=dict)
     effort: Effort | None = None
     permissions: Permissions = Field(default_factory=Permissions)
 
 
-def agy_prompt(text: str, *, mode: Mode = "append", mcp_only: bool = False) -> str:
-    if mcp_only and mode == "append":
-        return AGY_BASE_PROMPT + ("\n\n" + text if text else "")
-    return text
-
-
-def validate_prompt(backend: Engine, text: str, *, mode: Mode = "append", mcp_only: bool = False):
-    rendered = agy_prompt(text, mode=mode, mcp_only=mcp_only) if backend == "agy" else text
+def validate_prompt(backend: Engine, text: str):
     size, limit, unit = (
-        (len(rendered.encode()), 24000, "UTF-8 字节")
+        (len(text.encode()), 24000, "UTF-8 字节")
         if backend == "agy"
-        else (len(rendered), 64000, "字符")
+        else (len(text), 64000, "字符")
     )
     if size > limit:
         raise HubError("PROMPT_LIMIT", f"{backend} 收到 {size} {unit}，上限 {limit} {unit}")
@@ -387,16 +387,16 @@ def compile_plan(
     strict: bool = True,
     probe: Callable[[str, str], bool | None] | None = None,
 ) -> Plan:
-    mode = profile.mode or settings.mode
-    validate_prompt(backend, profile.system_prompt, mode=mode, mcp_only=settings.mcp_only)
+    mode = settings.mode
+    validate_prompt(backend, profile.system_prompt)
     acl = narrow(settings.permissions, profile.permissions)
     native = native_tools(backend, settings, acl, deny_write)
     servers = mounted_servers(settings, acl, catalog, deny_write)
     conflict = myai_conflict(settings, servers)
     if conflict and strict:
         raise HubError(conflict["code"], conflict["message"])
-    custom = (
-        mode == "replace" and bool(profile.system_prompt) or set(native) != set(BUILTINS[backend])
+    custom = mode == "replace" and (
+        bool(profile.system_prompt) or set(native) != set(BUILTINS[backend])
     )
     return Plan(
         backend,

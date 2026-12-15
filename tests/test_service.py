@@ -242,6 +242,8 @@ async def test_live_stream_cross_process_and_security_headers(paths, tmp_path, m
                 "    m = msg.get('method')",
                 "    if m == 'initialize':",
                 "        emit({'id': msg['id'], 'result': {}})",
+                "    elif m == 'skills/extraRoots/set':",
+                "        emit({'id': msg['id'], 'result': {}})",
                 "    elif m == 'thread/start':",
                 "        emit({'id': msg['id'], 'result': {'thread': {'id': 'thr-xp'}, 'sandbox': {'type': 'workspaceWrite'}, 'cwd': cwd}})",
                 "    elif m == 'turn/start':",
@@ -1181,6 +1183,8 @@ for raw in sys.stdin:
 
     if method == "initialize":
         reply({"agentCapabilities": {}})
+    elif method == "skills/extraRoots/set":
+        reply({})
     elif method == "session/set_model":
         reply({})
     elif method == "session/new":
@@ -3120,6 +3124,7 @@ async def test_r6_s1_to_s3_concurrent_shutdown_budget_under_5s(paths, tmp_path, 
         "for raw in sys.stdin:\n"
         "    req = json.loads(raw); mid = req.get('id'); m = req.get('method'); p = req.get('params') or {}\n"
         "    if m == 'initialize': emit({'id': mid, 'result': {}})\n"
+        "    elif m == 'skills/extraRoots/set': emit({'id': mid, 'result': {}})\n"
         "    elif m == 'model/list':\n"
         "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "        hang = True\n"

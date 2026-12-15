@@ -20,11 +20,11 @@ const input = (id, value = '', placeholder = '') =>
 const area = (id, value = '', rows = 4) =>
   `<textarea id="${id}" rows="${rows}">${esc(value)}</textarea>`
 const submit = (text) => button('submit', text, '', 'primary')
-const mode = (selected, inherit = true) =>
+const mode = (selected) =>
   field(
     '提示模式',
     `<select id="mode">
-  ${inherit ? option('', '继承全局', selected) : ''}${option('append', '追加提示', selected)}${option('replace', '替换提示', selected)}</select>`,
+  ${option('append', '追加提示', selected)}${option('replace', '替换提示', selected)}</select>`,
   )
 const effort = (selected) =>
   field(
@@ -145,7 +145,7 @@ export function drawers(
       <label class="switch"><span><b>只用 MCP 工具</b><br><small>文件与命令交给项目的 myai_tools。保留网页搜索与必要交互。</small></span>
       <input type="checkbox" role="switch" aria-label="只用 MCP 工具" id="only" ${data.mcp_only ? 'checked' : ''}></label>
       <div id="permissions"></div>
-      ${mode(data.mode, false)}${detailsHint}</div>`,
+      ${mode(data.mode)}${detailsHint}</div>`,
       button('dismiss', '取消') + submit('保存设置'),
       async () => {
         if (!current(t)) stale(t)
@@ -190,7 +190,7 @@ export function drawers(
       t,
       '角色预设',
       `<div class="inline between">${button('import', '导入 Claude Code', 'upload', 'line small')}${button('edit', '添加预设', 'plus', 'primary small')}</div>
-      <p class="hint" style="margin:13px 0">编码员、前端和审查员由所有项目共用。导入会保留这三个角色的模型、推理强度、提示模式和工具权限。项目自建预设不变。</p>
+      <p class="hint" style="margin:13px 0">编码员、前端和审查员由所有项目共用。导入会保留这三个角色的模型、推理强度和工具权限。项目自建预设不变。</p>
       ${rows || '<p class="info">当前没有预设。你可以添加角色或导入 Claude Code 的全局子代理。</p>'}`,
     )
   }
@@ -207,7 +207,7 @@ export function drawers(
       ${field('描述', area('description', p.description, 2))}
       ${field('系统提示词', area('prompt', p.system_prompt, 6))}
       <small>${shared ? '全局预设最多 24,000 UTF-8 字节。' : '项目预设最多 64,000 字符。创建 AGY 时另限 24,000 UTF-8 字节。'}</small>
-      <div class="pair">${mode(p.mode)}${effort(p.effort)}</div>
+      ${effort(p.effort)}
       <div class="pair">${engines.map((b) => field(title(b) + ' 模型', `<select id="model-${b}"></select>`)).join('')}</div>
       ${p.note ? `<div class="info">${esc(p.note)}</div>` : ''}
       <div id="permissions"></div></div>`,
@@ -222,7 +222,6 @@ export function drawers(
           system_prompt: $('#prompt').value,
           models,
           effort: $('#effort').value || null,
-          mode: $('#mode').value || null,
           permissions: read(),
         }
         const data = id ? { profile, preset_id: id } : { profile }
@@ -261,7 +260,7 @@ export function drawers(
         ${field('模型', '<select id="model"></select>')}</div>
       <details class="instructions"><summary>系统提示词与推理设置</summary>
       <div class="fields">
-      <div class="pair">${mode(p?.mode)}<div id="effortField">${effort(p?.effort)}</div></div>
+      <div id="effortField">${effort(p?.effort)}</div>
       ${field('系统提示词', area('prompt', p?.system_prompt, 6))}
       </div></details>
       <div id="note" class="info" hidden></div>
@@ -275,7 +274,6 @@ export function drawers(
           preset_id: $('#preset').value || null,
           model: override('#model', role?.models[backend()]) || null,
           system_prompt: override('#prompt', role?.system_prompt),
-          mode: override('#mode', role?.mode) || null,
           effort: override('#effort', role?.effort) || null,
           permissions: read(),
         }
@@ -294,7 +292,6 @@ export function drawers(
         $('#name').value = role?.label || ''
         $('#prompt').value = role?.system_prompt || ''
         $('#effort').value = role?.effort || ''
-        $('#mode').value = role?.mode || ''
       }
       $('#effortField').hidden = b !== 'codex'
       $('#note').hidden = !role?.note

@@ -9,7 +9,14 @@ from typing import Literal
 
 from .common import HubError, Paths
 from .common import Object as Record
-from .preset_store import INIT_BUSY_TIMEOUT_SEC, RUNTIME_BUSY_TIMEOUT_MS, Store, ident
+from .preset_store import (
+    INIT_BUSY_TIMEOUT_SEC,
+    RUNTIME_BUSY_TIMEOUT_MS,
+    Store,
+    has_legacy_agy_tool,
+    ident,
+    strip_legacy_agy_tool_sql,
+)
 
 _SCHEMA_STMTS = (
     """CREATE TABLE IF NOT EXISTS agents(
@@ -99,6 +106,8 @@ _TURN_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
 _LEGACY_USAGE = "json_extract(usage, '$.totalTokens') IS NOT NULL"
 # Prompt mode is global-only; strip legacy per-agent profile.mode once on open.
 _LEGACY_AGENT_MODE = "json_type(config, '$.profile.mode') IS NOT NULL"
+# AGY 1.5.31 removed read_url_content; strip legacy entries from saved agent configs once on open.
+_LEGACY_AGENT_AGY_TOOL = has_legacy_agy_tool("config", "$.profile.permissions.builtins.agy")
 _TURN_COLS_NO_TRACE = (
     "turn_id, agent_id, session_id, action, prompt, status, answer, usage, "
     "error, workspace_changed, workspace_note, source, previous, native_turn, inherited, "
@@ -183,7 +192,7 @@ class Sessions(Store):
                 )
             }
             if not _SCHEMA_OBJECTS <= existing:
-                return True, False, [], False, False
+                return True, False, [], False, False, False
             agent_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(agents)")}
             turn_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(turns)")}
             legacy_usage = self.db.execute(
@@ -192,27 +201,55 @@ class Sessions(Store):
             legacy_agent_mode = self.db.execute(
                 f"SELECT EXISTS(SELECT 1 FROM agents WHERE {_LEGACY_AGENT_MODE})"
             ).fetchone()[0]
+            legacy_agent_agy_tool = self.db.execute(
+                f"SELECT EXISTS(SELECT 1 FROM agents WHERE {_LEGACY_AGENT_AGY_TOOL})"
+            ).fetchone()[0]
             return (
                 False,
                 "source" in agent_cols,
                 [(col, col_def) for col, col_def in _TURN_MIGRATION_COLS if col not in turn_cols],
                 bool(legacy_usage),
                 bool(legacy_agent_mode),
+                bool(legacy_agent_agy_tool),
             )
 
-        need_objects, has_agent_source, missing_turns, legacy_usage, legacy_agent_mode = pending()
+        (
+            need_objects,
+            has_agent_source,
+            missing_turns,
+            legacy_usage,
+            legacy_agent_mode,
+            legacy_agent_agy_tool,
+        ) = pending()
         if not (
-            need_objects or has_agent_source or missing_turns or legacy_usage or legacy_agent_mode
+            need_objects
+            or has_agent_source
+            or missing_turns
+            or legacy_usage
+            or legacy_agent_mode
+            or legacy_agent_agy_tool
         ):
             return
         with self.write():
-            need_objects, has_agent_source, missing_turns, legacy_usage, legacy_agent_mode = (
-                pending()
-            )
+            (
+                need_objects,
+                has_agent_source,
+                missing_turns,
+                legacy_usage,
+                legacy_agent_mode,
+                legacy_agent_agy_tool,
+            ) = pending()
             if need_objects:
                 for stmt in _SCHEMA_STMTS:
                     self.db.execute(stmt)
-                _, has_agent_source, missing_turns, legacy_usage, legacy_agent_mode = pending()
+                (
+                    _,
+                    has_agent_source,
+                    missing_turns,
+                    legacy_usage,
+                    legacy_agent_mode,
+                    legacy_agent_agy_tool,
+                ) = pending()
             if has_agent_source:
                 self.db.execute(
                     "INSERT OR IGNORE INTO agent_sources(agent_id, source) "
@@ -230,6 +267,12 @@ class Sessions(Store):
                 self.db.execute(
                     "UPDATE agents SET config=json_remove(config, '$.profile.mode') "
                     f"WHERE {_LEGACY_AGENT_MODE}"
+                )
+            if legacy_agent_agy_tool:
+                self.db.execute(
+                    strip_legacy_agy_tool_sql(
+                        "agents", "config", "$.profile.permissions.builtins.agy"
+                    )
                 )
 
     def recover(self):

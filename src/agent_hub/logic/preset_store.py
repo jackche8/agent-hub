@@ -21,6 +21,25 @@ def prompt_digest(profile: Profile) -> str:
     return hashlib.sha256(json.dumps(pair).encode()).hexdigest()
 
 
+_LEGACY_AGY_TOOL = "read_url_content"
+
+
+def has_legacy_agy_tool(col: str, path: str) -> str:
+    return (
+        f"json_type({col}, '{path}') = 'array' AND EXISTS("
+        f"SELECT 1 FROM json_each({col}, '{path}') WHERE value = '{_LEGACY_AGY_TOOL}')"
+    )
+
+
+def strip_legacy_agy_tool_sql(table: str, col: str, path: str) -> str:
+    return (
+        f"UPDATE {table} SET {col}=json_set({col}, '{path}', json(("
+        f"SELECT json_group_array(value) FROM json_each({col}, '{path}') "
+        f"WHERE value IS NOT '{_LEGACY_AGY_TOOL}'))) "
+        f"WHERE {has_legacy_agy_tool(col, path)}"
+    )
+
+
 def _baseline_json(raw) -> str:
     data = json.loads(raw) if isinstance(raw, str) else raw
     perms = Permissions.model_validate(data.get("permissions", {}))
@@ -63,9 +82,15 @@ class Store:
                             f"UPDATE {db}.presets SET profile=json_remove(profile, '$.mode') "
                             "WHERE json_type(profile, '$.mode') IS NOT NULL"
                         )
+                self._strip_legacy_agy_tool(
+                    f"{db}.presets", "profile", "$.permissions.builtins.agy"
+                )
                 self.db.execute(f"""CREATE TABLE IF NOT EXISTS {db}.preset_baselines(
                         name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL
                     )""")
+                self._strip_legacy_agy_tool(
+                    f"{db}.preset_baselines", "profile", "$.permissions.builtins.agy"
+                )
                 if any(
                     _baseline_json(row["profile"]) != row["profile"]
                     for row in self.db.execute(f"SELECT profile FROM {db}.preset_baselines")
@@ -89,6 +114,9 @@ class Store:
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS global_settings.settings(id INTEGER PRIMARY KEY, body TEXT NOT NULL)"
             )
+            self._strip_legacy_agy_tool(
+                "global_settings.settings", "body", "$.permissions.builtins.agy"
+            )
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS global_settings.projects(key TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL)"
             )
@@ -101,6 +129,13 @@ class Store:
         except BaseException:
             self.db.close()
             raise
+
+    def _strip_legacy_agy_tool(self, table: str, col: str, path: str) -> None:
+        if self.db.execute(
+            f"SELECT EXISTS(SELECT 1 FROM {table} WHERE {has_legacy_agy_tool(col, path)})"
+        ).fetchone()[0]:
+            with self.write():
+                self.db.execute(strip_legacy_agy_tool_sql(table, col, path))
 
     def set_busy_timeout(self, ms: int) -> None:
         self.db.execute(f"PRAGMA busy_timeout={int(ms)}")

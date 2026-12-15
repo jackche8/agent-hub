@@ -364,7 +364,13 @@ class Agy(Backend):
         check_workspace(workspace, plan.servers, self.paths.project)
         _, files = self.prepare_payload(plan)
         for rel, content in files.items():
-            self.atomic(profile / rel, content)
+            target = profile / rel
+            try:
+                current = target.read_text(encoding="utf-8")
+            except (FileNotFoundError, UnicodeDecodeError):
+                current = None
+            if current != content:
+                self.atomic(target, content)
         filters_dir = config / "filters"
         if filters_dir.is_dir():
             expected_filters = {

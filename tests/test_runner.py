@@ -1466,7 +1466,13 @@ def note(line):
 
 
 if is_agy:
-    tag = "custom" if "--agent" in sys.argv else "all"
+    gdir = Path(sys.argv[sys.argv.index("--gemini-dir") + 1])
+    if "--agent" in sys.argv:
+        tag = "custom"
+    elif (gdir / "config" / "hooks.json").is_file():
+        tag = "hooks"
+    else:
+        tag = "all"
 else:
     auth_file = Path(os.environ["CODEX_HOME"]) / "auth.json"
     tag = auth_file.read_text(encoding="utf-8").strip() if auth_file.is_file() else "none"
@@ -1661,9 +1667,27 @@ async def test_runner_real_chain_r2_1_agy_zero_window_and_codex_auth_version(
         await asyncio.wait_for(h2.done_event.wait(), 3.0)
         assert store.turn(aid, d2["turn_id"])["status"] == "completed"
 
+        # Under append mode, narrowed builtins trigger resident rebuild with config/hooks.json (no --agent).
         d3 = await runner.dispatch_turn(key, store, aid, "third", "send")
         r3 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d3["turn_id"], 3.0), 3.5)
         assert r3["status"] == "completed"
+        cli_hooks = runner.pooled_for(key).rpc  # type: ignore[union-attr]
+        assert cli_hooks is not cli
+        agy_cfg = paths.directory / "agy" / aid / ".gemini" / "config"
+        assert (agy_cfg / "hooks.json").is_file()
+        assert not (agy_cfg / "agents" / f"{aid}.md").exists()
+        assert (gate_agy / "cli.log").read_text(encoding="utf-8").splitlines()[-1] == (
+            "session/prompt hooks"
+        )
+
+        # Switching global mode to replace triggers another rebuild onto --agent custom profile.
+        store.configure(Settings(mode="replace", permissions=Permissions(builtins={"agy": []})))
+        d4 = await runner.dispatch_turn(key, store, aid, "fourth", "send")
+        r4 = await asyncio.wait_for(runner.wait_turn(key, store, aid, d4["turn_id"], 3.0), 3.5)
+        assert r4["status"] == "completed"
+        assert runner.pooled_for(key).rpc is not cli_hooks  # type: ignore[union-attr]
+        assert not (agy_cfg / "hooks.json").exists()
+        assert (agy_cfg / "agents" / f"{aid}.md").is_file()
         assert (gate_agy / "cli.log").read_text(encoding="utf-8").splitlines()[-1] == (
             "session/prompt custom"
         )

@@ -3,22 +3,20 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
 import subprocess
 from contextlib import closing
-from pathlib import Path
 
 import pytest
 import yaml
-from playwright.async_api import expect
 from pydantic import ValidationError
 
 from agent_hub.biz.runtime import plan_for
 from agent_hub.biz.service import Service
 from agent_hub.logic.backends.agy import USER_SETTINGS, Agy
 from agent_hub.logic.common import HubError
+from agent_hub.logic.preset_store import Store
 from agent_hub.logic.sessions import Sessions
 from agent_hub.logic.tool_policy import (
     AGY_SAFE,
@@ -235,41 +233,185 @@ def test_legacy_db_migration_strips_preset_and_agent_profile_mode(paths):
         assert "mode" not in res["presets"][0]
 
 
-async def test_console_preset_and_create_drawers_omit_mode_while_settings_keeps_mode(
-    page, paths, console
+def test_legacy_db_migration_strips_read_url_content_across_all_tables_idempotently(
+    paths, monkeypatch
 ):
-    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
-    folder.mkdir(parents=True)
-    (folder / "coder.md").write_text("---\nname: coder\n---\nBackend prompt")
+    paths.directory.mkdir(parents=True, exist_ok=True)
+    op_db = paths.data / "operator.db"
 
-    await page.goto(console)
+    # Pre-seed operator.db with read_url_content in settings, global presets, and global preset_baselines
+    # (including legacy mode on preset_baselines so Store.__init__ must strip before _baseline_json).
+    with closing(sqlite3.connect(op_db)) as conn:
+        conn.execute(
+            "CREATE TABLE presets("
+            "id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, profile TEXT NOT NULL, "
+            "source TEXT NOT NULL, deny_write INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE preset_baselines("
+            "name TEXT PRIMARY KEY, profile TEXT NOT NULL, deny_write INTEGER NOT NULL)"
+        )
+        conn.execute("CREATE TABLE settings(id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        conn.execute(
+            "INSERT INTO settings VALUES(1, ?)",
+            (
+                json.dumps(
+                    {
+                        "mcp_only": False,
+                        "mode": "append",
+                        "permissions": {
+                            "builtins": {
+                                "agy": ["search_web", "read_url_content", "read_file"],
+                                "codex": ["shell"],
+                            },
+                            "mcp_servers": None,
+                            "mcp_tools": {},
+                        },
+                    }
+                ),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO presets VALUES(?,?,?,?,?)",
+            (
+                "p-global-coder",
+                "coder",
+                json.dumps(
+                    {
+                        "name": "coder",
+                        "description": "",
+                        "system_prompt": "",
+                        "mode": "replace",
+                        "models": {},
+                        "effort": None,
+                        "permissions": {
+                            "builtins": {"agy": ["read_url_content", "read_file"]},
+                            "mcp_servers": None,
+                            "mcp_tools": {},
+                        },
+                    }
+                ),
+                "claude",
+                0,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO preset_baselines VALUES(?,?,?)",
+            (
+                "frontend",
+                json.dumps(
+                    {
+                        "mode": "replace",
+                        "permissions": {
+                            "builtins": {"agy": ["read_url_content", "search_web"]},
+                            "mcp_servers": None,
+                            "mcp_tools": {},
+                        },
+                    }
+                ),
+                0,
+            ),
+        )
+        conn.commit()
 
-    # Global settings drawer STILL has #mode (without "继承全局") and saves mode changes.
-    await page.locator('.rail-head [data-action="settings"]').click()
-    await expect(page.locator("#mode")).to_be_visible()
-    opts = await page.locator("#mode option").all_text_contents()
-    assert opts == ["追加提示", "替换提示"]
-    await page.locator("#mode").select_option("replace")
-    await page.locator("#actions .primary").click()
-    await expect(page.locator("#drawer")).not_to_be_visible()
+    # Open once to initialize hub.db schema, then inject read_url_content into main.presets,
+    # main.preset_baselines, and main.agents (testing single-item ["read_url_content"] -> []).
+    with closing(Sessions(paths)) as store:
+        local = store.save(
+            Profile(name="local_only", permissions=Permissions(builtins={"agy": ["read_file"]}))
+        )
+        a_multi = store.create(
+            "Multi",
+            {
+                "backend": "agy",
+                "profile": Profile(
+                    name="Multi", permissions=Permissions(builtins={"agy": ["read_file"]})
+                ).model_dump(),
+                "preset_id": None,
+                "deny_write": False,
+            },
+        )["agent_id"]
+        a_only = store.create(
+            "Only",
+            {
+                "backend": "agy",
+                "profile": Profile(
+                    name="Only", permissions=Permissions(builtins={"agy": ["read_file"]})
+                ).model_dump(),
+                "preset_id": None,
+                "deny_write": False,
+            },
+        )["agent_id"]
+        a_minimal = store.create("Minimal", {"backend": "agy"})["agent_id"]
 
-    # Presets drawer: add preset and edit global preset have NO #mode control.
-    await page.locator('.rail-head [data-action="presets"]').click()
-    await page.locator('[data-action="import"]').click()
-    await expect(page.locator(".preset")).to_have_count(1)
-    await page.locator('.preset [data-action="edit"]').click()
-    await expect(page.locator("#name")).to_be_visible()
-    await expect(page.locator("#mode")).to_have_count(0)
-    await page.fill("#description", "Edited without mode")
-    await page.locator("#actions .primary").click()
-    await expect(page.locator(".preset")).to_contain_text("Edited without mode")
+        store.db.execute(
+            "UPDATE main.presets SET profile=json_set(profile, '$.permissions.builtins.agy', json(?)) WHERE id=?",
+            (json.dumps(["read_url_content"]), local["preset_id"]),
+        )
+        store.db.execute(
+            "INSERT INTO main.preset_baselines VALUES(?,?,?)",
+            (
+                "deleted_local",
+                json.dumps(
+                    {
+                        "permissions": {
+                            "builtins": {"agy": ["read_url_content"]},
+                            "mcp_servers": None,
+                            "mcp_tools": {},
+                        }
+                    }
+                ),
+                0,
+            ),
+        )
+        store.db.execute(
+            "UPDATE agents SET config=json_set(config, '$.profile.permissions.builtins.agy', json(?)) WHERE agent_id=?",
+            (json.dumps(["read_file", "read_url_content", "read_url_content"]), a_multi),
+        )
+        store.db.execute(
+            "UPDATE agents SET config=json_set(config, '$.profile.permissions.builtins.agy', json(?)) WHERE agent_id=?",
+            (json.dumps(["read_url_content"]), a_only),
+        )
 
-    # Create agent drawer has NO #mode control and creates an agent cleanly.
-    await page.locator('.preset [data-action="create"]').click()
-    await expect(page.locator("#preset")).to_be_visible()
-    await expect(page.locator("#mode")).to_have_count(0)
-    await page.locator("#actions .primary").click()
-    await expect(page.locator("#chatbar")).to_contain_text("编码员")
+    # First reopen migrates all 4 places without raising Permissions validation errors.
+    with closing(Sessions(paths)) as store:
+        settings = store.settings()
+        assert settings.permissions.builtins["agy"] == ["search_web", "read_file"]
+        assert settings.permissions.builtins["codex"] == ["shell"]
+
+        by_name = {p["name"]: p for p in store.presets()}
+        assert by_name["coder"]["permissions"]["builtins"]["agy"] == ["read_file"]
+        assert by_name["local_only"]["permissions"]["builtins"]["agy"] == []
+
+        baselines = store.baselines()
+        assert baselines[("global", "frontend")]["permissions"]["builtins"]["agy"] == ["search_web"]
+        assert baselines[("project", "deleted_local")]["permissions"]["builtins"]["agy"] == []
+
+        assert store.agent(a_multi)["profile"]["permissions"]["builtins"]["agy"] == ["read_file"]
+        assert store.agent(a_only)["profile"]["permissions"]["builtins"]["agy"] == []
+        assert store.agent(a_minimal)["backend"] == "agy"
+
+        assert plan_for(store, store.agent(a_multi)).native == ["read_file"]
+        # Explicit empty list after stripping must stay empty (never revert to 'inherit all').
+        assert plan_for(store, store.agent(a_only)).native == []
+
+    # Second reopen is strictly idempotent: zero write transactions executed.
+    writes = 0
+    orig_write = Store.write
+
+    def count_write(self):
+        nonlocal writes
+        writes += 1
+        return orig_write(self)
+
+    monkeypatch.setattr(Store, "write", count_write)
+    with closing(Sessions(paths)) as store:
+        assert writes == 0
+        assert store.settings().permissions.builtins["agy"] == ["search_web", "read_file"]
+        assert (
+            store.baselines()[("project", "deleted_local")]["permissions"]["builtins"]["agy"] == []
+        )
+        assert store.agent(a_only)["profile"]["permissions"]["builtins"]["agy"] == []
 
 
 # --- Task 2: AGY append never uses --agent; hooks enforce narrowed tools; replace keeps --agent ---
@@ -375,6 +517,53 @@ def test_agy_append_never_uses_custom_agent_and_enforces_hooks(paths):
         {},
     )
     assert agy.launch_config(plan_full, "sid") != agy.launch_config(plan_narrow, "sid")
+
+
+def test_agy_prepare_skips_unchanged_files(paths, monkeypatch):
+    agy = Agy(paths, "agt-skip")
+    plan_a = compile_plan(
+        "agy",
+        Settings(mode="append"),
+        Profile(name="r", system_prompt="Prompt A", permissions=REVIEW_LIMIT),
+        {},
+        deny_write=True,
+    )
+    profile_dir = agy.prepare(plan_a)
+    tracked = (
+        profile_dir / "GEMINI.md",
+        profile_dir / "config/mcp_config.json",
+        profile_dir / "config/hooks.json",
+        profile_dir / "config/.migrated",
+    )
+    inodes_before = {p: p.stat().st_ino for p in tracked}
+
+    written: list[str] = []
+    orig_atomic = Agy.atomic
+
+    def spy_atomic(path, content):
+        written.append(path.relative_to(profile_dir).as_posix())
+        return orig_atomic(path, content)
+
+    monkeypatch.setattr(Agy, "atomic", staticmethod(spy_atomic))
+
+    # Second prepare with identical plan writes nothing and keeps all inodes.
+    agy.prepare(plan_a)
+    assert written == []
+    assert {p: p.stat().st_ino for p in tracked} == inodes_before
+
+    # Changing only the prompt rewrites only GEMINI.md.
+    plan_b = compile_plan(
+        "agy",
+        Settings(mode="append"),
+        Profile(name="r", system_prompt="Prompt B", permissions=REVIEW_LIMIT),
+        {},
+        deny_write=True,
+    )
+    agy.prepare(plan_b)
+    assert written == ["GEMINI.md"]
+    assert (profile_dir / "GEMINI.md").read_text(encoding="utf-8") == "Prompt B"
+    for p in tracked[1:]:
+        assert p.stat().st_ino == inodes_before[p]
 
 
 def test_agy_replace_empty_prompt_full_tools_avoids_custom_agent():

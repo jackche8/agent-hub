@@ -32,7 +32,7 @@ MYAI、ppwiki 和 Claude Code 角色文件需要自行配置。首次体验可�
 
 ### 全局角色
 
-在控制台打开「预设 → 导入 Claude Code」，将本机同名角色同步到 Hub。首次同步会沿用当前项目此前导入的角色 ID、后端模型、推理强度、提示模式和工具选择。项目自建预设即使同名也会保留。控制台用「全局」和「本项目」区分两者。
+在控制台打开「预设 → 导入 Claude Code」，将本机同名角色同步到 Hub。首次同步会沿用当前项目此前导入的角色 ID、后端模型、推理强度和工具选择。项目自建预设即使同名也会保留。控制台用「全局」和「本项目」区分两者。
 
 | 全局角色 | 本机角色约定 |
 | --- | --- |
@@ -44,7 +44,7 @@ MYAI、ppwiki 和 Claude Code 角色文件需要自行配置。首次体验可�
 
 也可由本机用户运行 `agent-hub sync-roles --project "$PWD" --check` 预览三个全局角色的差异。去掉 `--check` 后同步本机安装的三个同名 Markdown 文件。新导入的全局编码员和前端默认使用 AGY 的 `gemini-4-neon-xhigh`，全局审查员默认使用 Codex 的 `gpt-6.3-astra` 和 `max`。派发前通过 `hub models` 确认当前登录环境可用。
 
-同步会保留已有的角色 ID、模型选择、模式、权限与所有项目自建预设。默认遇到手动更改的正文或已移除的托管角色时整批停止。启动器可用 `--keep-custom` 报告并跳过这些角色，继续更新其他受管角色。核对后可显式加 `--accept-existing` 采用本机正文，首次接管未选模型的审查员时会应用上述审查默认值。该命令仅供本机操作，项目 MCP 无权更新全局角色。
+同步会保留已有的角色 ID、模型选择、权限与所有项目自建预设。默认遇到手动更改的正文或已移除的托管角色时整批停止。启动器可用 `--keep-custom` 报告并跳过这些角色，继续更新其他受管角色。核对后可显式加 `--accept-existing` 采用本机正文，首次接管未选模型的审查员时会应用上述审查默认值。该命令仅供本机操作，项目 MCP 无权更新全局角色。
 
 ### 通过 MCP 调用
 
@@ -67,17 +67,17 @@ MYAI、ppwiki 和 Claude Code 角色文件需要自行配置。首次体验可�
 2. 在「全局设置」、预设编辑页或新建子代理时，点「项目 MCP 工具 → MYAI 编辑工具 → 选择工具」。列表来自当前项目的实际服务。可以单独勾选精确编辑（`file_edit`）、写入文件（`fs_write`）、移入回收站（`fs_delete`）等工具。全局只记录服务名和工具名。更改从下一回合生效，可以手动停止当前回合。
 3. 若文件和命令都要走 MYAI，开启「只用 MCP 工具」。默认只选项目的 myai_tools 与 ppwiki，也可明确选择其他服务。没有可用的 myai_tools 文件工具时会拒绝创建和运行。仅开启你需要的服务，第三方工具遵循各自的权限规则。
 4. 「预设」可添加、编辑、删除和导入 Claude Code 角色。「使用预设」可选后端、模型、提示及工具。权限取全局、预设和创建时选项的交集。省略列表表示继承，空数组表示全关。已创建的 Agent 保留当时的角色副本，仍受当前全局上限约束。「Agent 详情」可继续缩小权限。
-5. AGY 普通追加使用 GEMINI.md，需白名单时使用自定义角色。「只用 MCP 工具」下，AGY 的追加与替换均设置 `excludeDefaultComponents: true`，不继承默认组件。追加把用户提示拼在 Hub 基础提示 `Assist the user in this project.` 后；替换直接使用用户提示，留空时使用基础提示。Codex 追加使用 developerInstructions，替换使用 baseInstructions。上限为 AGY 24,000 UTF-8 字节、Codex 64,000 字符。创建时依所选后端检查。
+5. 提示模式仅由全局设置控制（默认 `append`）。AGY 追加模式始终使用官方默认代理（不传 `--agent`），角色提示词写入隔离目录的 `GEMINI.md`，被禁内置工具通过隔离目录 `config/hooks.json` 的 `PreToolUse` 钩子拦截。AGY 没有追加系统提示的命令行参数，这与官方 CLI 写全局规则文件等效；官方默认代理会照常读取项目的 `AGENTS.md`，替换模式不读。AGY 替换模式在有提示词或收窄内置工具时使用 `--agent` 自定义角色（设置 `excludeDefaultComponents: true` 与 `tools` 白名单，并附带 `hub-guard.json` 纵深拦截，提示词留空时回落基础提示 `Assist the user in this project.`）。Codex 追加使用 developerInstructions，替换使用 baseInstructions。上限为 AGY 24,000 UTF-8 字节、Codex 64,000 字符。创建时依所选后端检查。
 6. 导入读取 `$CLAUDE_CONFIG_DIR/agents/*.md`，默认为 `~/.claude/agents`。未指定模型的后端沿用其默认值。effort 仅交给 Codex。Edit、Write 或 NotebookEdit 禁令会排除 MYAI 的 fs_write、file_edit、fs_mkdir 和 fs_delete。AGY 原生只有通用 MCP 调用，Hub 使用私有 stdio 转接器同时过滤枚举与调用。名为 `reviewer` 的预设无论全局还是项目级都受 `REVIEW_LIMIT` 约束，限制为项目的 myai_tools 读取、搜索与终端工具及 ppwiki，并禁止直接编辑文件。要达到只读仍须限制终端和其他有写入能力的服务。
 
-限制模式下，AGY 内置白名单最多包含 ask_question、search_web、update_steps 和 read_url_content。缩小 AGY 工具范围时会一并移除原生派遣工具。Codex 允许 shell 或 apply_patch 时使用 workspace-write 沙盒（便于运行命令和测试），两者均关闭时才使用 read-only 沙盒；Codex 不支持单独关闭 apply_patch，有 shell 即可写工作区，审查员的只读由回合后的 `workspace_changed` 检测和主管核对保证。限制模式下关闭 shell 和 view_image、使用只读沙盒及 never 审批，保留 live 网页搜索，apply_patch 名称仍可能存在但写入由沙盒拒绝。原生 spawn_agent 可能存在，子代理继承限制。这些内置选项无法把整个操作系统变成只读。MCP 端点本身仍须落实授权。
+限制模式下，AGY 内置白名单最多包含 ask_question、search_web 和 update_steps。缩小 AGY 工具范围时会一并移除原生派遣与 swarm 工具。Codex 允许 shell 或 apply_patch 时使用 workspace-write 沙盒（便于运行命令和测试），两者均关闭时才使用 read-only 沙盒；Codex 不支持单独关闭 apply_patch，有 shell 即可写工作区，审查员的只读由回合后的 `workspace_changed` 检测和主管核对保证。限制模式下关闭 shell 和 view_image、使用只读沙盒及 never 审批，保留 live 网页搜索，apply_patch 名称仍可能存在但写入由沙盒拒绝。原生 spawn_agent 可能存在，子代理继承限制。这些内置选项无法把整个操作系统变成只读。MCP 端点本身仍须落实授权。
 
 AGY 1.5.30 可能绕过私有配置中的 disabled 同名占位，直接启动项目 `.agents/mcp_config.json` 中的服务。因此该文件中存在未纳入本次计划的服务（包括管理器自身）时，AGY 拒绝创建和启动，返回 `AGY_MCP_CONFLICT` 并指出名称。可将相关声明移到 `.mcp.json`，不必放宽权限。允许的同名服务仍由 Hub 按需转接，过滤工具枚举和调用。
 
 ### 已知残留
 
 - 本机 HTTP 只检查主机和 Origin，不验证调用者身份。能访问本机接口的进程（含 Agent 的终端）仍可在其他**已登记**项目建 Agent、发送消息，无需桌面确认，类似 Claude 的 SendMessage。仅登记可信项目，不要将此服务当作多用户隔离边界。
-- AGY 1.5.30 在「只用 MCP 工具」下仍可能声明 `manage_task`（包括向既有任务发送输入）。Hub 用私有 PreToolUse 钩子拒绝它，不能移除其声明；AGY 的用户级钩子在执行异常时可能放行。另有 `list_resources` 和 `read_resource`，用于枚举、读取服务提供的资源，不提供通用写入或命令执行。资源访问仍依赖服务自身的权限。模型未声明某工具不等同于已取得该工具的拒绝回执。
+- AGY 被禁的内置工具（追加模式下全部被禁工具，替换模式下 AGY 仍会自行声明的 `manage_task`）由隔离目录的私有 `PreToolUse` 钩子拒绝调用，不能移除其声明；AGY 钩子在执行异常时可能放行。另有 `list_resources` 和 `read_resource`，用于枚举、读取服务提供的资源，不提供通用写入或命令执行。资源访问仍依赖服务自身的权限。模型未声明某工具不等同于已取得该工具的拒绝回执。
 - 工具预览的 `operator_mode` 由控制台传入，会启动项目 catalog 中已登记的 MCP 服务以列出工具名，不弹桌面确认。原因是能访问本机 4320 端口的 Agent 已有终端，本来就能直接启动同一进程，加确认没有额外权限收益。
 - 禁写 Agent 的工作区变化检测按 Git 仓库比对；超过 1 MB 的文件只比较大小和 mtime，不做全文哈希；若项目是更大 Git 仓库的子目录，仓库其他目录的提交（`HEAD` 变化）也可能被报告为变化。
 
@@ -95,8 +95,8 @@ AGY 1.5.30 可能绕过私有配置中的 disabled 同名占位，直接启动�
 | 选项 | AGY 和 Codex 的统一默认值 |
 | --- | --- |
 | backend | 必填，agy 或 codex |
-| model、effort | 后端默认。AGY 忽略 effort |
-| mode、mcp_only | append、false |
+| model、effort | 后端默认（AGY 跟随本机 `~/.gemini/antigravity-cli/settings.json` 的默认模型）。AGY 忽略 effort |
+| mode、mcp_only | 仅全局设置控制，默认 append、false（预设与 Agent 创建参数不接受 mode） |
 | permissions | 继承。未设置上限时允许内置工具与项目激活的 MCP |
 | wait、timeout_sec | true、120。等待超时会返回 running。回合本身不限时长，结束或取消为止 |
 | send.interrupt | false，有工作时拒绝插队 |

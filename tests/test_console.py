@@ -4527,3 +4527,40 @@ async def test_drawer_closes(page, console):
     await expect(page.locator("#heading")).to_have_text("全局设置")
     await page.locator('#actions [data-action="dismiss"]').click()
     await expect(drawer).to_be_hidden()
+
+
+async def test_console_preset_and_create_drawers_omit_mode_while_settings_keeps_mode(
+    page, paths, console
+):
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "agents"
+    folder.mkdir(parents=True)
+    (folder / "coder.md").write_text("---\nname: coder\n---\nBackend prompt")
+
+    await page.goto(console)
+
+    # Global settings drawer STILL has #mode (without "继承全局") and saves mode changes.
+    await page.locator('.rail-head [data-action="settings"]').click()
+    await expect(page.locator("#mode")).to_be_visible()
+    opts = await page.locator("#mode option").all_text_contents()
+    assert opts == ["追加提示", "替换提示"]
+    await page.locator("#mode").select_option("replace")
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#drawer")).not_to_be_visible()
+
+    # Presets drawer: edit global preset has NO #mode control.
+    await page.locator('.rail-head [data-action="presets"]').click()
+    await page.locator('[data-action="import"]').click()
+    await expect(page.locator(".preset")).to_have_count(1)
+    await page.locator('.preset [data-action="edit"]').click()
+    await expect(page.locator("#name")).to_be_visible()
+    await expect(page.locator("#mode")).to_have_count(0)
+    await page.fill("#description", "Edited without mode")
+    await page.locator("#actions .primary").click()
+    await expect(page.locator(".preset")).to_contain_text("Edited without mode")
+
+    # Create agent drawer has NO #mode control and creates an agent cleanly.
+    await page.locator('.preset [data-action="create"]').click()
+    await expect(page.locator("#preset")).to_be_visible()
+    await expect(page.locator("#mode")).to_have_count(0)
+    await page.locator("#actions .primary").click()
+    await expect(page.locator("#chatbar")).to_contain_text("编码员")
